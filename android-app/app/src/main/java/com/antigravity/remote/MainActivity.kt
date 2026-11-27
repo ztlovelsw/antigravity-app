@@ -1,0 +1,647 @@
+package com.antigravity.remote
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.Crossfade
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.Forum
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Forum
+import androidx.compose.material.icons.rounded.Hub
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.antigravity.remote.data.ConversationSummary
+import com.antigravity.remote.data.WsConnectionState
+import com.antigravity.remote.service.ActiveSessionIslandService
+import com.antigravity.remote.ui.MainTab
+import com.antigravity.remote.ui.MainViewModel
+import com.antigravity.remote.ui.components.AntigravitySparkle
+import com.antigravity.remote.ui.components.ConnectionStatusPill
+import com.antigravity.remote.ui.components.DynamicIslandOverlay
+import com.antigravity.remote.ui.components.HostDirectoryPickerSheet
+import com.antigravity.remote.ui.components.TrustWorkspaceConfirmDialog
+import com.antigravity.remote.ui.components.collectActiveIslandSessions
+import com.antigravity.remote.ui.components.shortWorkspaceName
+import com.antigravity.remote.ui.screens.ChatScreen
+import com.antigravity.remote.ui.screens.ConnectScreen
+import com.antigravity.remote.ui.screens.ControlScreen
+import com.antigravity.remote.ui.screens.SessionsScreen
+import com.antigravity.remote.ui.screens.WorkspaceScreen
+import com.antigravity.remote.ui.theme.AntigravityTheme
+import kotlinx.coroutines.launch
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent {
+            val vm: MainViewModel = viewModel()
+            val state by vm.uiState.collectAsStateWithLifecycle()
+            val lifecycleOwner = LocalLifecycleOwner.current
+
+            DisposableEffect(lifecycleOwner, vm) {
+                val observer = LifecycleEventObserver { _, event ->
+                    when (event) {
+                        Lifecycle.Event.ON_START -> vm.onAppForegrounded()
+                        Lifecycle.Event.ON_RESUME -> vm.refreshIslandDiagnostics()
+                        Lifecycle.Event.ON_STOP -> vm.onAppBackgrounded()
+                        else -> Unit
+                    }
+                }
+                lifecycleOwner.lifecycle.addObserver(observer)
+                onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+            }
+
+            val activeIslandSessions = remember(
+                state.activeRunId,
+                state.activeRunPhase,
+                state.activeRunLastTool,
+                state.activeRunStartedAtMs,
+                state.currentConversationId,
+                state.currentConversationTitle,
+                state.selectedWorkspace,
+                state.activeRuns,
+                state.conversations,
+            ) {
+                collectActiveIslandSessions(state)
+            }
+
+            AntigravityTheme(
+                themeMode = state.prefs.themeMode,
+                dynamicColor = state.prefs.dynamicColor,
+            ) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    if (state.showConnectScreen) {
+                        ConnectScreen(
+                            state = state,
+                            onPairQr = vm::pairWithQr,
+                            onPairCode = vm::pairWithCode,
+                            onPairToken = vm::pairWithToken,
+                            onConnectSaved = vm::connectToHost,
+                            onRemoveSaved = vm::removeSavedHost,
+                            onClose = if (state.status != null) vm::closeConnectScreenIfPossible else null,
+                        )
+                    } else {
+                        MainShell(
+                            state = state,
+                            vm = vm,
+                            activeIslandSessions = activeIslandSessions,
+                        )
+                    }
+
+                    // Software Dynamic Island fallback: ONLY shown when system Dynamic Island is NOT supported/active
+                    val useSystemIsland = state.shouldUseSystemIsland
+                    val showSoftwareSessions = state.prefs.dynamicIslandEnabled &&
+                        !useSystemIsland &&
+                        !state.showConnectScreen
+                    DynamicIslandOverlay(
+                        enabled = showSoftwareSessions,
+                        sessions = if (showSoftwareSessions) activeIslandSessions else emptyList(),
+                        notice = if (useSystemIsland) null else state.activeIslandNotice,
+                        onDismissNotice = vm::dismissIslandNotice,
+                        onOpenSession = vm::openActiveSession,
+                        onAbortRun = vm::abortRunById,
+                        modifier = Modifier.align(Alignment.TopCenter),
+                    )
+                }
+            }
+        }
+    }
+}
+
+private data class NavDestination(
+    val tab: MainTab,
+    val label: String,
+    val selectedIcon: ImageVector,
+    val unselectedIcon: ImageVector,
+)
+
+@Composable
+private fun MainShell(
+    state: com.antigravity.remote.ui.MainUiState,
+    vm: MainViewModel,
+    activeIslandSessions: List<com.antigravity.remote.ui.components.ActiveIslandSession>,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+
+    val openDrawer: () -> Unit = {
+        scope.launch { drawerState.open() }
+    }
+
+    BackHandler(enabled = drawerState.isOpen) {
+        scope.launch { drawerState.close() }
+    }
+
+    val destinations = remember {
+        listOf(
+            NavDestination(MainTab.CHAT, "对话", Icons.Rounded.AutoAwesome, Icons.Outlined.AutoAwesome),
+            NavDestination(MainTab.SESSIONS, "会话", Icons.Rounded.Forum, Icons.Outlined.Forum),
+            NavDestination(MainTab.WORKSPACE, "工作区", Icons.Rounded.FolderOpen, Icons.Outlined.FolderOpen),
+            NavDestination(MainTab.CONTROL, "控制台", Icons.Rounded.Tune, Icons.Outlined.Tune),
+        )
+    }
+
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) {
+        vm.refreshIslandDiagnostics()
+    }
+
+    var hasRequestedNotifPerm by remember { mutableStateOf(false) }
+
+    LaunchedEffect(
+        activeIslandSessions,
+        state.prefs.dynamicIslandEnabled,
+        state.prefs.keepConnectedInBackground,
+        state.islandDiagnostics.isSystemIslandReady,
+        state.wsState,
+        state.status?.hostName,
+        state.latencyMs,
+    ) {
+        val primary = activeIslandSessions.firstOrNull()
+        val useSystemIsland = state.shouldUseSystemIsland
+        val needsNotifPermission = (state.prefs.dynamicIslandEnabled && Build.VERSION.SDK_INT >= 36) ||
+            (state.prefs.dynamicIslandEnabled && primary != null) ||
+            state.prefs.keepConnectedInBackground
+
+        if (needsNotifPermission && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasRequestedNotifPerm) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                hasRequestedNotifPerm = true
+                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+
+        val hostName = state.status?.hostName ?: state.prefs.activeHost?.name.orEmpty()
+        val keepAliveStatus = when (state.wsState) {
+            WsConnectionState.CONNECTED -> {
+                val ms = state.latencyMs?.let { " · ${it}ms" }.orEmpty()
+                "已实时连接$ms · 后台同步中"
+            }
+            WsConnectionState.CONNECTING -> "正在重连电脑端 Bridge…"
+            WsConnectionState.ERROR, WsConnectionState.DISCONNECTED -> "连接波动，后台自动重连中…"
+        }
+
+        ActiveSessionIslandService.syncState(
+            context = context,
+            useSystemIsland = useSystemIsland,
+            hasSession = primary != null && (state.prefs.dynamicIslandEnabled || state.prefs.keepConnectedInBackground),
+            title = primary?.title,
+            status = primary?.let { "${it.statusText}  ${it.workspace}" },
+            chipText = primary?.chipText,
+            count = activeIslandSessions.size,
+            startedAtMs = primary?.startedAtMs ?: System.currentTimeMillis(),
+            progress = primary?.progress ?: 30,
+            keepAliveEnabled = state.prefs.keepConnectedInBackground,
+            keepAliveHost = hostName,
+            keepAliveStatus = keepAliveStatus,
+        )
+    }
+
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        gesturesEnabled = true,
+        drawerContent = {
+            MainNavigationDrawerSheet(
+                state = state,
+                destinations = destinations,
+                onSelectTab = { tab ->
+                    vm.selectTab(tab)
+                    scope.launch { drawerState.close() }
+                },
+                onNewChat = {
+                    vm.startNewConversation()
+                    scope.launch { drawerState.close() }
+                },
+                onOpenConversation = { conv ->
+                    vm.openConversation(conv)
+                    scope.launch { drawerState.close() }
+                },
+                onReconnect = { vm.reconnectWebSocket(userInitiated = true) },
+                onOpenHostManager = {
+                    scope.launch { drawerState.close() }
+                    vm.openConnectScreen()
+                },
+            )
+        },
+    ) {
+        Scaffold(
+            containerColor = MaterialTheme.colorScheme.background,
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
+            ) {
+                Crossfade(targetState = state.selectedTab, label = "mainTab") { tab ->
+                    when (tab) {
+                        MainTab.CHAT -> ChatScreen(
+                            state = state,
+                            onOpenDrawer = openDrawer,
+                            onComposerChange = vm::updateComposerText,
+                            onAppendComposer = vm::appendToComposer,
+                            onAddAttachments = vm::addPendingAttachments,
+                            onRemoveAttachment = vm::removePendingAttachment,
+                            onSend = vm::sendPrompt,
+                            onAbort = vm::abortCurrentRun,
+                            onNewChat = vm::startNewConversation,
+                            onSelectModelAndEffort = vm::selectModelAndEffort,
+                            onSelectMode = vm::selectMode,
+                            onSelectEffort = vm::selectEffort,
+                            onToggleSandbox = vm::setSandboxEnabled,
+                            onSelectWorkspace = vm::selectWorkspace,
+                            onNewWorkspace = { vm.openCreateWorkspacePicker() },
+                            onReconnect = { vm.reconnectWebSocket(userInitiated = true) },
+                            onOpenArtifact = vm::openArtifact,
+                            onCloseArtifact = vm::closeArtifact,
+                            onRefreshContext = { userInit -> vm.refreshContextUsage(userInitiated = userInit) },
+                            onRefreshQuota = { userInit -> vm.refreshQuota(userInitiated = userInit) },
+                        )
+                        MainTab.SESSIONS -> SessionsScreen(
+                            state = state,
+                            onOpenDrawer = openDrawer,
+                            onSearchChange = vm::updateSessionSearch,
+                            onRefresh = vm::refreshConversations,
+                            onOpenConversation = vm::openConversation,
+                            onNewChat = vm::startNewConversation,
+                        )
+                        MainTab.WORKSPACE -> WorkspaceScreen(
+                            state = state,
+                            onOpenDrawer = openDrawer,
+                            onSelectWorkspace = vm::selectWorkspace,
+                            onNewWorkspace = { vm.openCreateWorkspacePicker() },
+                            onNavigateFiles = vm::refreshWorkspaceFiles,
+                            onOpenFile = vm::openWorkspaceFile,
+                            onCloseFile = vm::closeWorkspaceFile,
+                            onMentionInChat = { ref ->
+                                vm.appendToComposer(ref)
+                                vm.selectTab(MainTab.CHAT)
+                            },
+                            onRefreshGit = vm::refreshGitOverview,
+                            onRunCommand = vm::runTerminalCommand,
+                        )
+                        MainTab.CONTROL -> ControlScreen(
+                            state = state,
+                            onOpenDrawer = openDrawer,
+                            onRefresh = { vm.syncAllData(syncCurrentChat = true, showNotice = true) },
+                            onRefreshQuota = { vm.refreshQuota(userInitiated = true) },
+                            onOpenHostManager = vm::openConnectScreen,
+                            onSelectMode = vm::selectMode,
+                            onUpdateToolPermission = vm::updateToolPermission,
+                            onToggleMcp = vm::toggleMcp,
+                            onAddMcp = vm::addMcp,
+                            onRemoveMcp = vm::removeMcp,
+                            onTogglePlugin = vm::togglePlugin,
+                            onOpenSkill = vm::openSkill,
+                            onCloseSkill = vm::closeSkill,
+                            onInvokeSkillInChat = { cmd ->
+                                vm.appendToComposer(cmd)
+                                vm.selectTab(MainTab.CHAT)
+                            },
+                            onSetThemeMode = vm::setThemeMode,
+                            onSetDynamicColor = vm::setDynamicColor,
+                            onSetCollapseToolCalls = vm::setCollapseToolCallsByDefault,
+                            onSetDynamicIslandEnabled = vm::setDynamicIslandEnabled,
+                            onSetKeepConnectedInBackground = vm::setKeepConnectedInBackground,
+                            onTestSystemIsland = vm::testSystemIsland,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (state.showDirectoryPicker) {
+        HostDirectoryPickerSheet(
+            state = state,
+            onDismiss = vm::closeCreateWorkspacePicker,
+            onBrowse = vm::browseHostDirectories,
+            onCreateFolder = vm::createHostDirectory,
+            onSelectDirectory = vm::requestTrustWorkspace,
+        )
+    }
+
+    state.pendingTrustWorkspacePath?.let { pendingPath ->
+        TrustWorkspaceConfirmDialog(
+            workspacePath = pendingPath,
+            alreadyTrusted = state.pendingTrustAlreadyTrusted,
+            isTrusting = state.isTrustingWorkspace,
+            onConfirm = vm::confirmTrustWorkspace,
+            onDismiss = vm::dismissTrustWorkspaceDialog,
+        )
+    }
+}
+
+@Composable
+private fun MainNavigationDrawerSheet(
+    state: com.antigravity.remote.ui.MainUiState,
+    destinations: List<NavDestination>,
+    onSelectTab: (MainTab) -> Unit,
+    onNewChat: () -> Unit,
+    onOpenConversation: (ConversationSummary) -> Unit,
+    onReconnect: () -> Unit,
+    onOpenHostManager: () -> Unit,
+) {
+    val recentConversations = remember(state.conversations) { state.conversations.take(12) }
+
+    ModalDrawerSheet(
+        modifier = Modifier.width(304.dp),
+        drawerContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        drawerShape = RoundedCornerShape(topEnd = 28.dp, bottomEnd = 28.dp),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding(),
+        ) {
+            // Drawer Header
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                AntigravitySparkle(size = 24.dp, animated = state.activeRunId != null)
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Antigravity",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = state.status?.hostName ?: state.prefs.activeHost?.name ?: "未连接主机",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                ConnectionStatusPill(
+                    state = state.wsState,
+                    latencyMs = state.latencyMs,
+                    onClick = onReconnect,
+                )
+            }
+
+            // Quick New Chat CTA
+            FilledTonalButton(
+                onClick = onNewChat,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .height(44.dp),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f),
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                ),
+            ) {
+                Icon(Icons.Rounded.EditNote, contentDescription = null, modifier = Modifier.size(19.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("新建对话", fontWeight = FontWeight.SemiBold)
+            }
+
+            Spacer(Modifier.height(8.dp))
+
+            // Primary Feature Navigation
+            destinations.forEach { dest ->
+                val selected = state.selectedTab == dest.tab
+                NavigationDrawerItem(
+                    label = {
+                        Text(
+                            text = dest.label,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        )
+                    },
+                    selected = selected,
+                    onClick = { onSelectTab(dest.tab) },
+                    icon = {
+                        Icon(
+                            imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
+                            contentDescription = dest.label,
+                            modifier = Modifier.size(21.dp),
+                        )
+                    },
+                    badge = {
+                        when (dest.tab) {
+                            MainTab.SESSIONS -> if (state.conversations.isNotEmpty()) {
+                                Text(
+                                    text = state.conversations.size.toString(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            MainTab.WORKSPACE -> if (state.selectedWorkspace.isNotBlank()) {
+                                Text(
+                                    text = shortWorkspaceName(state.selectedWorkspace),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.widthIn(max = 92.dp),
+                                )
+                            }
+                            else -> Unit
+                        }
+                    },
+                    shape = RoundedCornerShape(16.dp),
+                    colors = NavigationDrawerItemDefaults.colors(
+                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                        selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        selectedTextColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        unselectedContainerColor = androidx.compose.ui.graphics.Color.Transparent,
+                    ),
+                    modifier = Modifier
+                        .padding(horizontal = 12.dp, vertical = 2.dp)
+                        .height(48.dp),
+                )
+            }
+
+            HorizontalDivider(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
+            )
+
+            // Recent Conversations Quick Switcher
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 20.dp, end = 12.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "最近对话",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
+                )
+                if (state.conversations.isNotEmpty()) {
+                    TextButton(
+                        onClick = { onSelectTab(MainTab.SESSIONS) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        modifier = Modifier.height(28.dp),
+                    ) {
+                        Text("全部", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                if (recentConversations.isEmpty()) {
+                    item {
+                        Text(
+                            text = "暂无历史对话",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+                        )
+                    }
+                } else {
+                    items(recentConversations, key = { it.id }) { conv ->
+                        val isCurrent = conv.id == state.currentConversationId && state.selectedTab == MainTab.CHAT
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(
+                                    if (isCurrent) MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
+                                    else androidx.compose.ui.graphics.Color.Transparent,
+                                )
+                                .clickable { onOpenConversation(conv) }
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (conv.notFullyIdle) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.tertiary),
+                                )
+                            } else {
+                                Icon(
+                                    Icons.Rounded.ChatBubbleOutline,
+                                    contentDescription = null,
+                                    tint = if (isCurrent) MaterialTheme.colorScheme.onSecondaryContainer
+                                    else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                text = conv.title.ifBlank { "未命名对话" },
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (isCurrent) MaterialTheme.colorScheme.onSecondaryContainer
+                                else MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Drawer Footer: Host Manager
+            HorizontalDivider(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable(onClick = onOpenHostManager)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    Icons.Rounded.Hub,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(19.dp),
+                )
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = state.status?.hostName ?: state.prefs.activeHost?.name ?: "管理远程主机",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val hostAddr = state.status?.tailscale?.selfIp ?: state.prefs.activeHost?.host.orEmpty()
+                    if (hostAddr.isNotBlank()) {
+                        Text(
+                            text = hostAddr,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Text(
+                    text = "切换",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+    }
+}

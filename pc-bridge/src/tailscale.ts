@@ -1,0 +1,107 @@
+import { execFile } from 'node:child_process';
+import os from 'node:os';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+
+export interface TailscalePeer {
+  id: string;
+  hostName: string;
+  dnsName: string;
+  os: string;
+  tailscaleIPs: string[];
+  online: boolean;
+  active: boolean;
+  isSelf: boolean;
+}
+
+export interface TailscaleInfo {
+  available: boolean;
+  selfIp: string | null;
+  selfHostName: string;
+  selfDnsName: string;
+  backendState: string;
+  peers: TailscalePeer[];
+}
+
+export async function getTailscaleInfo(): Promise<TailscaleInfo> {
+  const fallbackHost = os.hostname();
+  try {
+    const { stdout } = await execFileAsync('tailscale', ['status', '--json'], {
+      timeout: 5000,
+      windowsHide: true,
+    });
+    const data = JSON.parse(stdout);
+    const self = data.Self ?? {};
+    const selfIps: string[] = Array.isArray(self.TailscaleIPs) ? self.TailscaleIPs : [];
+    const ipv4 = selfIps.find((ip) => /^\d+\.\d+\.\d+\.\d+$/.test(ip)) ?? selfIps[0] ?? null;
+
+    const peers: TailscalePeer[] = [];
+    if (self.ID) {
+      peers.push({
+        id: String(self.ID),
+        hostName: String(self.HostName || fallbackHost),
+        dnsName: String(self.DNSName || '').replace(/\.$/, ''),
+        os: String(self.OS || process.platform),
+        tailscaleIPs: selfIps,
+        online: Boolean(self.Online ?? true),
+        active: true,
+        isSelf: true,
+      });
+    }
+
+    const peerMap = data.Peer && typeof data.Peer === 'object' ? data.Peer : {};
+    for (const key of Object.keys(peerMap)) {
+      const p = peerMap[key];
+      peers.push({
+        id: String(p.ID || key),
+        hostName: String(p.HostName || 'unknown'),
+        dnsName: String(p.DNSName || '').replace(/\.$/, ''),
+        os: String(p.OS || 'unknown'),
+        tailscaleIPs: Array.isArray(p.TailscaleIPs) ? p.TailscaleIPs : [],
+        online: Boolean(p.Online),
+        active: Boolean(p.Active),
+        isSelf: false,
+      });
+    }
+
+    peers.sort((a, b) => Number(b.isSelf) - Number(a.isSelf) || Number(b.online) - Number(a.online));
+
+    return {
+      available: Boolean(ipv4),
+      selfIp: ipv4,
+      selfHostName: String(self.HostName || fallbackHost),
+      selfDnsName: String(self.DNSName || '').replace(/\.$/, ''),
+      backendState: String(data.BackendState || 'Unknown'),
+      peers,
+    };
+  } catch {
+    // Fallback to checking local network interfaces for 100.64.0.0/10 Tailscale CGNAT address
+    const nets = os.networkInterfaces();
+    let tsIp: string | null = null;
+    for (const ifaces of Object.values(nets)) {
+      for (const iface of ifaces ?? []) {
+        if (iface.family === 'IPv4' && !iface.internal && isTailscaleIp(iface.address)) {
+          tsIp = iface.address;
+          break;
+        }
+      }
+      if (tsIp) break;
+    }
+    return {
+      available: Boolean(tsIp),
+      selfIp: tsIp,
+      selfHostName: fallbackHost,
+      selfDnsName: '',
+      backendState: tsIp ? 'Running (Interface)' : 'Unavailable',
+      peers: [],
+    };
+  }
+}
+
+export function isTailscaleIp(ip: string): boolean {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n))) return false;
+  // CGNAT 100.64.0.0/10
+  return parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127;
+}

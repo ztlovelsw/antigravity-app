@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Clean Google Gemini / Antigravity 4-point sparkle + orbital ring -->
+    <path
+        android:fillColor="#33FFFFFF"
+        android:pathData="M54,24 A30,30 0 1,0 54,84 A30,30 0 1,0 54,24 Z M54,28 A26,26 0 1,1 54,80 A26,26 0 1,1 54,28 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M54,26 C55.6,41.8 66.2,52.4 82,54 C66.2,55.6 55.6,66.2 54,82 C52.4,66.2 41.8,55.6 26,54 C41.8,52.4 52.4,41.8 54,26 Z" />
+    <path
+        android:fillColor="#FFC2E7FF"
+        android:pathData="M73,31 C73.7,34.8 76.2,37.3 80,38 C76.2,38.7 73.7,41.2 73,45 C72.3,41.2 69.8,38.7 66,38 C69.8,37.3 72.3,34.8 73,31 Z" />
+</vector>
