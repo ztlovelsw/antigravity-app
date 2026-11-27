@@ -1,0 +1,138 @@
+name: Build & Release APK
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-bridge:
+    name: Build PC Bridge
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: pc-bridge
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: pc-bridge/package-lock.json
+
+      - name: Install dependencies and build
+        run: |
+          npm ci
+          npm run build
+
+  build-android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK licenses
+        run: |
+          SDKMANAGER="$(command -v sdkmanager || echo "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager")"
+          yes | "${SDKMANAGER}" --licenses >/dev/null 2>&1 || true
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Debug and Release APKs
+        working-directory: android-app
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :app:assembleDebug :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Package APKs and checksums
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          mkdir -p dist-apk
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+          else
+            APP_VER="$(grep -oE 'versionName\s*=\s*"[^"]+"' android-app/app/build.gradle.kts | head -n1 | cut -d'"' -f2)"
+            VERSION="v${APP_VER:-0.0.0}-${GITHUB_SHA::7}"
+          fi
+
+          DEBUG_APK="android-app/app/build/outputs/apk/debug/app-debug.apk"
+          RELEASE_UNSIGNED_APK="android-app/app/build/outputs/apk/release/app-release-unsigned.apk"
+
+          cp "${DEBUG_APK}" "dist-apk/antigravity-remote-${VERSION}-debug.apk"
+
+          if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" && -f "${RELEASE_UNSIGNED_APK}" ]]; then
+            echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > release.keystore
+            APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -name apksigner | sort -V | tail -n1)"
+            "${APKSIGNER}" sign \
+              --ks release.keystore \
+              --ks-pass "pass:${ANDROID_KEYSTORE_PASSWORD}" \
+              --ks-key-alias "${ANDROID_KEY_ALIAS}" \
+              --key-pass "pass:${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}" \
+              --out "dist-apk/antigravity-remote-${VERSION}-release.apk" \
+              "${RELEASE_UNSIGNED_APK}"
+            rm -f release.keystore
+          elif [[ -f "${RELEASE_UNSIGNED_APK}" ]]; then
+            cp "${RELEASE_UNSIGNED_APK}" "dist-apk/antigravity-remote-${VERSION}-release-unsigned.apk"
+          fi
+
+          (cd dist-apk && sha256sum *.apk > SHA256SUMS.txt)
+          ls -lh dist-apk
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: antigravity-remote-apk
+          path: dist-apk/*
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          cat <<EOF > release-notes.md
+          Automated cloud APK build for ${TAG}.
+
+          - **Direct install (recommended)**: \`antigravity-remote-${TAG}-debug.apk\` (signed with Android debug key)
+          - **Release build**: unsigned (or signed automatically when \`ANDROID_KEYSTORE_BASE64\` repository secret is configured)
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist-apk/* --clobber
+          else
+            gh release create "${TAG}" dist-apk/* \
+              --title "Antigravity Remote ${TAG}" \
+              --notes-file release-notes.md
+          fi
