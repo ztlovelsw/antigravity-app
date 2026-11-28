@@ -1,6 +1,5 @@
 package com.antigravity.remote.ui.components
 
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -24,6 +23,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.antigravity.remote.data.HostDirectoryEntry
 import com.antigravity.remote.ui.MainUiState
+import com.antigravity.remote.ui.theme.AppSurfaces
 import com.antigravity.remote.ui.theme.CodeTextStyle
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -101,6 +101,11 @@ fun HostDirectoryPickerSheet(
                         Icon(Icons.Rounded.Storage, contentDescription = null, modifier = Modifier.size(16.dp))
                     },
                     shape = CircleShape,
+                    border = null,
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = AppSurfaces.sheetCardContainer(),
+                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                    ),
                 )
                 browse?.shortcuts.orEmpty().forEach { sc ->
                     val isCurrent = browse?.currentPath.equals(sc.path, ignoreCase = true)
@@ -112,17 +117,23 @@ fun HostDirectoryPickerSheet(
                             Icon(Icons.Rounded.FolderSpecial, contentDescription = null, modifier = Modifier.size(16.dp))
                         },
                         shape = CircleShape,
+                        border = null,
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = AppSurfaces.sheetCardContainer(),
+                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                        ),
                     )
                 }
             }
 
             // Direct Path Input Bar
-            OutlinedTextField(
+            TonalTextField(
                 value = pathInput,
                 onValueChange = { pathInput = it },
                 placeholder = { Text("输入电脑目录路径，例如 D:\\Projects") },
                 singleLine = true,
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(18.dp),
+                containerColor = AppSurfaces.sheetCardContainer(),
                 textStyle = MaterialTheme.typography.bodyMedium,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
                 keyboardActions = KeyboardActions(
@@ -156,6 +167,10 @@ fun HostDirectoryPickerSheet(
                                 Icon(Icons.Rounded.ArrowUpward, contentDescription = null, modifier = Modifier.size(16.dp))
                             },
                             shape = CircleShape,
+                            border = null,
+                            colors = AssistChipDefaults.assistChipColors(
+                                containerColor = AppSurfaces.sheetCardContainer(),
+                            ),
                         )
                     }
                     Spacer(Modifier.weight(1f))
@@ -216,12 +231,11 @@ fun HostDirectoryPickerSheet(
 
             // Subdirectories list
             Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                shape = RoundedCornerShape(22.dp),
+                color = AppSurfaces.sheetCardContainer(),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 220.dp, max = 340.dp)
-                    .border(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f), RoundedCornerShape(20.dp)),
+                    .heightIn(min = 220.dp, max = 340.dp),
             ) {
                 when {
                     state.isLoadingHostDirs -> {
@@ -317,7 +331,7 @@ fun HostDirectoryPickerSheet(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    OutlinedTextField(
+                    TonalTextField(
                         value = folderName,
                         onValueChange = { folderName = it },
                         label = { Text("文件夹名称") },
@@ -452,11 +466,9 @@ fun TrustWorkspaceConfirmDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Surface(
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(18.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .border(0.75.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(16.dp)),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
                     Row(
                         modifier = Modifier.padding(12.dp),

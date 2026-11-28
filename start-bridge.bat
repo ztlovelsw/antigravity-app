@@ -3,38 +3,25 @@ chcp 65001 >nul
 setlocal
 title Antigravity Remote - PC Bridge (Tailscale + Cloudflared)
 
-cd /d "%~dp0pc-bridge"
-
-where node >nul 2>nul
-if errorlevel 1 (
-    echo [ERROR] Node.js not found. Please install Node.js 22+ first.
-    pause
-    exit /b 1
+where pwsh >nul 2>nul
+if %errorlevel%==0 (
+    pwsh -NoProfile -ExecutionPolicy Bypass -File "%~dp0start-bridge.ps1" %*
+    set "EXIT_CODE=%errorlevel%"
+    goto :done
 )
 
-if not exist "node_modules" (
-    echo [Antigravity Bridge] Installing dependencies...
-    call npm install
-    if errorlevel 1 (
-        echo [ERROR] npm install failed.
-        pause
-        exit /b 1
-    )
+where powershell >nul 2>nul
+if %errorlevel%==0 (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start-bridge.ps1" %*
+    set "EXIT_CODE=%errorlevel%"
+    goto :done
 )
 
-echo [Antigravity Bridge] Building TypeScript...
-call npm run build
-if errorlevel 1 (
-    echo [ERROR] npm run build failed.
-    pause
-    exit /b 1
-)
+echo [ERROR] PowerShell not found. Please install PowerShell or run start-bridge.ps1 directly.
+set "EXIT_CODE=1"
 
-echo [Antigravity Bridge] Starting PC Bridge...
-echo [Tip] Open http://127.0.0.1:18765/pair in browser for QR code and Cloudflared tunnel controls.
+:done
 echo.
-node --no-warnings dist\index.js %*
-
-echo.
-echo [Antigravity Bridge] Bridge process stopped (exit code %errorlevel%).
+echo [Antigravity Bridge] Bridge process stopped (exit code %EXIT_CODE%).
 pause
+exit /b %EXIT_CODE%

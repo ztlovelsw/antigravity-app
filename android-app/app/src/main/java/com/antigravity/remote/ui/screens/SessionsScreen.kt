@@ -1,7 +1,6 @@
 package com.antigravity.remote.ui.screens
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -20,8 +19,10 @@ import androidx.compose.ui.unit.dp
 import com.antigravity.remote.data.ConversationSummary
 import com.antigravity.remote.ui.MainUiState
 import com.antigravity.remote.ui.components.EmptyStateView
+import com.antigravity.remote.ui.components.TonalTextField
 import com.antigravity.remote.ui.components.formatRelativeTime
 import com.antigravity.remote.ui.components.shortWorkspaceName
+import com.antigravity.remote.ui.theme.AppSurfaces
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -34,6 +35,7 @@ fun SessionsScreen(
     onNewChat: () -> Unit,
 ) {
     var filterByCurrentWorkspace by remember { mutableStateOf(false) }
+    val pageBg = AppSurfaces.pageBackground()
 
     val displayed = remember(state.conversations, filterByCurrentWorkspace, state.selectedWorkspace) {
         if (!filterByCurrentWorkspace || state.selectedWorkspace.isBlank()) {
@@ -46,7 +48,7 @@ fun SessionsScreen(
     }
 
     Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
+        containerColor = pageBg,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
@@ -61,7 +63,7 @@ fun SessionsScreen(
                         Icon(Icons.Rounded.Refresh, contentDescription = "刷新会话")
                     }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = pageBg),
             )
         },
         floatingActionButton = {
@@ -80,8 +82,8 @@ fun SessionsScreen(
                 .fillMaxSize()
                 .padding(padding),
         ) {
-            // Google Pill Search Bar
-            OutlinedTextField(
+            // Borderless Pill Search Bar
+            TonalTextField(
                 value = state.sessionSearchQuery,
                 onValueChange = onSearchChange,
                 placeholder = { Text("搜索所有本地 Antigravity 对话…") },
@@ -95,11 +97,7 @@ fun SessionsScreen(
                 },
                 singleLine = true,
                 shape = CircleShape,
-                colors = OutlinedTextFieldDefaults.colors(
-                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                    focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                    unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                ),
+                containerColor = AppSurfaces.cardContainer(),
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 4.dp),
@@ -114,6 +112,11 @@ fun SessionsScreen(
                     onClick = { filterByCurrentWorkspace = false },
                     label = { Text("全部 (${state.conversations.size})") },
                     shape = CircleShape,
+                    border = null,
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = AppSurfaces.cardContainer(),
+                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                    ),
                 )
                 FilterChip(
                     selected = filterByCurrentWorkspace,
@@ -121,6 +124,11 @@ fun SessionsScreen(
                     label = { Text(shortWorkspaceName(state.selectedWorkspace)) },
                     leadingIcon = { Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp)) },
                     shape = CircleShape,
+                    border = null,
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = AppSurfaces.cardContainer(),
+                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                    ),
                 )
             }
 
@@ -144,16 +152,9 @@ fun SessionsScreen(
                         Surface(
                             onClick = { onOpenConversation(conv) },
                             shape = RoundedCornerShape(22.dp),
-                            color = if (isCurrent) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f)
-                            else MaterialTheme.colorScheme.surfaceContainerLow,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .border(
-                                    width = if (isCurrent) 1.2.dp else 0.75.dp,
-                                    color = if (isCurrent) MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
-                                    else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
-                                    shape = RoundedCornerShape(22.dp),
-                                ),
+                            color = if (isCurrent) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                            else AppSurfaces.cardContainer(),
+                            modifier = Modifier.fillMaxWidth(),
                         ) {
                             Column(modifier = Modifier.padding(16.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -169,10 +170,26 @@ fun SessionsScreen(
                                     Text(
                                         text = conv.displayTitle,
                                         style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f),
                                     )
+                                    if (isCurrent) {
+                                        Spacer(Modifier.width(8.dp))
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = MaterialTheme.colorScheme.primary,
+                                        ) {
+                                            Text(
+                                                text = "当前",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onPrimary,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                            )
+                                        }
+                                    }
                                     Spacer(Modifier.width(8.dp))
                                     Text(
                                         text = formatRelativeTime(conv.lastModifiedTime),
@@ -196,10 +213,15 @@ fun SessionsScreen(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
+                                    val pillBg = if (isCurrent) {
+                                        MaterialTheme.colorScheme.surface.copy(alpha = 0.55f)
+                                    } else {
+                                        AppSurfaces.nestedContainer()
+                                    }
                                     if (conv.workspaces.isNotEmpty()) {
                                         Surface(
                                             shape = CircleShape,
-                                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                            color = pillBg,
                                         ) {
                                             Text(
                                                 text = shortWorkspaceName(conv.workspaces.first()),
@@ -211,7 +233,7 @@ fun SessionsScreen(
                                     }
                                     Surface(
                                         shape = CircleShape,
-                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        color = pillBg,
                                     ) {
                                         Text(
                                             text = "${conv.stepCount} 步",

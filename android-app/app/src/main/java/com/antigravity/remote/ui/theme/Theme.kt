@@ -10,6 +10,8 @@ import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
@@ -117,4 +119,69 @@ fun AntigravityTheme(
         typography = AntigravityTypography,
         content = content,
     )
+}
+
+/**
+ * Semantic tonal surface hierarchy for borderless, divider-free Material 3 Expressive UI.
+ * Works consistently for both the custom Antigravity palette and Material You dynamic colors.
+ */
+object AppSurfaces {
+    @Composable
+    fun isDark(): Boolean = MaterialTheme.colorScheme.background.luminance() < 0.5f
+
+    /** Canvas background for card-heavy screens (Control, Sessions, Workspace, Connect). */
+    @Composable
+    fun pageBackground(): Color = if (isDark()) {
+        MaterialTheme.colorScheme.background
+    } else {
+        MaterialTheme.colorScheme.surfaceContainerLow
+    }
+
+    /** Elevated primary card surface on [pageBackground]. */
+    @Composable
+    fun cardContainer(): Color = if (isDark()) {
+        MaterialTheme.colorScheme.surfaceContainer
+    } else {
+        MaterialTheme.colorScheme.surfaceContainerLowest
+    }
+
+    /** Secondary nested card/sub-section container inside a primary card. */
+    @Composable
+    fun nestedContainer(): Color = if (isDark()) {
+        MaterialTheme.colorScheme.surfaceContainerHigh
+    } else {
+        MaterialTheme.colorScheme.surfaceContainerLow
+    }
+
+    /** Interactive pill / track surface inside cards or on page canvas. */
+    @Composable
+    fun pillContainer(): Color = if (isDark()) {
+        MaterialTheme.colorScheme.surfaceContainerHighest
+    } else {
+        MaterialTheme.colorScheme.surfaceContainer
+    }
+
+    /** Card surface inside ModalBottomSheet or ModalDrawerSheet. */
+    @Composable
+    fun sheetCardContainer(): Color = if (isDark()) {
+        MaterialTheme.colorScheme.surfaceContainerHigh
+    } else {
+        MaterialTheme.colorScheme.surfaceContainerLowest
+    }
+
+    /** Card surface on the clean Chat reading canvas ([MaterialTheme.colorScheme.background]). */
+    @Composable
+    fun chatCardContainer(): Color = if (isDark()) {
+        MaterialTheme.colorScheme.surfaceContainer
+    } else {
+        MaterialTheme.colorScheme.surfaceContainerLow
+    }
+
+    /** Nested surface inside a Chat card (e.g., tool item inside tool group). */
+    @Composable
+    fun chatNestedContainer(): Color = if (isDark()) {
+        MaterialTheme.colorScheme.surfaceContainerHigh
+    } else {
+        MaterialTheme.colorScheme.surfaceContainerLowest
+    }
 }

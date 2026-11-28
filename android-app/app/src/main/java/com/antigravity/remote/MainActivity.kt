@@ -63,6 +63,7 @@ import com.antigravity.remote.ui.screens.ControlScreen
 import com.antigravity.remote.ui.screens.SessionsScreen
 import com.antigravity.remote.ui.screens.WorkspaceScreen
 import com.antigravity.remote.ui.theme.AntigravityTheme
+import com.antigravity.remote.ui.theme.AppSurfaces
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -475,16 +476,13 @@ private fun MainNavigationDrawerSheet(
                 )
             }
 
-            HorizontalDivider(
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
-            )
+            Spacer(Modifier.height(16.dp))
 
             // Recent Conversations Quick Switcher
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 20.dp, end = 12.dp, bottom = 4.dp),
+                    .padding(start = 20.dp, end = 12.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
@@ -568,66 +566,84 @@ private fun MainNavigationDrawerSheet(
                 }
             }
 
-            // Drawer Footer: Host Manager
-            HorizontalDivider(
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
-            )
-            Row(
+            // Drawer Footer: Floating Tonal Host Manager Card (no divider line)
+            Spacer(Modifier.height(10.dp))
+            Surface(
+                onClick = onOpenHostManager,
+                shape = RoundedCornerShape(20.dp),
+                color = AppSurfaces.sheetCardContainer(),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 6.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .clickable(onClick = onOpenHostManager)
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
             ) {
-                Icon(
-                    Icons.Rounded.Hub,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(19.dp),
-                )
-                Spacer(Modifier.width(10.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = state.status?.hostName ?: state.prefs.activeHost?.name ?: "管理远程主机",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    val channelTag = when (state.activeChannel) {
-                        TransportChannel.CLOUDFLARED -> "Cloudflared"
-                        TransportChannel.TAILSCALE -> "Tailscale"
-                        else -> null
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                        modifier = Modifier.size(34.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                Icons.Rounded.Hub,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
                     }
-                    val hostAddr = when (state.activeChannel) {
-                        TransportChannel.CLOUDFLARED ->
-                            state.status?.cloudflared?.publicUrl ?: state.prefs.activeHost?.normalizedTunnelUrl
-                        else ->
-                            state.status?.tailscale?.selfIp ?: state.prefs.activeHost?.displayAddress
-                    }.orEmpty()
-                    val footerSub = listOfNotNull(
-                        channelTag,
-                        hostAddr.takeIf { it.isNotBlank() },
-                    ).joinToString(" · ")
-                    if (footerSub.isNotBlank()) {
+                    Spacer(Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = footerSub,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            text = state.status?.hostName ?: state.prefs.activeHost?.name ?: "管理远程主机",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        val channelTag = when (state.activeChannel) {
+                            TransportChannel.CLOUDFLARED -> "Cloudflared"
+                            TransportChannel.TAILSCALE -> "Tailscale"
+                            else -> null
+                        }
+                        val hostAddr = when (state.activeChannel) {
+                            TransportChannel.CLOUDFLARED ->
+                                state.status?.cloudflared?.publicUrl ?: state.prefs.activeHost?.normalizedTunnelUrl
+                            else ->
+                                state.status?.tailscale?.selfIp ?: state.prefs.activeHost?.displayAddress
+                        }.orEmpty()
+                        val footerSub = listOfNotNull(
+                            channelTag,
+                            hostAddr.takeIf { it.isNotBlank() },
+                        ).joinToString(" · ")
+                        if (footerSub.isNotBlank()) {
+                            Text(
+                                text = footerSub,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                    ) {
+                        Text(
+                            text = "切换",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        )
                     }
                 }
-                Text(
-                    text = "切换",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary,
-                    fontWeight = FontWeight.SemiBold,
-                )
             }
         }
     }

@@ -71,6 +71,9 @@ const BUILTIN_SLASH_COMMANDS: SlashCommandItem[] = [
 ];
 
 let cachedModels: { items: ModelItem[]; at: number } | null = null;
+let inFlightModels: Promise<ModelItem[]> | null = null;
+let cachedVersion: { value: string; at: number } | null = null;
+let inFlightVersion: Promise<string> | null = null;
 
 export function readSettings(): AgySettings {
   try {
@@ -98,50 +101,75 @@ export function updateSettings(patch: Partial<AgySettings>): AgySettings {
   return next;
 }
 
-export async function getAgyVersion(): Promise<string> {
-  try {
-    const { stdout } = await execFileAsync('agy', ['--version'], { timeout: 5000, windowsHide: true });
-    return stdout.trim();
-  } catch {
-    return 'unknown';
+export async function getAgyVersion(forceRefresh = false): Promise<string> {
+  if (!forceRefresh && cachedVersion && Date.now() - cachedVersion.at < 5 * 60 * 1000) {
+    return cachedVersion.value;
   }
+  if (!forceRefresh && inFlightVersion) {
+    return inFlightVersion;
+  }
+  const req = (async () => {
+    try {
+      const { stdout } = await execFileAsync('agy', ['--version'], { timeout: 5000, windowsHide: true });
+      const value = stdout.trim() || 'unknown';
+      cachedVersion = { value, at: Date.now() };
+      return value;
+    } catch {
+      return cachedVersion?.value ?? 'unknown';
+    }
+  })().finally(() => {
+    if (inFlightVersion === req) inFlightVersion = null;
+  });
+  inFlightVersion = req;
+  return req;
 }
 
 export async function listModels(forceRefresh = false): Promise<ModelItem[]> {
   if (!forceRefresh && cachedModels && Date.now() - cachedModels.at < 5 * 60 * 1000) {
     return cachedModels.items;
   }
-  try {
-    const { stdout } = await execFileAsync('agy', ['models'], { timeout: 15000, windowsHide: true });
-    const items: ModelItem[] = [];
-    for (const rawLine of stdout.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line || line.startsWith('Fetching')) continue;
-      const parts = line.split('\t');
-      if (parts.length >= 2) {
-        const id = parts[0].trim();
-        const label = parts[1].trim();
-        let family = 'Other';
-        if (id.startsWith('gemini-4')) family = 'Gemini 4';
-        else if (id.startsWith('gemini-pro-orchestrator')) family = 'Orchestrator';
-        else if (id.startsWith('gemini-3')) family = 'Gemini 3.8';
-        else if (id.startsWith('claude-')) family = 'Claude';
-        else if (id.startsWith('gpt-')) family = 'GPT';
-        items.push({ id, label, family });
-      }
-    }
-    if (items.length > 0) {
-      cachedModels = { items, at: Date.now() };
-      return items;
-    }
-  } catch {
-    // fallback below
+  if (!forceRefresh && inFlightModels) {
+    return inFlightModels;
   }
-  return [
-    { id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)', family: 'Gemini 4' },
-    { id: 'gemini-4-carbon-high', label: 'Gemini 4 Carbon (High)', family: 'Gemini 4' },
-    { id: 'gemini-3.8-flash-high', label: 'Gemini 3.8 Flash (High)', family: 'Gemini 3.8' },
-  ];
+  const req = (async () => {
+    try {
+      const { stdout } = await execFileAsync('agy', ['models'], { timeout: 15000, windowsHide: true });
+      const items: ModelItem[] = [];
+      for (const rawLine of stdout.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('Fetching')) continue;
+        const parts = line.split('\t');
+        if (parts.length >= 2) {
+          const id = parts[0].trim();
+          const label = parts[1].trim();
+          let family = 'Other';
+          if (id.startsWith('gemini-4')) family = 'Gemini 4';
+          else if (id.startsWith('gemini-pro-orchestrator')) family = 'Orchestrator';
+          else if (id.startsWith('gemini-3')) family = 'Gemini 3.8';
+          else if (id.startsWith('claude-')) family = 'Claude';
+          else if (id.startsWith('gpt-')) family = 'GPT';
+          items.push({ id, label, family });
+        }
+      }
+      if (items.length > 0) {
+        cachedModels = { items, at: Date.now() };
+        return items;
+      }
+    } catch {
+      // fallback below
+    }
+    return (
+      cachedModels?.items ?? [
+        { id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)', family: 'Gemini 4' },
+        { id: 'gemini-4-carbon-high', label: 'Gemini 4 Carbon (High)', family: 'Gemini 4' },
+        { id: 'gemini-3.8-flash-high', label: 'Gemini 3.8 Flash (High)', family: 'Gemini 3.8' },
+      ]
+    );
+  })().finally(() => {
+    if (inFlightModels === req) inFlightModels = null;
+  });
+  inFlightModels = req;
+  return req;
 }
 
 export async function listMcpServers(): Promise<McpServerItem[]> {

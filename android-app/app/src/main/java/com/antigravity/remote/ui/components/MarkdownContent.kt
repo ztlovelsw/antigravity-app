@@ -1,7 +1,7 @@
 package com.antigravity.remote.ui.components
 
+import android.util.LruCache
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,6 +19,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.FormatQuote
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -43,6 +44,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.antigravity.remote.ui.theme.AppSurfaces
 import com.antigravity.remote.ui.theme.CodeTextStyle
 import kotlinx.coroutines.delay
 
@@ -118,12 +120,24 @@ private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
     return blocks
 }
 
+private val markdownBlockCache = LruCache<String, List<MdBlock>>(128)
+
+private fun getCachedMarkdownBlocks(markdown: String): List<MdBlock> {
+    if (markdown.length > 32_768) {
+        return parseMarkdownBlocks(markdown)
+    }
+    markdownBlockCache.get(markdown)?.let { return it }
+    val parsed = parseMarkdownBlocks(markdown)
+    markdownBlockCache.put(markdown, parsed)
+    return parsed
+}
+
 @Composable
 fun MarkdownContent(
     markdown: String,
     modifier: Modifier = Modifier,
 ) {
-    val blocks = remember(markdown) { parseMarkdownBlocks(markdown) }
+    val blocks = remember(markdown) { getCachedMarkdownBlocks(markdown) }
     val codeBg = MaterialTheme.colorScheme.surfaceContainerHigh
     val codeFg = MaterialTheme.colorScheme.primary
 
@@ -140,8 +154,11 @@ fun MarkdownContent(
                             2 -> MaterialTheme.typography.titleMedium
                             else -> MaterialTheme.typography.titleSmall
                         }
+                        val styled = remember(block.text, codeBg, codeFg) {
+                            parseInlineStyles(block.text, codeBg, codeFg)
+                        }
                         Text(
-                            text = parseInlineStyles(block.text, codeBg, codeFg),
+                            text = styled,
                             style = style,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSurface,
@@ -149,13 +166,19 @@ fun MarkdownContent(
                         )
                     }
                     is MdBlock.Paragraph -> {
+                        val styled = remember(block.text, codeBg, codeFg) {
+                            parseInlineStyles(block.text, codeBg, codeFg)
+                        }
                         Text(
-                            text = parseInlineStyles(block.text, codeBg, codeFg),
+                            text = styled,
                             style = MaterialTheme.typography.bodyLarge,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
                     }
                     is MdBlock.Bullet -> {
+                        val styled = remember(block.text, codeBg, codeFg) {
+                            parseInlineStyles(block.text, codeBg, codeFg)
+                        }
                         Row(modifier = Modifier.fillMaxWidth().padding(start = 4.dp)) {
                             Text(
                                 text = "•",
@@ -165,7 +188,7 @@ fun MarkdownContent(
                                 modifier = Modifier.width(16.dp),
                             )
                             Text(
-                                text = parseInlineStyles(block.text, codeBg, codeFg),
+                                text = styled,
                                 style = MaterialTheme.typography.bodyLarge,
                                 color = MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.weight(1f),
@@ -173,25 +196,31 @@ fun MarkdownContent(
                         }
                     }
                     is MdBlock.Quote -> {
+                        val styled = remember(block.text, codeBg, codeFg) {
+                            parseInlineStyles(block.text, codeBg, codeFg)
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                                .padding(10.dp),
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(AppSurfaces.chatCardContainer())
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.Top,
                         ) {
-                            Box(
+                            Icon(
+                                imageVector = Icons.Rounded.FormatQuote,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.75f),
                                 modifier = Modifier
-                                    .width(3.dp)
-                                    .height(20.dp)
-                                    .clip(RoundedCornerShape(2.dp))
-                                    .background(MaterialTheme.colorScheme.primary),
+                                    .padding(top = 1.dp)
+                                    .size(18.dp),
                             )
-                            Spacer(Modifier.width(10.dp))
+                            Spacer(Modifier.width(8.dp))
                             Text(
-                                text = parseInlineStyles(block.text, codeBg, codeFg),
+                                text = styled,
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
                             )
                         }
                     }
@@ -217,22 +246,16 @@ private fun CodeBlockCard(language: String, code: String) {
     }
 
     Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLowest,
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(
-                width = 0.75.dp,
-                color = MaterialTheme.colorScheme.outlineVariant,
-                shape = RoundedCornerShape(16.dp),
-            ),
+        shape = RoundedCornerShape(18.dp),
+        color = AppSurfaces.chatCardContainer(),
+        modifier = Modifier.fillMaxWidth(),
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f))
-                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.7f))
+                    .padding(horizontal = 14.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {

@@ -3,7 +3,6 @@ package com.antigravity.remote.ui
 import android.app.Application
 import android.net.Uri
 import android.provider.OpenableColumns
-import android.util.Base64
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.antigravity.remote.data.*
@@ -16,15 +15,14 @@ import com.antigravity.remote.ui.components.collectActiveIslandSessions
 import com.antigravity.remote.ui.components.selectPrimaryQuotaBucket
 import com.antigravity.remote.ui.components.shortWorkspaceName
 import com.antigravity.remote.ui.theme.ThemeMode
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.util.UUID
+import kotlin.random.Random
 
 enum class MainTab { CHAT, SESSIONS, WORKSPACE, CONTROL }
 
@@ -125,12 +123,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var lastFullSyncAtMs = 0L
     private var noticeDismissJob: Job? = null
     private var syncJob: Job? = null
+    private var lightSyncJob: Job? = null
+    private var conversationSearchJob: Job? = null
     private var idleRecheckJob: Job? = null
+    private var deltaFlushJob: Job? = null
+    private var ackWatchdogJob: Job? = null
     private var previousWsState: WsConnectionState = WsConnectionState.DISCONNECTED
     private var lastTaskCompletionNoticeAtMs: Long = 0L
     private var trackedHostIdForRunDiff: String? = null
     private val handledTerminalRunIds = LinkedHashMap<String, Long>()
     private val recentlyCompletedConvAtMs = mutableMapOf<String, Long>()
+
+    // Delta batching buffers & per-run sequence tracking for backpressure catch-up
+    private val pendingTextDeltas = mutableMapOf<String, StringBuilder>()
+    private val pendingThoughtDeltas = mutableMapOf<String, StringBuilder>()
+    private val lastSeqByRun = mutableMapOf<String, Int>()
+    private val gapSyncInFlightRuns = mutableSetOf<String>()
+
+    private data class PendingSendAck(
+        val runId: String,
+        val clearComposer: Boolean,
+        val conversationId: String?,
+        val displayPrompt: String,
+        val userMsg: ChatMessageItem,
+        val streamingAssistant: ChatMessageItem,
+        val startedAtMs: Long,
+    )
+
+    private var pendingSendAck: PendingSendAck? = null
 
     private data class IslandSyncSnapshot(
         val showConnectScreen: Boolean,
@@ -156,6 +176,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         viewModelScope.launch {
+            hostStore.migratePlaintextTokensIfNeeded()
             hostStore.prefsFlow.collect { prefs ->
                 _uiState.update { it.copy(prefs = prefs) }
                 val active = prefs.activeHost
@@ -285,16 +306,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (!shouldMaintainConnection) {
                     reconnectAttempt = 0
                     ticksSincePoll = 0
+                    // Close lingering socket once background active runs finish and keep-alive is disabled
+                    if (st.wsState != WsConnectionState.DISCONNECTED) {
+                        client.disconnectWebSocket()
+                    }
                     continue
                 }
 
                 when (st.wsState) {
                     WsConnectionState.CONNECTED -> {
                         reconnectAttempt = 0
-                        // Send periodic ping to detect half-open sockets after network handoffs
+                        // Send periodic ping and enforce pong deadline to detect half-open sockets
                         if (!client.isSocketHealthy(maxStaleMs = 20_000L)) {
                             val pingOk = client.sendPing()
-                            if (!pingOk) {
+                            if (!pingOk || !client.isSocketHealthy(maxStaleMs = 30_000L)) {
                                 client.connectWebSocket(activeHost, force = true)
                             }
                         }
@@ -319,18 +344,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val backoffSteps = when {
                             reconnectAttempt <= 2 -> 1
                             reconnectAttempt <= 4 -> 2
-                            else -> 3
+                            reconnectAttempt <= 7 -> 3
+                            else -> 5
                         }
                         if (reconnectAttempt == 1 || reconnectAttempt % backoffSteps == 0) {
-                            if (activeHost.preferredChannel == TransportChannel.AUTO && activeHost.hasMultipleChannels) {
-                                client.resolveAndFetchStatus(activeHost).onSuccess { conn ->
-                                    val synced = mergeProfileWithStatus(activeHost, conn.status)
-                                    client.connectWebSocket(synced, force = true, baseUrlOverride = conn.activeBaseUrl)
+                            delay(Random.nextLong(150L, 900L))
+                            val latestHost = _uiState.value.prefs.activeHost ?: continue
+                            if (latestHost.id != activeHost.id || _uiState.value.showConnectScreen) continue
+                            if (latestHost.preferredChannel == TransportChannel.AUTO && latestHost.hasMultipleChannels) {
+                                client.resolveAndFetchStatus(latestHost).onSuccess { conn ->
+                                    if (_uiState.value.prefs.activeHost?.id == latestHost.id) {
+                                        val synced = mergeProfileWithStatus(latestHost, conn.status)
+                                        client.connectWebSocket(synced, force = true, baseUrlOverride = conn.activeBaseUrl)
+                                    }
                                 }.onFailure {
-                                    client.connectWebSocket(activeHost, force = true)
+                                    if (_uiState.value.prefs.activeHost?.id == latestHost.id) {
+                                        client.connectWebSocket(latestHost, force = true)
+                                    }
                                 }
                             } else {
-                                client.connectWebSocket(activeHost, force = true)
+                                client.connectWebSocket(latestHost, force = true)
                             }
                         }
                     }
@@ -342,32 +375,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun refreshActiveRunsAndLightSync() {
-        viewModelScope.launch {
+        if (lightSyncJob?.isActive == true) return
+        val expectedGen = client.currentGeneration()
+        val expectedHostId = _uiState.value.prefs.activeHost?.id
+        lightSyncJob = viewModelScope.launch {
             val before = _uiState.value
             val prevRuns = before.activeRuns
             val prevConvs = before.conversations
             val hadActiveRuns = prevRuns.isNotEmpty()
             var latestRuns = prevRuns
             client.fetchActiveRuns().onSuccess { res ->
+                if (client.currentGeneration() != expectedGen || _uiState.value.prefs.activeHost?.id != expectedHostId) {
+                    return@launch
+                }
                 latestRuns = res.runs
                 _uiState.update { it.copy(activeRuns = res.runs) }
                 reconcileMissedRunCompletion(res.runs)
             }
             val cur = _uiState.value
+            if (client.currentGeneration() != expectedGen || cur.prefs.activeHost?.id != expectedHostId) return@launch
             val shouldSyncConversations = cur.prefs.keepConnectedInBackground ||
                 cur.conversations.any { it.notFullyIdle } ||
                 hadActiveRuns ||
                 latestRuns.isNotEmpty()
             var nextConvs = cur.conversations
             if (shouldSyncConversations) {
-                client.fetchConversations(query = cur.sessionSearchQuery).onSuccess { res ->
+                val queryAtStart = cur.sessionSearchQuery
+                client.fetchConversations(query = queryAtStart).onSuccess { res ->
+                    if (client.currentGeneration() != expectedGen ||
+                        _uiState.value.prefs.activeHost?.id != expectedHostId ||
+                        _uiState.value.sessionSearchQuery != queryAtStart
+                    ) {
+                        return@onSuccess
+                    }
                     val sanitized = sanitizeConversations(res.conversations, _uiState.value.activeRuns)
                     nextConvs = sanitized
                     _uiState.update { it.copy(conversations = sanitized) }
                 }
             }
             detectAndNotifyCompletedRemoteTasks(
-                hostId = cur.prefs.activeHost?.id,
+                hostId = expectedHostId,
                 prevRuns = prevRuns,
                 nextRuns = latestRuns,
                 prevConvs = prevConvs,
@@ -585,7 +632,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(isConnecting = true, connectError = null) }
             val trimmed = rawQr.trim()
             val parsed = runCatching { client.json.decodeFromString<QrPairPayload>(trimmed) }.getOrNull()
-            if (parsed == null || parsed.token.isBlank() || (parsed.host.isBlank() && parsed.tunnelUrl.isNullOrBlank())) {
+            val hasCredential = parsed != null && (parsed.token.isNotBlank() || !parsed.pairingCode.isNullOrBlank())
+            if (parsed == null || !hasCredential || (parsed.host.isBlank() && parsed.tunnelUrl.isNullOrBlank())) {
                 _uiState.update { it.copy(isConnecting = false, connectError = "无效的 Antigravity 配对二维码") }
                 return@launch
             }
@@ -604,14 +652,64 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     TransportChannel.TAILSCALE
                 }
             }
+
+            // QR v3 uses a one-time pairingCode to mint a per-device revocable token
+            val pairingCode = parsed.pairingCode?.trim().orEmpty()
+            var resolvedToken = parsed.token.trim()
+            var resolvedHost = if (isHostOnlyTunnel) "" else cleanHost
+            var resolvedPort = parsed.port
+            var resolvedUseHttps = if (isHostOnlyTunnel) false else parsed.useHttps
+            var resolvedTunnel = normalizedTunnel
+            var resolvedName = parsed.name.ifBlank { cleanHost.ifBlank { tunnelHost ?: "Antigravity PC" } }
+
+            if (resolvedToken.isBlank() && pairingCode.isNotBlank()) {
+                val directBase = if (!isHostOnlyTunnel && cleanHost.isNotBlank()) {
+                    val scheme = if (parsed.useHttps) "https" else "http"
+                    "$scheme://$cleanHost:${parsed.port}"
+                } else null
+                val candidates = when (preferred) {
+                    TransportChannel.CLOUDFLARED -> listOfNotNull(normalizedTunnel, directBase)
+                    TransportChannel.TAILSCALE -> listOfNotNull(directBase, normalizedTunnel)
+                    TransportChannel.AUTO -> listOfNotNull(directBase, normalizedTunnel)
+                }
+                var exchanged: PairExchangeResponse? = null
+                var lastErr: Throwable? = null
+                for (base in candidates) {
+                    val res = client.exchangePairingCode(base, pairingCode)
+                    if (res.isSuccess) {
+                        exchanged = res.getOrNull()
+                        break
+                    } else {
+                        lastErr = res.exceptionOrNull()
+                    }
+                }
+                if (exchanged == null || exchanged.token.isBlank()) {
+                    _uiState.update {
+                        it.copy(
+                            isConnecting = false,
+                            connectError = lastErr?.message ?: "扫码配对失败：一次性配对码无效或已过期，请刷新二维码重试",
+                        )
+                    }
+                    return@launch
+                }
+                resolvedToken = exchanged.token.trim()
+                if (exchanged.hostName.isNotBlank()) resolvedName = exchanged.hostName
+                exchanged.tailscaleIp?.takeIf { it.isNotBlank() }?.let {
+                    resolvedHost = it
+                    resolvedPort = exchanged.port
+                    resolvedUseHttps = false
+                }
+                normalizeTunnelBaseUrl(exchanged.cloudflaredUrl)?.let { resolvedTunnel = it }
+            }
+
             val profile = HostProfile(
                 id = UUID.randomUUID().toString(),
-                name = parsed.name.ifBlank { cleanHost.ifBlank { tunnelHost ?: "Antigravity PC" } },
-                host = if (isHostOnlyTunnel) "" else cleanHost,
-                port = parsed.port,
-                token = parsed.token.trim(),
-                useHttps = if (isHostOnlyTunnel) false else parsed.useHttps,
-                tunnelUrl = normalizedTunnel,
+                name = resolvedName,
+                host = resolvedHost,
+                port = resolvedPort,
+                token = resolvedToken,
+                useHttps = resolvedUseHttps,
+                tunnelUrl = resolvedTunnel,
                 preferredChannel = preferred,
             )
             verifyAndActivateHost(profile)
@@ -1301,10 +1399,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun sendPrompt(overridePrompt: String? = null) {
-        val state = _uiState.value
-        val prompt = (overridePrompt ?: state.composerText).trim()
-        val attachmentsToSend = if (overridePrompt == null) state.pendingAttachments else emptyList()
-        if ((prompt.isEmpty() && attachmentsToSend.isEmpty()) || state.activeRunId != null || state.isUploadingAttachments) return
+        val snapshot = _uiState.value
+        val prompt = (overridePrompt ?: snapshot.composerText).trim()
+        val attachmentsToSend = if (overridePrompt == null) snapshot.pendingAttachments else emptyList()
+        if ((prompt.isEmpty() && attachmentsToSend.isEmpty()) ||
+            snapshot.activeRunId != null ||
+            snapshot.isUploadingAttachments ||
+            pendingSendAck != null
+        ) return
+
+        // Pin destination host, connection generation, conversation, and workspace at send start
+        val targetHostId = snapshot.prefs.activeHost?.id
+        val targetGen = client.currentGeneration()
+        val targetConvId = snapshot.currentConversationId
+        val targetWorkspace = snapshot.selectedWorkspace
+        val targetModel = snapshot.selectedModel
+        val targetMode = snapshot.selectedMode
+        val targetEffort = snapshot.selectedEffort
+        val targetSandbox = snapshot.sandboxEnabled
 
         viewModelScope.launch {
             val uploaded = mutableListOf<UploadedAttachment>()
@@ -1314,29 +1426,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { it.copy(isUploadingAttachments = true) }
                 val cr = getApplication<Application>().contentResolver
                 for (att in attachmentsToSend) {
-                    val bytes = withContext(Dispatchers.IO) {
-                        runCatching {
-                            cr.openInputStream(Uri.parse(att.uriString))?.use { it.readBytes() }
-                        }.getOrNull()
-                    }
-                    if (bytes == null || bytes.isEmpty()) {
-                        _uiState.update { it.copy(isUploadingAttachments = false) }
-                        showIslandNotice(
-                            title = "无法读取附件",
-                            subtitle = att.name,
-                            chipText = "失败",
-                            tone = IslandNoticeTone.ERROR,
-                        )
-                        return@launch
-                    }
-                    val b64 = withContext(Dispatchers.Default) {
-                        Base64.encodeToString(bytes, Base64.NO_WRAP)
-                    }
-                    val uploadRes = client.uploadAttachment(
-                        workspace = state.selectedWorkspace,
+                    val uploadRes = client.uploadAttachmentStream(
+                        contentResolver = cr,
+                        uri = Uri.parse(att.uriString),
+                        workspace = targetWorkspace,
                         fileName = att.name,
                         mimeType = att.mimeType,
-                        dataBase64 = b64,
+                        knownSize = att.size,
                     )
                     val remote = uploadRes.getOrNull()?.attachment
                     if (remote == null) {
@@ -1364,7 +1460,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { it.copy(isUploadingAttachments = false) }
             }
 
-            val curState = _uiState.value
+            // Abort sending cleanly if the user switched host, connection, conversation, or workspace during upload
+            val afterUpload = _uiState.value
+            val targetChanged = afterUpload.prefs.activeHost?.id != targetHostId ||
+                client.currentGeneration() != targetGen ||
+                afterUpload.currentConversationId != targetConvId ||
+                afterUpload.selectedWorkspace != targetWorkspace
+            if (targetChanged) {
+                showIslandNotice(
+                    title = "发送目标已切换，已取消发送",
+                    subtitle = "草稿与附件已保留，请确认目标后重新发送",
+                    chipText = "已取消",
+                    tone = IslandNoticeTone.WARNING,
+                    durationMs = 3400L,
+                )
+                return@launch
+            }
+
             val runId = UUID.randomUUID().toString()
             val displayPrompt = prompt.ifBlank {
                 if (msgAttachments.size == 1) "请查看附件：${msgAttachments.first().name}"
@@ -1372,7 +1484,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             val userMsg = ChatMessageItem(
                 id = "local-u-$runId",
-                stepIndex = curState.messages.size,
+                stepIndex = afterUpload.messages.size,
                 role = "user",
                 type = "USER_INPUT",
                 content = displayPrompt,
@@ -1381,32 +1493,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             val streamingAssistant = ChatMessageItem(
                 id = "stream-$runId",
-                stepIndex = curState.messages.size + 1,
+                stepIndex = afterUpload.messages.size + 1,
                 role = "assistant",
                 type = "AGENT_RESPONSE",
                 content = "",
                 thought = "",
-                model = curState.selectedModel,
+                model = targetModel,
                 status = "ACTIVE",
                 isStreaming = true,
             )
 
+            val startedMs = System.currentTimeMillis()
+            val pendingAck = PendingSendAck(
+                runId = runId,
+                clearComposer = overridePrompt == null,
+                conversationId = targetConvId,
+                displayPrompt = displayPrompt,
+                userMsg = userMsg,
+                streamingAssistant = streamingAssistant,
+                startedAtMs = startedMs,
+            )
+            pendingSendAck = pendingAck
+
             val sent = client.sendPromptWs(
                 runId = runId,
                 prompt = prompt,
-                conversationId = curState.currentConversationId,
-                workspace = curState.selectedWorkspace,
-                model = curState.selectedModel,
-                mode = curState.selectedMode,
-                effort = curState.selectedEffort,
-                sandbox = curState.sandboxEnabled,
+                conversationId = targetConvId,
+                workspace = targetWorkspace,
+                model = targetModel,
+                mode = targetMode,
+                effort = targetEffort,
+                sandbox = targetSandbox,
                 attachments = uploaded,
             )
 
             if (!sent) {
+                pendingSendAck = null
                 showIslandNotice(
                     title = "连接已断开，正在重连",
-                    subtitle = "重连成功后可重新发送消息",
+                    subtitle = "草稿已保留，重连成功后可重新发送",
                     chipText = "重连中",
                     tone = IslandNoticeTone.WARNING,
                 )
@@ -1414,26 +1539,56 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
-            val startedMs = System.currentTimeMillis()
-            curState.currentConversationId?.takeIf { it.isNotBlank() }?.let {
-                recentlyCompletedConvAtMs.remove(it)
+            // Watchdog: verify run acceptance via GET /api/runs/:runId if server ACK doesn't arrive within 6s
+            ackWatchdogJob?.cancel()
+            ackWatchdogJob = viewModelScope.launch {
+                delay(6_000L)
+                val stillPending = pendingSendAck ?: return@launch
+                if (stillPending.runId != runId) return@launch
+                val statusRes = client.fetchRunStatus(runId).getOrNull()
+                if (statusRes != null && (statusRes.status == "running" || statusRes.status == "completed")) {
+                    confirmPendingSendAck(stillPending)
+                    if (statusRes.status == "completed") {
+                        syncAllData(syncCurrentChat = true, showNotice = false)
+                    }
+                } else {
+                    pendingSendAck = null
+                    showIslandNotice(
+                        title = "未收到 PC 端确认",
+                        subtitle = "草稿已保留，请检查连接后重试发送",
+                        chipText = "未确认",
+                        tone = IslandNoticeTone.WARNING,
+                        durationMs = 3600L,
+                    )
+                }
             }
-            _uiState.update { cur ->
-                cur.copy(
-                    composerText = if (overridePrompt == null) "" else cur.composerText,
-                    pendingAttachments = if (overridePrompt == null) emptyList() else cur.pendingAttachments,
-                    activeRunId = runId,
-                    activeRunStartedAtMs = startedMs,
-                    activeRunPhase = "starting",
-                    activeRunLastTool = null,
-                    currentConversationTitle = if (cur.currentConversationId == null && cur.messages.isEmpty()) {
-                        displayPrompt.take(28)
-                    } else cur.currentConversationTitle,
-                    messages = cur.messages + userMsg + streamingAssistant,
-                )
-            }
-            refreshActiveRuns()
         }
+    }
+
+    private fun confirmPendingSendAck(pending: PendingSendAck) {
+        if (pendingSendAck?.runId != pending.runId) return
+        pendingSendAck = null
+        ackWatchdogJob?.cancel()
+        ackWatchdogJob = null
+        pending.conversationId?.takeIf { it.isNotBlank() }?.let {
+            recentlyCompletedConvAtMs.remove(it)
+        }
+        _uiState.update { cur ->
+            val alreadyInserted = cur.messages.any { it.id == pending.userMsg.id || it.id == pending.streamingAssistant.id }
+            cur.copy(
+                composerText = if (pending.clearComposer) "" else cur.composerText,
+                pendingAttachments = if (pending.clearComposer) emptyList() else cur.pendingAttachments,
+                activeRunId = pending.runId,
+                activeRunStartedAtMs = pending.startedAtMs,
+                activeRunPhase = cur.activeRunPhase.ifBlank { "starting" },
+                activeRunLastTool = null,
+                currentConversationTitle = if (cur.currentConversationId == null && cur.messages.isEmpty()) {
+                    pending.displayPrompt.take(28)
+                } else cur.currentConversationTitle,
+                messages = if (alreadyInserted) cur.messages else cur.messages + pending.userMsg + pending.streamingAssistant,
+            )
+        }
+        refreshActiveRuns()
     }
 
     fun abortCurrentRun() {
@@ -1753,8 +1908,107 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun flushBufferedDeltasNow() {
+        deltaFlushJob?.cancel()
+        deltaFlushJob = null
+        if (pendingTextDeltas.isEmpty() && pendingThoughtDeltas.isEmpty()) return
+
+        val textBatch = pendingTextDeltas.mapValues { it.value.toString() }
+        val thoughtBatch = pendingThoughtDeltas.mapValues { it.value.toString() }
+        pendingTextDeltas.clear()
+        pendingThoughtDeltas.clear()
+
+        _uiState.update { cur ->
+            var nextPhase = cur.activeRunPhase
+            val updatedMessages = cur.messages.map { m ->
+                if (!m.id.startsWith("stream-")) return@map m
+                val runId = m.id.removePrefix("stream-")
+                val tDelta = textBatch[runId]
+                val thDelta = thoughtBatch[runId]
+                if (tDelta == null && thDelta == null) {
+                    m
+                } else {
+                    if (cur.activeRunId == runId) {
+                        if (tDelta != null) nextPhase = "responding"
+                        else if (thDelta != null && nextPhase != "responding") nextPhase = "thinking"
+                    }
+                    m.copy(
+                        content = if (tDelta != null) m.content + tDelta else m.content,
+                        thought = if (thDelta != null) m.thought.orEmpty() + thDelta else m.thought,
+                    )
+                }
+            }
+            cur.copy(activeRunPhase = nextPhase, messages = updatedMessages)
+        }
+    }
+
+    private fun scheduleDeltaFlush() {
+        if (deltaFlushJob?.isActive == true) return
+        deltaFlushJob = viewModelScope.launch {
+            delay(50L)
+            flushBufferedDeltasNow()
+        }
+    }
+
+    private fun checkRunSequenceGap(ev: StreamEvent) {
+        val runId = ev.runId
+        val seq = ev.seq ?: return
+        if (runId.isBlank()) return
+        val prev = lastSeqByRun[runId]
+        lastSeqByRun[runId] = seq
+        if (prev != null && seq > prev + 1 && gapSyncInFlightRuns.add(runId)) {
+            viewModelScope.launch {
+                try {
+                    client.fetchRunStatus(runId).onSuccess { snap ->
+                        _uiState.update { cur ->
+                            cur.copy(
+                                messages = cur.messages.map { m ->
+                                    if (m.id == "stream-$runId") {
+                                        val syncedContent = snap.accumulatedText
+                                            ?.takeIf { it.length > m.content.length } ?: m.content
+                                        val syncedThought = snap.accumulatedThought
+                                            ?.takeIf { it.length > m.thought.orEmpty().length } ?: m.thought
+                                        m.copy(content = syncedContent, thought = syncedThought)
+                                    } else m
+                                },
+                            )
+                        }
+                    }
+                } finally {
+                    gapSyncInFlightRuns.remove(runId)
+                }
+            }
+        }
+    }
+
     private fun handleStreamEvent(ev: StreamEvent) {
+        checkRunSequenceGap(ev)
+
+        // If an older bridge without run_ack emits run_started/init directly, treat as implicit ACK
+        if ((ev.type == "run_started" || ev.type == "init") && pendingSendAck?.runId == ev.runId) {
+            pendingSendAck?.let { confirmPendingSendAck(it) }
+        }
+
         when (ev.type) {
+            "run_ack" -> {
+                val pending = pendingSendAck
+                if (pending != null && (pending.runId == ev.runId || ev.runId.isBlank())) {
+                    if (ev.accepted == true) {
+                        confirmPendingSendAck(pending)
+                    } else {
+                        pendingSendAck = null
+                        ackWatchdogJob?.cancel()
+                        ackWatchdogJob = null
+                        showIslandNotice(
+                            title = "消息被拒绝",
+                            subtitle = ev.error ?: "PC 端未能接受该请求，草稿已保留",
+                            chipText = "已拒绝",
+                            tone = IslandNoticeTone.ERROR,
+                            durationMs = 3600L,
+                        )
+                    }
+                }
+            }
             "connected" -> {
                 ev.activeRuns?.let { remoteRuns ->
                     val now = System.currentTimeMillis()
@@ -1802,31 +2056,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             "thought_delta" -> {
                 val delta = ev.thought ?: return
-                _uiState.update { cur ->
-                    cur.copy(
-                        activeRunPhase = if (cur.activeRunId == ev.runId) "thinking" else cur.activeRunPhase,
-                        messages = cur.messages.map { m ->
-                            if (m.id == "stream-${ev.runId}") {
-                                m.copy(thought = (m.thought.orEmpty()) + delta)
-                            } else m
-                        },
-                    )
-                }
+                if (ev.runId.isBlank()) return
+                pendingThoughtDeltas.getOrPut(ev.runId) { StringBuilder() }.append(delta)
+                scheduleDeltaFlush()
             }
             "text_delta" -> {
                 val delta = ev.text ?: return
-                _uiState.update { cur ->
-                    cur.copy(
-                        activeRunPhase = if (cur.activeRunId == ev.runId) "responding" else cur.activeRunPhase,
-                        messages = cur.messages.map { m ->
-                            if (m.id == "stream-${ev.runId}") {
-                                m.copy(content = m.content + delta)
-                            } else m
-                        },
-                    )
-                }
+                if (ev.runId.isBlank()) return
+                pendingTextDeltas.getOrPut(ev.runId) { StringBuilder() }.append(delta)
+                scheduleDeltaFlush()
             }
             "tool_step" -> {
+                flushBufferedDeltasNow()
                 val toolId = "tool-${ev.runId}-${ev.stepIndex ?: 0}"
                 val toolMsg = ChatMessageItem(
                     id = toolId,
@@ -1856,12 +2097,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             "step_done" -> {
+                flushBufferedDeltasNow()
                 val convId = ev.conversationId ?: _uiState.value.currentConversationId
                 if (!convId.isNullOrBlank()) {
                     refreshContextUsage(convId, userInitiated = false)
                 }
             }
             "result" -> {
+                flushBufferedDeltasNow()
+                lastSeqByRun.remove(ev.runId)
                 val before = _uiState.value
                 val convId = ev.conversationId ?: before.currentConversationId
                 val isLocal = before.activeRunId == ev.runId
@@ -1903,6 +2147,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             "error" -> {
+                flushBufferedDeltasNow()
+                lastSeqByRun.remove(ev.runId)
                 val convId = ev.conversationId ?: _uiState.value.currentConversationId
                 finalizeRunState(
                     runId = ev.runId,
@@ -1930,6 +2176,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             "aborted" -> {
+                flushBufferedDeltasNow()
+                lastSeqByRun.remove(ev.runId)
                 val convId = ev.conversationId ?: _uiState.value.currentConversationId
                 finalizeRunState(
                     runId = ev.runId,
@@ -1975,21 +2223,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateSessionSearch(query: String) {
         _uiState.update { it.copy(sessionSearchQuery = query) }
-        refreshConversations(query)
+        refreshConversations(query = query, debounceMs = if (query.isBlank()) 0L else 220L)
     }
 
-    fun refreshConversations(query: String = _uiState.value.sessionSearchQuery) {
-        viewModelScope.launch {
+    fun refreshConversations(
+        query: String = _uiState.value.sessionSearchQuery,
+        debounceMs: Long = 0L,
+    ) {
+        conversationSearchJob?.cancel()
+        val expectedHostId = _uiState.value.prefs.activeHost?.id
+        conversationSearchJob = viewModelScope.launch {
+            if (debounceMs > 0L) {
+                delay(debounceMs)
+            }
             _uiState.update { it.copy(isLoadingConversations = true) }
             client.fetchConversations(query = query).fold(
                 onSuccess = { res ->
-                    val activeRuns = _uiState.value.activeRuns
-                    val sanitized = sanitizeConversations(res.conversations, activeRuns)
+                    val cur = _uiState.value
+                    if (cur.prefs.activeHost?.id != expectedHostId || cur.sessionSearchQuery != query) {
+                        return@launch
+                    }
+                    val sanitized = sanitizeConversations(res.conversations, cur.activeRuns)
                     _uiState.update { it.copy(conversations = sanitized, isLoadingConversations = false) }
-                    scheduleIdleRecheckIfNeeded(sanitized, activeRuns)
+                    scheduleIdleRecheckIfNeeded(sanitized, cur.activeRuns)
                 },
-                onFailure = {
-                    _uiState.update { it.copy(isLoadingConversations = false) }
+                onFailure = { err ->
+                    val cur = _uiState.value
+                    if (cur.prefs.activeHost?.id == expectedHostId && cur.sessionSearchQuery == query) {
+                        _uiState.update { it.copy(isLoadingConversations = false) }
+                        if (query.isNotBlank()) {
+                            showIslandNotice(
+                                title = "搜索会话失败",
+                                subtitle = err.message ?: "请检查网络后重试",
+                                chipText = "重试",
+                                tone = IslandNoticeTone.WARNING,
+                            )
+                        }
+                    }
                 },
             )
         }

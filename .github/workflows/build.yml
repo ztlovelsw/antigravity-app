@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   build-bridge:
-    name: Build PC Bridge
+    name: Build & Test PC Bridge
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -36,13 +36,40 @@ jobs:
           cache: 'npm'
           cache-dependency-path: pc-bridge/package-lock.json
 
-      - name: Install dependencies and build
+      - name: Install dependencies, build, and test
         run: |
           npm ci
           npm run build
+          npm test
+
+  verify-scripts:
+    name: Verify Windows Launch Scripts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+
+      - name: Validate PowerShell script syntax
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($script in @("start-bridge.ps1", "start-cloudflared.ps1")) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path $script).Path,
+              [ref]$tokens,
+              [ref]$errors
+            ) | Out-Null
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error "$script`: $($_.Message)" }
+              exit 1
+            }
+            Write-Host "Validated $script OK"
+          }
 
   build-android:
-    name: Build Android APK
+    name: Build & Lint Android APK
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -56,26 +83,28 @@ jobs:
 
       - name: Accept Android SDK licenses and install SDK packages
         run: |
+          set -euo pipefail
           SDKMANAGER="$(command -v sdkmanager || echo "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager")"
           yes | "${SDKMANAGER}" --licenses >/dev/null 2>&1 || true
-          "${SDKMANAGER}" "platform-tools" "platforms;android-37.0" "build-tools;36.0.0" || true
+          "${SDKMANAGER}" "platform-tools" "platforms;android-37.0" "build-tools;36.0.0"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6.4.1
 
-      - name: Build Debug and Release APKs
+      - name: Lint and Build Debug & Release APKs
         working-directory: android-app
         run: |
           chmod +x ./gradlew
-          ./gradlew :app:assembleDebug :app:assembleRelease --no-daemon --stacktrace
+          ./gradlew :app:lintDebug :app:assembleDebug :app:assembleRelease --no-daemon --stacktrace
 
-      - name: Package APKs and checksums
+      - name: Package APKs, sign, verify, and checksum
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          set -euo pipefail
           mkdir -p dist-apk
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             VERSION="${GITHUB_REF_NAME}"
@@ -91,15 +120,17 @@ jobs:
 
           if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" && -f "${RELEASE_UNSIGNED_APK}" ]]; then
             echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > release.keystore
+            trap 'rm -f release.keystore' EXIT
             APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -name apksigner | sort -V | tail -n1)"
+            SIGNED_APK="dist-apk/antigravity-remote-${VERSION}-release.apk"
             "${APKSIGNER}" sign \
               --ks release.keystore \
               --ks-pass "pass:${ANDROID_KEYSTORE_PASSWORD}" \
               --ks-key-alias "${ANDROID_KEY_ALIAS}" \
               --key-pass "pass:${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}" \
-              --out "dist-apk/antigravity-remote-${VERSION}-release.apk" \
+              --out "${SIGNED_APK}" \
               "${RELEASE_UNSIGNED_APK}"
-            rm -f release.keystore
+            "${APKSIGNER}" verify --verbose "${SIGNED_APK}"
           elif [[ -f "${RELEASE_UNSIGNED_APK}" ]]; then
             cp "${RELEASE_UNSIGNED_APK}" "dist-apk/antigravity-remote-${VERSION}-release-unsigned.apk"
           fi
@@ -114,18 +145,42 @@ jobs:
           path: dist-apk/*
           retention-days: 30
 
+  release:
+    name: Publish GitHub Release
+    needs: [build-bridge, verify-scripts, build-android]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download APK artifacts
+        uses: actions/download-artifact@v5
+        with:
+          name: antigravity-remote-apk
+          path: dist-apk
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
-          cat <<EOF > release-notes.md
-          Automated cloud APK build for ${TAG}.
+          if [[ -f "dist-apk/antigravity-remote-${TAG}-release.apk" ]]; then
+            cat <<EOF > release-notes.md
+          Automated release build for ${TAG}.
 
-          - **Direct install (recommended)**: \`antigravity-remote-${TAG}-debug.apk\` (signed with Android debug key)
-          - **Release build**: unsigned (or signed automatically when \`ANDROID_KEYSTORE_BASE64\` repository secret is configured)
+          - **Recommended install (stably signed)**: \`antigravity-remote-${TAG}-release.apk\` (verified with \`apksigner\`, supports in-place upgrades)
+          - **Debug build (testing only)**: \`antigravity-remote-${TAG}-debug.apk\` (ephemeral CI debug key; not recommended for upgradeable installs)
           EOF
+          else
+            cat <<EOF > release-notes.md
+          Automated build for ${TAG}.
+
+          - **Note**: Repository signing secrets (\`ANDROID_KEYSTORE_BASE64\`) are not configured yet; configure them to publish a stably signed \`release.apk\` supporting in-place upgrades.
+          - **CI Debug APK (testing only)**: \`antigravity-remote-${TAG}-debug.apk\`
+          - **Unsigned Release APK**: \`antigravity-remote-${TAG}-release-unsigned.apk\`
+          EOF
+          fi
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" dist-apk/* --clobber

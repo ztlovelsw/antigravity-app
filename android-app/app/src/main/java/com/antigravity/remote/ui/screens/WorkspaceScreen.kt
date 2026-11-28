@@ -1,10 +1,7 @@
 package com.antigravity.remote.ui.screens
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -18,7 +15,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -27,6 +23,10 @@ import com.antigravity.remote.data.FileEntry
 import com.antigravity.remote.ui.MainUiState
 import com.antigravity.remote.ui.components.EmptyStateView
 import com.antigravity.remote.ui.components.GoogleSectionCard
+import com.antigravity.remote.ui.components.SectionHeader
+import com.antigravity.remote.ui.components.TonalSegmentedControl
+import com.antigravity.remote.ui.components.TonalTextField
+import com.antigravity.remote.ui.components.expressiveGroupShape
 import com.antigravity.remote.ui.components.shortWorkspaceName
 import com.antigravity.remote.ui.theme.*
 
@@ -47,11 +47,12 @@ fun WorkspaceScreen(
     var subTab by remember { mutableIntStateOf(0) } // 0=Files, 1=Git, 2=Terminal
     var showWsPicker by remember { mutableStateOf(false) }
     var terminalInput by remember { mutableStateOf("") }
+    val pageBg = AppSurfaces.pageBackground()
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background),
+            .background(pageBg),
     ) {
         TopAppBar(
             navigationIcon = {
@@ -63,7 +64,7 @@ fun WorkspaceScreen(
                 Surface(
                     onClick = { showWsPicker = true },
                     shape = CircleShape,
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    color = AppSurfaces.cardContainer(),
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -98,39 +99,24 @@ fun WorkspaceScreen(
                     Icon(Icons.Rounded.Refresh, contentDescription = "刷新")
                 }
             },
-            colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
+            colors = TopAppBarDefaults.topAppBarColors(containerColor = pageBg),
         )
 
-        SingleChoiceSegmentedButtonRow(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-        ) {
-            SegmentedButton(
-                selected = subTab == 0,
-                onClick = { subTab = 0 },
-                shape = SegmentedButtonDefaults.itemShape(0, 3),
-                icon = {},
-            ) { Text("文件") }
-            SegmentedButton(
-                selected = subTab == 1,
-                onClick = {
-                    subTab = 1
-                    onRefreshGit()
-                },
-                shape = SegmentedButtonDefaults.itemShape(1, 3),
-                icon = {},
-            ) {
-                val count = state.gitOverview?.changes?.size ?: 0
-                Text(if (count > 0) "Git ($count)" else "Git")
-            }
-            SegmentedButton(
-                selected = subTab == 2,
-                onClick = { subTab = 2 },
-                shape = SegmentedButtonDefaults.itemShape(2, 3),
-                icon = {},
-            ) { Text("终端") }
-        }
+        val gitCount = state.gitOverview?.changes?.size ?: 0
+        TonalSegmentedControl(
+            options = listOf(
+                "文件",
+                if (gitCount > 0) "Git ($gitCount)" else "Git",
+                "终端",
+            ),
+            selectedIndex = subTab,
+            onSelect = { idx ->
+                subTab = idx
+                if (idx == 1) onRefreshGit()
+            },
+            trackColor = AppSurfaces.cardContainer(),
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+        )
 
         when (subTab) {
             0 -> FilesBrowserPane(
@@ -183,23 +169,42 @@ fun WorkspaceScreen(
                     }
                 }
                 Spacer(Modifier.height(12.dp))
-                (state.status?.workspaces ?: emptyList()).forEach { ws ->
-                    ListItem(
-                        headlineContent = { Text(shortWorkspaceName(ws), fontWeight = FontWeight.Medium) },
-                        supportingContent = { Text(ws, style = MaterialTheme.typography.bodySmall) },
-                        leadingContent = { Icon(Icons.Rounded.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
-                        trailingContent = {
-                            if (ws == state.selectedWorkspace) {
-                                Icon(Icons.Rounded.Check, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                            }
-                        },
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(14.dp))
-                            .clickable {
+                val workspaces = state.status?.workspaces ?: emptyList()
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    workspaces.forEachIndexed { idx, ws ->
+                        val selected = ws == state.selectedWorkspace
+                        Surface(
+                            onClick = {
                                 onSelectWorkspace(ws)
                                 showWsPicker = false
                             },
-                    )
+                            shape = expressiveGroupShape(idx, workspaces.size, outerRadius = 20.dp, innerRadius = 6.dp),
+                            color = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                            else AppSurfaces.sheetCardContainer(),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(Icons.Rounded.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                                Spacer(Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(shortWorkspaceName(ws), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        ws,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (selected) {
+                                    Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -239,18 +244,17 @@ fun WorkspaceScreen(
                 }
                 Spacer(Modifier.height(12.dp))
                 Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                    shape = RoundedCornerShape(18.dp),
+                    color = AppSurfaces.sheetCardContainer(),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 460.dp)
-                        .border(0.75.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(16.dp)),
+                        .heightIn(max = 460.dp),
                 ) {
                     Box(
                         modifier = Modifier
                             .verticalScroll(rememberScrollState())
                             .horizontalScroll(rememberScrollState())
-                            .padding(12.dp),
+                            .padding(14.dp),
                     ) {
                         Text(text = file.content, style = CodeTextStyle, color = MaterialTheme.colorScheme.onSurface)
                     }
@@ -283,6 +287,10 @@ private fun FilesBrowserPane(
                     label = { Text("返回上级") },
                     leadingIcon = { Icon(Icons.Rounded.ArrowUpward, contentDescription = null, modifier = Modifier.size(16.dp)) },
                     shape = CircleShape,
+                    border = null,
+                    colors = AssistChipDefaults.assistChipColors(
+                        containerColor = AppSurfaces.cardContainer(),
+                    ),
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
@@ -313,8 +321,8 @@ private fun FilesBrowserPane(
                 items(state.fileEntries, key = { it.relativePath }) { entry ->
                     Surface(
                         onClick = { onOpenFile(entry) },
-                        shape = RoundedCornerShape(16.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        shape = RoundedCornerShape(18.dp),
+                        color = AppSurfaces.cardContainer(),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Row(
@@ -362,7 +370,7 @@ private fun FilesBrowserPane(
 @Composable
 private fun GitChangesPane(state: MainUiState) {
     val git = state.gitOverview
-    val dark = isSystemInDarkTheme()
+    val dark = AppSurfaces.isDark()
 
     if (state.isLoadingGit && git == null) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -406,37 +414,47 @@ private fun GitChangesPane(state: MainUiState) {
         }
 
         if (git.changes.isNotEmpty()) {
-            GoogleSectionCard(title = "变更列表") {
-                git.changes.forEachIndexed { idx, ch ->
-                    if (idx > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        val badgeColor = when {
-                            ch.status.contains("A") || ch.status.contains("?") -> MaterialTheme.colorScheme.tertiary
-                            ch.status.contains("D") -> MaterialTheme.colorScheme.error
-                            else -> MaterialTheme.colorScheme.primary
-                        }
+            Column(modifier = Modifier.fillMaxWidth()) {
+                SectionHeader(title = "变更列表")
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    git.changes.forEachIndexed { idx, ch ->
                         Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = badgeColor.copy(alpha = 0.14f),
+                            shape = expressiveGroupShape(idx, git.changes.size),
+                            color = AppSurfaces.cardContainer(),
+                            modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text(
-                                text = ch.status,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = badgeColor,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                val badgeColor = when {
+                                    ch.status.contains("A") || ch.status.contains("?") -> MaterialTheme.colorScheme.tertiary
+                                    ch.status.contains("D") -> MaterialTheme.colorScheme.error
+                                    else -> MaterialTheme.colorScheme.primary
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = badgeColor.copy(alpha = 0.14f),
+                                ) {
+                                    Text(
+                                        text = ch.status,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = badgeColor,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                    )
+                                }
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    text = ch.path,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            text = ch.path,
-                            style = MaterialTheme.typography.bodyMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
                     }
                 }
             }
@@ -448,7 +466,7 @@ private fun GitChangesPane(state: MainUiState) {
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState())
-                        .padding(10.dp),
+                        .padding(12.dp),
                 ) {
                     git.diff.lines().take(350).forEach { line ->
                         val (bg, fg) = when {
@@ -501,17 +519,22 @@ private fun QuickTerminalPane(
                     label = { Text(cmd) },
                     leadingIcon = { Icon(Icons.Rounded.Terminal, contentDescription = null, modifier = Modifier.size(15.dp)) },
                     shape = CircleShape,
+                    border = null,
+                    colors = AssistChipDefaults.assistChipColors(
+                        containerColor = AppSurfaces.cardContainer(),
+                    ),
                 )
             }
         }
 
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(
+            TonalTextField(
                 value = input,
                 onValueChange = onInputChange,
                 placeholder = { Text("在工作区执行 Shell 命令…") },
                 singleLine = true,
                 shape = CircleShape,
+                containerColor = AppSurfaces.cardContainer(),
                 modifier = Modifier.weight(1f),
             )
             FilledIconButton(
@@ -528,12 +551,11 @@ private fun QuickTerminalPane(
         }
 
         Surface(
-            shape = RoundedCornerShape(20.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLowest,
+            shape = RoundedCornerShape(22.dp),
+            color = AppSurfaces.cardContainer(),
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f)
-                .border(0.75.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(20.dp)),
+                .weight(1f),
         ) {
             val out = state.terminalOutput
             if (out == null) {
@@ -549,8 +571,8 @@ private fun QuickTerminalPane(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f))
-                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                            .background(AppSurfaces.nestedContainer())
+                            .padding(horizontal = 14.dp, vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
@@ -580,7 +602,7 @@ private fun QuickTerminalPane(
                             .fillMaxSize()
                             .verticalScroll(rememberScrollState())
                             .horizontalScroll(rememberScrollState())
-                            .padding(12.dp),
+                            .padding(14.dp),
                     ) {
                         if (out.stdout.isNotBlank()) {
                             Text(out.stdout, style = CodeTextStyle, color = MaterialTheme.colorScheme.onSurface)

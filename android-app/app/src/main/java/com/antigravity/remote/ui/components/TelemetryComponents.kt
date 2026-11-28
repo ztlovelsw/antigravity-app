@@ -9,7 +9,6 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -109,8 +108,8 @@ fun ContextUsageChip(
     Surface(
         onClick = onClick,
         shape = CircleShape,
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        modifier = modifier.border(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f), CircleShape),
+        color = AppSurfaces.chatCardContainer(),
+        modifier = modifier,
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -263,11 +262,9 @@ fun ContextUsageDetailSheet(
 
                 // Hero gauge card
                 Surface(
-                    shape = RoundedCornerShape(22.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .border(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f), RoundedCornerShape(22.dp)),
+                    shape = RoundedCornerShape(24.dp),
+                    color = AppSurfaces.sheetCardContainer(),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
                     Row(
                         modifier = Modifier.padding(18.dp),
@@ -349,45 +346,53 @@ fun ContextUsageDetailSheet(
                             }
                         }
 
-                        GoogleSectionCard {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
                             contextUsage.categories.forEachIndexed { idx, cat ->
-                                if (idx > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
                                 val dotColor = if (cat.key == "free") {
                                     MaterialTheme.colorScheme.outlineVariant
                                 } else {
                                     palette[idx % palette.size]
                                 }
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
+                                Surface(
+                                    shape = expressiveGroupShape(idx, contextUsage.categories.size, outerRadius = 20.dp, innerRadius = 6.dp),
+                                    color = AppSurfaces.sheetCardContainer(),
+                                    modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Box(
+                                    Row(
                                         modifier = Modifier
-                                            .size(9.dp)
-                                            .clip(CircleShape)
-                                            .background(dotColor),
-                                    )
-                                    Spacer(Modifier.width(10.dp))
-                                    Text(
-                                        text = cat.label,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    Text(
-                                        text = formatCompactTokens(cat.tokens),
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                    cat.percent?.let { p ->
-                                        Spacer(Modifier.width(8.dp))
-                                        Text(
-                                            text = "${String.format(Locale.US, "%.1f", p)}%",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.widthIn(min = 40.dp),
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 14.dp, vertical = 11.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(9.dp)
+                                                .clip(CircleShape)
+                                                .background(dotColor),
                                         )
+                                        Spacer(Modifier.width(10.dp))
+                                        Text(
+                                            text = cat.label,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Text(
+                                            text = formatCompactTokens(cat.tokens),
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        cat.percent?.let { p ->
+                                            Spacer(Modifier.width(8.dp))
+                                            Text(
+                                                text = "${String.format(Locale.US, "%.1f", p)}%",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.widthIn(min = 40.dp),
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -396,7 +401,10 @@ fun ContextUsageDetailSheet(
                 }
 
                 // Token metrics grid
-                GoogleSectionCard(title = "最近一次请求 Token 统计") {
+                GoogleSectionCard(
+                    title = "最近一次请求 Token 统计",
+                    containerColor = AppSurfaces.sheetCardContainer(),
+                ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -510,8 +518,8 @@ fun QuotaBadgeChip(
     Surface(
         onClick = onClick,
         shape = CircleShape,
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        modifier = modifier.border(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f), CircleShape),
+        color = AppSurfaces.chatCardContainer(),
+        modifier = modifier,
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -541,6 +549,8 @@ fun QuotaSectionCard(
     isRefreshing: Boolean = false,
     onRefresh: () -> Unit,
     modifier: Modifier = Modifier,
+    containerColor: Color = AppSurfaces.cardContainer(),
+    bucketContainerColor: Color = AppSurfaces.nestedContainer(),
 ) {
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(quota?.fetchedAtMs, quota?.updatedAtMs) {
@@ -556,6 +566,7 @@ fun QuotaSectionCard(
     GoogleSectionCard(
         modifier = modifier,
         title = "剩余额度与重置时间",
+        containerColor = containerColor,
         trailing = {
             TextButton(
                 onClick = onRefresh,
@@ -645,11 +656,20 @@ fun QuotaSectionCard(
                     }
                 }
 
-                quota.buckets.forEachIndexed { idx, bucket ->
-                    if (idx > 0) {
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    quota.buckets.forEach { bucket ->
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = bucketContainerColor,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            QuotaBucketRow(
+                                bucket = bucket,
+                                nowMs = nowMs,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            )
+                        }
                     }
-                    QuotaBucketRow(bucket = bucket, nowMs = nowMs)
                 }
             }
         }
@@ -660,6 +680,7 @@ fun QuotaSectionCard(
 private fun QuotaBucketRow(
     bucket: QuotaBucketItem,
     nowMs: Long,
+    modifier: Modifier = Modifier,
 ) {
     val pct = bucket.remainingPercent.toFloat().coerceIn(0f, 100f)
     val animatedProgress by animateFloatAsState(
@@ -673,7 +694,7 @@ private fun QuotaBucketRow(
         else -> MaterialTheme.colorScheme.tertiary
     }
 
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -764,6 +785,8 @@ fun QuotaDetailSheet(
                 quota = quota,
                 isRefreshing = isRefreshing,
                 onRefresh = onRefresh,
+                containerColor = AppSurfaces.sheetCardContainer(),
+                bucketContainerColor = AppSurfaces.nestedContainer(),
             )
         }
     }

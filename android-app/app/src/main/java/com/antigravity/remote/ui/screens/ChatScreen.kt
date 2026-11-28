@@ -3,6 +3,7 @@ package com.antigravity.remote.ui.screens
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.util.LruCache
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -10,7 +11,6 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -45,7 +45,9 @@ import androidx.compose.ui.unit.dp
 import com.antigravity.remote.data.*
 import com.antigravity.remote.ui.MainUiState
 import com.antigravity.remote.ui.components.*
+import com.antigravity.remote.ui.theme.AppSurfaces
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -103,10 +105,31 @@ fun ChatScreen(
     }
 
     val displayEntries = remember(state.messages) { groupMessagesForDisplay(state.messages) }
+    val coroutineScope = rememberCoroutineScope()
 
-    LaunchedEffect(displayEntries.size, state.messages.lastOrNull()?.content?.length) {
-        if (displayEntries.isNotEmpty()) {
-            listState.animateScrollToItem(displayEntries.lastIndex)
+    val isNearBottom by remember {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            val total = info.totalItemsCount
+            if (total == 0) {
+                true
+            } else {
+                val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
+                lastVisible >= total - 2
+            }
+        }
+    }
+
+    val lastMsg = state.messages.lastOrNull()
+    val tailProgressKey = lastMsg?.let { "${it.id}:${it.content.length}:${it.thought?.length ?: 0}" }
+
+    LaunchedEffect(displayEntries.size, tailProgressKey) {
+        if (displayEntries.isNotEmpty() && isNearBottom) {
+            if (lastMsg?.isStreaming == true) {
+                listState.scrollToItem(displayEntries.lastIndex)
+            } else {
+                listState.animateScrollToItem(displayEntries.lastIndex)
+            }
         }
     }
 
@@ -138,7 +161,7 @@ fun ChatScreen(
             Surface(
                 onClick = { showModelSheet = true },
                 shape = CircleShape,
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                color = AppSurfaces.chatCardContainer(),
                 modifier = Modifier.weight(1f, fill = false),
             ) {
                 Row(
@@ -246,22 +269,43 @@ fun ChatScreen(
                     }
                     item { Spacer(Modifier.height(4.dp)) }
                 }
+
+                // Floating "Back to bottom" pill when user scrolls up to inspect history
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = !isNearBottom,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 14.dp, bottom = 10.dp),
+                ) {
+                    SmallFloatingActionButton(
+                        onClick = {
+                            coroutineScope.launch {
+                                if (displayEntries.isNotEmpty()) {
+                                    listState.animateScrollToItem(displayEntries.lastIndex)
+                                }
+                            }
+                        },
+                        shape = CircleShape,
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        contentColor = MaterialTheme.colorScheme.primary,
+                    ) {
+                        Icon(
+                            Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = "回到底部",
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                }
             }
         }
 
-        // Compact Floating Composer with Icon-Only Agent Context & Telemetry Controls
+        // Borderless Floating Composer with Tonal Grouping
         Surface(
-            shape = RoundedCornerShape(24.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-            tonalElevation = 1.dp,
+            shape = RoundedCornerShape(26.dp),
+            color = AppSurfaces.chatCardContainer(),
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 6.dp)
-                .border(
-                    width = 0.75.dp,
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.75f),
-                    shape = RoundedCornerShape(24.dp),
-                ),
+                .padding(horizontal = 10.dp, vertical = 6.dp),
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 AnimatedVisibility(visible = state.pendingAttachments.isNotEmpty()) {
@@ -389,121 +433,125 @@ fun ChatScreen(
                             )
                         }
 
-                        // Subtle divider separating composer helpers from status/context icons
-                        Box(
-                            modifier = Modifier
-                                .padding(horizontal = 3.dp)
-                                .width(1.dp)
-                                .height(16.dp)
-                                .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
-                        )
+                        // Clean breathing gap & tonal pill grouping instead of vertical divider line
+                        Spacer(Modifier.width(8.dp))
 
-                        // 4. Current Workspace (icon-only, click reveals workspace picker)
-                        IconButton(
-                            onClick = { showWorkspaceSheet = true },
-                            modifier = Modifier.size(34.dp),
+                        Surface(
+                            shape = CircleShape,
+                            color = AppSurfaces.chatNestedContainer().copy(alpha = 0.72f),
                         ) {
-                            Icon(
-                                Icons.Rounded.FolderOpen,
-                                contentDescription = "当前工作区：${shortWorkspaceName(state.selectedWorkspace)}",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(19.dp),
-                            )
-                        }
-
-                        // 5. Context Window Usage (icon-only ring, click reveals context detail sheet)
-                        ContextUsageIconButton(
-                            contextUsage = state.contextUsage,
-                            onClick = {
-                                onRefreshContext(false)
-                                showContextSheet = true
-                            },
-                        )
-
-                        // 6. Quota & Reset Time (icon-only bolt, click reveals quota detail sheet)
-                        QuotaIconButton(
-                            quota = state.quotaSummary,
-                            selectedModel = state.selectedModel,
-                            onClick = {
-                                onRefreshQuota(false)
-                                showQuotaSheet = true
-                            },
-                        )
-
-                        // 7. Execution Mode & Reasoning Effort (icon-only, click reveals mode/effort sheet)
-                        IconButton(
-                            onClick = { showModeEffortSheet = true },
-                            modifier = Modifier.size(34.dp),
-                        ) {
-                            Icon(
-                                Icons.Rounded.Tune,
-                                contentDescription = "执行模式与推理强度",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(19.dp),
-                            )
-                        }
-
-                        // 8. Sandbox Status (icon-only, click reveals status & toggle popover)
-                        Box {
-                            IconButton(
-                                onClick = { showSandboxMenu = true },
-                                modifier = Modifier
-                                    .size(34.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        if (state.sandboxEnabled) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.8f)
-                                        else Color.Transparent,
-                                    ),
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 3.dp, vertical = 1.dp),
                             ) {
-                                Icon(
-                                    if (state.sandboxEnabled) Icons.Rounded.VerifiedUser else Icons.Rounded.Shield,
-                                    contentDescription = if (state.sandboxEnabled) "Sandbox 已开启" else "Sandbox 已关闭",
-                                    tint = if (state.sandboxEnabled) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                            }
-                            DropdownMenu(
-                                expanded = showSandboxMenu,
-                                onDismissRequest = { showSandboxMenu = false },
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .widthIn(min = 220.dp)
-                                        .clickable {
-                                            onToggleSandbox(!state.sandboxEnabled)
-                                            showSandboxMenu = false
-                                        }
-                                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                // 4. Current Workspace (icon-only, click reveals workspace picker)
+                                IconButton(
+                                    onClick = { showWorkspaceSheet = true },
+                                    modifier = Modifier.size(32.dp),
                                 ) {
                                     Icon(
-                                        if (state.sandboxEnabled) Icons.Rounded.VerifiedUser else Icons.Rounded.Shield,
-                                        contentDescription = null,
-                                        tint = if (state.sandboxEnabled) MaterialTheme.colorScheme.primary
-                                        else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(20.dp),
+                                        Icons.Rounded.FolderOpen,
+                                        contentDescription = "当前工作区：${shortWorkspaceName(state.selectedWorkspace)}",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp),
                                     )
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = "Sandbox 沙箱模式",
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.SemiBold,
-                                        )
-                                        Text(
-                                            text = if (state.sandboxEnabled) "已开启 · 隔离执行命令与修改" else "已关闭 · 点击开启安全沙箱",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                }
+
+                                // 5. Context Window Usage (icon-only ring, click reveals context detail sheet)
+                                ContextUsageIconButton(
+                                    contextUsage = state.contextUsage,
+                                    onClick = {
+                                        onRefreshContext(false)
+                                        showContextSheet = true
+                                    },
+                                )
+
+                                // 6. Quota & Reset Time (icon-only bolt, click reveals quota detail sheet)
+                                QuotaIconButton(
+                                    quota = state.quotaSummary,
+                                    selectedModel = state.selectedModel,
+                                    onClick = {
+                                        onRefreshQuota(false)
+                                        showQuotaSheet = true
+                                    },
+                                )
+
+                                // 7. Execution Mode & Reasoning Effort (icon-only, click reveals mode/effort sheet)
+                                IconButton(
+                                    onClick = { showModeEffortSheet = true },
+                                    modifier = Modifier.size(32.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Tune,
+                                        contentDescription = "执行模式与推理强度",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+
+                                // 8. Sandbox Status (icon-only, click reveals status & toggle popover)
+                                Box {
+                                    IconButton(
+                                        onClick = { showSandboxMenu = true },
+                                        modifier = Modifier
+                                            .size(32.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                if (state.sandboxEnabled) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f)
+                                                else Color.Transparent,
+                                            ),
+                                    ) {
+                                        Icon(
+                                            if (state.sandboxEnabled) Icons.Rounded.VerifiedUser else Icons.Rounded.Shield,
+                                            contentDescription = if (state.sandboxEnabled) "Sandbox 已开启" else "Sandbox 已关闭",
+                                            tint = if (state.sandboxEnabled) MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(17.dp),
                                         )
                                     }
-                                    Switch(
-                                        checked = state.sandboxEnabled,
-                                        onCheckedChange = { enabled ->
-                                            onToggleSandbox(enabled)
-                                            showSandboxMenu = false
-                                        },
-                                    )
+                                    DropdownMenu(
+                                        expanded = showSandboxMenu,
+                                        onDismissRequest = { showSandboxMenu = false },
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .widthIn(min = 220.dp)
+                                                .clickable {
+                                                    onToggleSandbox(!state.sandboxEnabled)
+                                                    showSandboxMenu = false
+                                                }
+                                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        ) {
+                                            Icon(
+                                                if (state.sandboxEnabled) Icons.Rounded.VerifiedUser else Icons.Rounded.Shield,
+                                                contentDescription = null,
+                                                tint = if (state.sandboxEnabled) MaterialTheme.colorScheme.primary
+                                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(20.dp),
+                                            )
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = "Sandbox 沙箱模式",
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                )
+                                                Text(
+                                                    text = if (state.sandboxEnabled) "已开启 · 隔离执行命令与修改" else "已关闭 · 点击开启安全沙箱",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                            Switch(
+                                                checked = state.sandboxEnabled,
+                                                onCheckedChange = { enabled ->
+                                                    onToggleSandbox(enabled)
+                                                    showSandboxMenu = false
+                                                },
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -607,30 +655,54 @@ fun ChatScreen(
             ) {
                 Text("Slash 命令与技能", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(12.dp))
-                state.slashCommands.forEach { item ->
-                    ListItem(
-                        headlineContent = {
-                            Text(
-                                item.command,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                        },
-                        supportingContent = { Text(item.description, maxLines = 2, overflow = TextOverflow.Ellipsis) },
-                        leadingContent = {
-                            Icon(
-                                if (item.category == "builtin") Icons.Rounded.Bolt else Icons.Rounded.Extension,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.secondary,
-                            )
-                        },
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(16.dp))
-                            .clickable {
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    state.slashCommands.forEachIndexed { idx, item ->
+                        Surface(
+                            onClick = {
                                 onAppendComposer("${item.command} ")
                                 showSlashSheet = false
                             },
-                    )
+                            shape = expressiveGroupShape(idx, state.slashCommands.size, outerRadius = 20.dp, innerRadius = 6.dp),
+                            color = AppSurfaces.sheetCardContainer(),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                                    modifier = Modifier.size(34.dp),
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            if (item.category == "builtin") Icons.Rounded.Bolt else Icons.Rounded.Extension,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        item.command,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                    Text(
+                                        item.description,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -653,24 +725,41 @@ fun ChatScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Spacer(Modifier.height(12.dp))
-                state.fileEntries.forEach { f ->
-                    ListItem(
-                        headlineContent = { Text(f.name) },
-                        supportingContent = { Text(f.relativePath, style = MaterialTheme.typography.bodySmall) },
-                        leadingContent = {
-                            Icon(
-                                if (f.isDirectory) Icons.Rounded.Folder else Icons.AutoMirrored.Rounded.InsertDriveFile,
-                                contentDescription = null,
-                                tint = if (f.isDirectory) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        },
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(14.dp))
-                            .clickable {
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    state.fileEntries.forEachIndexed { idx, f ->
+                        Surface(
+                            onClick = {
                                 onAppendComposer("@[${f.relativePath}] ")
                                 showFileMentionSheet = false
                             },
-                    )
+                            shape = expressiveGroupShape(idx, state.fileEntries.size, outerRadius = 20.dp, innerRadius = 6.dp),
+                            color = AppSurfaces.sheetCardContainer(),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    if (f.isDirectory) Icons.Rounded.Folder else Icons.AutoMirrored.Rounded.InsertDriveFile,
+                                    contentDescription = null,
+                                    tint = if (f.isDirectory) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Spacer(Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(f.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium)
+                                    Text(
+                                        f.relativePath,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -718,22 +807,51 @@ fun ChatScreen(
                     }
                 }
                 Spacer(Modifier.height(12.dp))
-                (state.status?.workspaces ?: emptyList()).forEach { ws ->
-                    val selected = ws == state.selectedWorkspace
-                    ListItem(
-                        headlineContent = { Text(shortWorkspaceName(ws), fontWeight = FontWeight.Medium) },
-                        supportingContent = { Text(ws, style = MaterialTheme.typography.bodySmall) },
-                        leadingContent = { Icon(Icons.Rounded.FolderOpen, contentDescription = null) },
-                        trailingContent = {
-                            if (selected) Icon(Icons.Rounded.Check, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                        },
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(16.dp))
-                            .clickable {
+                val workspaces = state.status?.workspaces ?: emptyList()
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    workspaces.forEachIndexed { idx, ws ->
+                        val selected = ws == state.selectedWorkspace
+                        Surface(
+                            onClick = {
                                 onSelectWorkspace(ws)
                                 showWorkspaceSheet = false
                             },
-                    )
+                            shape = expressiveGroupShape(idx, workspaces.size, outerRadius = 20.dp, innerRadius = 6.dp),
+                            color = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                            else AppSurfaces.sheetCardContainer(),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    Icons.Rounded.FolderOpen,
+                                    contentDescription = null,
+                                    tint = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Spacer(Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        shortWorkspaceName(ws),
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        ws,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (selected) {
+                                    Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -758,6 +876,12 @@ fun ChatScreen(
                             selected = state.selectedMode == id,
                             onClick = { onSelectMode(id) },
                             label = { Text(label) },
+                            shape = CircleShape,
+                            border = null,
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = AppSurfaces.sheetCardContainer(),
+                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                            ),
                         )
                     }
                 }
@@ -774,6 +898,12 @@ fun ChatScreen(
                             selected = state.selectedEffort == ef,
                             onClick = { onSelectEffort(ef) },
                             label = { Text(ef.uppercase()) },
+                            shape = CircleShape,
+                            border = null,
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = AppSurfaces.sheetCardContainer(),
+                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                            ),
                         )
                     }
                 }
@@ -792,18 +922,30 @@ fun ChatScreen(
             ) {
                 Text("本次对话 Artifacts", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(12.dp))
-                state.artifacts.forEach { art ->
-                    ListItem(
-                        headlineContent = { Text(art.name, fontWeight = FontWeight.Medium) },
-                        supportingContent = { Text(art.relativePath) },
-                        leadingContent = { Icon(Icons.Rounded.Description, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(16.dp))
-                            .clickable {
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    state.artifacts.forEachIndexed { idx, art ->
+                        Surface(
+                            onClick = {
                                 showArtifactsSheet = false
                                 onOpenArtifact(art)
                             },
-                    )
+                            shape = expressiveGroupShape(idx, state.artifacts.size, outerRadius = 20.dp, innerRadius = 6.dp),
+                            color = AppSurfaces.sheetCardContainer(),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(Icons.Rounded.Description, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                                Spacer(Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(art.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium)
+                                    Text(art.relativePath, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -865,12 +1007,11 @@ private fun ChatWelcomeCanvas(
         suggestions.forEach { (icon, title, prompt) ->
             Surface(
                 onClick = { onQuickPrompt(prompt) },
-                shape = RoundedCornerShape(20.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                shape = RoundedCornerShape(22.dp),
+                color = AppSurfaces.chatCardContainer(),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 5.dp)
-                    .border(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f), RoundedCornerShape(20.dp)),
+                    .padding(vertical = 5.dp),
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
@@ -947,25 +1088,50 @@ private fun groupMessagesForDisplay(messages: List<ChatMessageItem>): List<ChatD
     return result
 }
 
+private object ThumbnailMemoryCache {
+    // Bounded 12 MB in-memory LRU cache keyed by "uri#targetPx"
+    private val cache = object : LruCache<String, Bitmap>(12 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
+    }
+
+    fun get(key: String): Bitmap? = cache.get(key)
+    fun put(key: String, bmp: Bitmap) {
+        cache.put(key, bmp)
+    }
+}
+
 @Composable
-private fun rememberUriThumbnail(uriString: String?): Bitmap? {
+private fun rememberUriThumbnail(uriString: String?, targetPx: Int = 320): Bitmap? {
     val context = LocalContext.current
-    var bitmap by remember(uriString) { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(uriString) {
-        if (uriString.isNullOrBlank()) {
+    val cacheKey = remember(uriString, targetPx) {
+        if (uriString.isNullOrBlank()) null else "$uriString#$targetPx"
+    }
+    var bitmap by remember(cacheKey) {
+        mutableStateOf(cacheKey?.let { ThumbnailMemoryCache.get(it) })
+    }
+    LaunchedEffect(cacheKey) {
+        if (cacheKey == null || uriString.isNullOrBlank()) {
             bitmap = null
             return@LaunchedEffect
         }
-        bitmap = withContext(Dispatchers.IO) {
+        ThumbnailMemoryCache.get(cacheKey)?.let { cached ->
+            bitmap = cached
+            return@LaunchedEffect
+        }
+        val decoded = withContext(Dispatchers.IO) {
             runCatching {
                 val uri = Uri.parse(uriString)
                 val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
                 val maxDim = maxOf(opts.outWidth, opts.outHeight).coerceAtLeast(1)
-                val sample = (maxDim / 320).coerceAtLeast(1)
+                val sample = (maxDim / targetPx).coerceAtLeast(1)
                 val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
                 context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decodeOpts) }
             }.getOrNull()
+        }
+        if (decoded != null) {
+            ThumbnailMemoryCache.put(cacheKey, decoded)
+            bitmap = decoded
         }
     }
     return bitmap
@@ -982,9 +1148,7 @@ private fun PendingAttachmentChip(
             Surface(
                 shape = RoundedCornerShape(14.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .border(0.75.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(14.dp)),
+                modifier = Modifier.fillMaxSize(),
             ) {
                 if (thumb != null) {
                     Image(
@@ -1017,9 +1181,7 @@ private fun PendingAttachmentChip(
         Surface(
             shape = RoundedCornerShape(14.dp),
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            modifier = Modifier
-                .height(44.dp)
-                .border(0.75.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(14.dp)),
+            modifier = Modifier.height(44.dp),
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -1160,8 +1322,8 @@ private fun AssistantMessageBlock(msg: ChatMessageItem) {
         if (!msg.thought.isNullOrBlank()) {
             Surface(
                 onClick = { expandThought = !expandThought },
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                shape = RoundedCornerShape(18.dp),
+                color = AppSurfaces.chatCardContainer(),
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(bottom = 10.dp),
@@ -1241,18 +1403,16 @@ private fun ToolCallGroupBlock(
     val allDone = activeTool == null
 
     Surface(
-        shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f), RoundedCornerShape(18.dp)),
+        shape = RoundedCornerShape(20.dp),
+        color = AppSurfaces.chatCardContainer(),
+        modifier = Modifier.fillMaxWidth(),
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clickable { groupExpanded = !groupExpanded }
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .padding(horizontal = 14.dp, vertical = 11.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (allDone) {
@@ -1287,7 +1447,7 @@ private fun ToolCallGroupBlock(
                 if (tools.size > 1) {
                     Surface(
                         shape = CircleShape,
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        color = AppSurfaces.chatNestedContainer(),
                     ) {
                         Text(
                             text = "${tools.size}",
@@ -1310,10 +1470,9 @@ private fun ToolCallGroupBlock(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 10.dp, end = 10.dp, bottom = 10.dp),
+                        .padding(start = 10.dp, end = 10.dp, top = 2.dp, bottom = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
                     tools.forEach { tool ->
                         ToolExecutionPill(
                             msg = tool,
@@ -1338,10 +1497,8 @@ private fun ToolExecutionPill(
     Surface(
         onClick = { if (hasDetails) expanded = !expanded },
         shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLowest,
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f), RoundedCornerShape(14.dp)),
+        color = AppSurfaces.chatNestedContainer(),
+        modifier = Modifier.fillMaxWidth(),
     ) {
         Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {

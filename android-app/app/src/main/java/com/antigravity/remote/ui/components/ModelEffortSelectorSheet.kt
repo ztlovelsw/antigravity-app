@@ -370,69 +370,63 @@ private fun ModelSelectionStep(
                 style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.primary,
                 fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(top = 10.dp, bottom = 6.dp),
+                modifier = Modifier.padding(top = 12.dp, bottom = 6.dp, start = 4.dp),
             )
-            groups.forEach { group ->
-                val isSelected = group.key == selectedBaseKey
-                val effortRange = if (group.variantsByEffort.size >= 2) {
-                    val list = group.supportedEfforts
-                    "${list.first().shortLabel} ~ ${list.last().shortLabel}"
-                } else {
-                    "全档可调"
-                }
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                groups.forEachIndexed { idx, group ->
+                    val isSelected = group.key == selectedBaseKey
+                    val effortRange = if (group.variantsByEffort.size >= 2) {
+                        val list = group.supportedEfforts
+                        "${list.first().shortLabel} ~ ${list.last().shortLabel}"
+                    } else {
+                        "全档可调"
+                    }
 
-                Surface(
-                    onClick = { onSelectBase(group) },
-                    shape = RoundedCornerShape(18.dp),
-                    color = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
-                    else MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 3.dp)
-                        .border(
-                            width = if (isSelected) 1.2.dp else 0.75.dp,
-                            color = if (isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
-                            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                            shape = RoundedCornerShape(18.dp),
-                        ),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                    Surface(
+                        onClick = { onSelectBase(group) },
+                        shape = expressiveGroupShape(idx, groups.size, outerRadius = 20.dp, innerRadius = 6.dp),
+                        color = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
+                        else AppSurfaces.sheetCardContainer(),
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
-                        AntigravitySparkle(size = 18.dp, animated = isSelected)
-                        Spacer(Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = group.displayName,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = "${group.key}  ($effortRange)",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        if (isSelected) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 13.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            AntigravitySparkle(size = 18.dp, animated = isSelected)
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = group.displayName,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = "${group.key}  ($effortRange)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (isSelected) {
+                                Icon(
+                                    Icons.Rounded.CheckCircle,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                            }
                             Icon(
-                                Icons.Rounded.CheckCircle,
+                                Icons.Rounded.ChevronRight,
                                 contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(20.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp),
                             )
-                            Spacer(Modifier.width(4.dp))
                         }
-                        Icon(
-                            Icons.Rounded.ChevronRight,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp),
-                        )
                     }
                 }
             }
@@ -735,11 +729,6 @@ private fun CodexSlidingWindowTrack(
                 .height(trackHeight)
                 .clip(RoundedCornerShape(22.dp))
                 .background(Color(0xFF14161D))
-                .border(
-                    width = 1.dp,
-                    color = Color.White.copy(alpha = 0.12f),
-                    shape = RoundedCornerShape(22.dp),
-                )
                 .padding(trackPad),
         ) {
             val innerWidthPx = with(density) { maxWidth.toPx() }
@@ -768,11 +757,6 @@ private fun CodexSlidingWindowTrack(
                         Brush.horizontalGradient(
                             colors = listOf(accentStart, accentEnd),
                         ),
-                    )
-                    .border(
-                        width = 1.dp,
-                        color = Color.White.copy(alpha = 0.45f),
-                        shape = RoundedCornerShape(17.dp),
                     ),
             )
 

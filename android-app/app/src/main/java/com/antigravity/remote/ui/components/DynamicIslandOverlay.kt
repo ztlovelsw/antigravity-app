@@ -360,8 +360,8 @@ fun DynamicIslandOverlay(
                         fadeOut(tween(130))
                 },
                 label = "islandMode",
-            ) { _ ->
-                if (notice != null) {
+            ) { targetMode ->
+                if (targetMode != "expanded" && targetMode != "compact" && notice != null) {
                     NoticeIslandContent(
                         notice = notice,
                         onDismiss = onDismissNotice,
@@ -369,7 +369,7 @@ fun DynamicIslandOverlay(
                 } else if (showSessions) {
                     val primary = sessions.firstOrNull()
                     if (primary != null) {
-                        if (!expanded) {
+                        if (targetMode != "expanded") {
                             CompactSessionIslandContent(
                                 primary = primary,
                                 totalCount = sessions.size,

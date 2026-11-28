@@ -24,7 +24,29 @@ export interface TailscaleInfo {
   peers: TailscalePeer[];
 }
 
-export async function getTailscaleInfo(): Promise<TailscaleInfo> {
+const TAILSCALE_CACHE_TTL_MS = 10_000;
+let cachedTailscale: { info: TailscaleInfo; at: number } | null = null;
+let inFlightTailscale: Promise<TailscaleInfo> | null = null;
+
+export async function getTailscaleInfo(forceRefresh = false): Promise<TailscaleInfo> {
+  if (!forceRefresh && cachedTailscale && Date.now() - cachedTailscale.at < TAILSCALE_CACHE_TTL_MS) {
+    return cachedTailscale.info;
+  }
+  if (!forceRefresh && inFlightTailscale) {
+    return inFlightTailscale;
+  }
+
+  const req = fetchTailscaleInfoUncached().then((info) => {
+    cachedTailscale = { info, at: Date.now() };
+    return info;
+  }).finally(() => {
+    if (inFlightTailscale === req) inFlightTailscale = null;
+  });
+  inFlightTailscale = req;
+  return req;
+}
+
+async function fetchTailscaleInfoUncached(): Promise<TailscaleInfo> {
   const fallbackHost = os.hostname();
   try {
     const { stdout } = await execFileAsync('tailscale', ['status', '--json'], {

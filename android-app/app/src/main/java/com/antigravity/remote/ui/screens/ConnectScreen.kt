@@ -2,8 +2,6 @@ package com.antigravity.remote.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -11,6 +9,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -28,6 +27,11 @@ import com.antigravity.remote.ui.MainUiState
 import com.antigravity.remote.ui.components.AntigravitySparkle
 import com.antigravity.remote.ui.components.GoogleSectionCard
 import com.antigravity.remote.ui.components.QrScannerDialog
+import com.antigravity.remote.ui.components.SectionHeader
+import com.antigravity.remote.ui.components.TonalSegmentedControl
+import com.antigravity.remote.ui.components.TonalTextField
+import com.antigravity.remote.ui.components.expressiveGroupShape
+import com.antigravity.remote.ui.theme.AppSurfaces
 import com.antigravity.remote.ui.theme.GeminiBlue
 import com.antigravity.remote.ui.theme.GeminiIndigo
 import com.antigravity.remote.ui.theme.GeminiTeal
@@ -44,6 +48,7 @@ fun ConnectScreen(
     onClose: (() -> Unit)?,
 ) {
     val active = state.prefs.activeHost
+    val pageBg = AppSurfaces.pageBackground()
     var channelTab by remember {
         mutableIntStateOf(
             if (active?.preferredChannel == TransportChannel.CLOUDFLARED ||
@@ -70,18 +75,18 @@ fun ConnectScreen(
     }
 
     Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
+        containerColor = pageBg,
         topBar = {
             if (onClose != null) {
                 TopAppBar(
-                    title = { Text("连接与主机管理") },
+                    title = { Text("连接与主机管理", fontWeight = FontWeight.SemiBold) },
                     navigationIcon = {
                         IconButton(onClick = onClose) {
-                            Icon(Icons.Rounded.ArrowBack, contentDescription = "返回")
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回")
                         }
                     },
                     colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.background,
+                        containerColor = pageBg,
                     ),
                 )
             }
@@ -99,7 +104,7 @@ fun ConnectScreen(
                 Spacer(Modifier.height(20.dp))
             }
 
-            // Hero Antigravity Badge
+            // Hero Antigravity Badge (borderless aurora gradient)
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
@@ -108,16 +113,11 @@ fun ConnectScreen(
                     .background(
                         Brush.linearGradient(
                             listOf(
-                                GeminiBlue.copy(alpha = 0.14f),
-                                GeminiIndigo.copy(alpha = 0.14f),
-                                GeminiTeal.copy(alpha = 0.14f),
+                                GeminiBlue.copy(alpha = 0.16f),
+                                GeminiIndigo.copy(alpha = 0.16f),
+                                GeminiTeal.copy(alpha = 0.16f),
                             )
                         )
-                    )
-                    .border(
-                        width = 1.dp,
-                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f),
-                        shape = RoundedCornerShape(26.dp),
                     ),
             ) {
                 AntigravitySparkle(size = 40.dp, animated = state.isConnecting)
@@ -185,70 +185,49 @@ fun ConnectScreen(
             // Manual / Pairing Code Card
             GoogleSectionCard(title = "手动配对") {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                        SegmentedButton(
-                            selected = channelTab == 0,
-                            onClick = { channelTab = 0 },
-                            shape = SegmentedButtonDefaults.itemShape(0, 2),
-                            icon = {},
-                        ) { Text("Tailscale / 直连") }
-                        SegmentedButton(
-                            selected = channelTab == 1,
-                            onClick = { channelTab = 1 },
-                            shape = SegmentedButtonDefaults.itemShape(1, 2),
-                            icon = {},
-                        ) { Text("Cloudflared 隧道") }
-                    }
+                    TonalSegmentedControl(
+                        options = listOf("Tailscale / 直连", "Cloudflared 隧道"),
+                        selectedIndex = channelTab,
+                        onSelect = { channelTab = it },
+                    )
 
                     Spacer(Modifier.height(10.dp))
 
-                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                        SegmentedButton(
-                            selected = modeTab == 0,
-                            onClick = { modeTab = 0 },
-                            shape = SegmentedButtonDefaults.itemShape(0, 2),
-                            icon = {},
-                        ) { Text("6 位配对码") }
-                        SegmentedButton(
-                            selected = modeTab == 1,
-                            onClick = { modeTab = 1 },
-                            shape = SegmentedButtonDefaults.itemShape(1, 2),
-                            icon = {},
-                        ) { Text("Token 直连") }
-                    }
+                    TonalSegmentedControl(
+                        options = listOf("6 位配对码", "Token 直连"),
+                        selectedIndex = modeTab,
+                        onSelect = { modeTab = it },
+                    )
 
                     Spacer(Modifier.height(14.dp))
 
                     if (channelTab == 0) {
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            OutlinedTextField(
+                            TonalTextField(
                                 value = hostInput,
                                 onValueChange = { hostInput = it },
                                 label = { Text("Tailscale IP / 域名") },
                                 placeholder = { Text("100.64.0.2") },
                                 singleLine = true,
-                                shape = RoundedCornerShape(16.dp),
                                 modifier = Modifier.weight(1.7f),
                             )
-                            OutlinedTextField(
+                            TonalTextField(
                                 value = portInput,
                                 onValueChange = { portInput = it.filter(Char::isDigit) },
                                 label = { Text("端口") },
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                shape = RoundedCornerShape(16.dp),
                                 modifier = Modifier.weight(0.85f),
                             )
                         }
                     } else {
-                        OutlinedTextField(
+                        TonalTextField(
                             value = tunnelInput,
                             onValueChange = { tunnelInput = it },
                             label = { Text("Cloudflared 隧道地址") },
                             placeholder = { Text("https://xxxx.trycloudflare.com 或自定义域名") },
                             leadingIcon = { Icon(Icons.Rounded.CloudQueue, contentDescription = null) },
                             singleLine = true,
-                            shape = RoundedCornerShape(16.dp),
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
@@ -256,7 +235,7 @@ fun ConnectScreen(
                     Spacer(Modifier.height(12.dp))
 
                     if (modeTab == 0) {
-                        OutlinedTextField(
+                        TonalTextField(
                             value = codeInput,
                             onValueChange = { if (it.length <= 6) codeInput = it.filter(Char::isDigit) },
                             label = { Text("6 位配对码") },
@@ -264,18 +243,16 @@ fun ConnectScreen(
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             leadingIcon = { Icon(Icons.Rounded.Pin, contentDescription = null) },
-                            shape = RoundedCornerShape(16.dp),
                             modifier = Modifier.fillMaxWidth(),
                         )
                     } else {
-                        OutlinedTextField(
+                        TonalTextField(
                             value = tokenInput,
                             onValueChange = { tokenInput = it },
                             label = { Text("Bridge Auth Token") },
                             singleLine = true,
                             visualTransformation = PasswordVisualTransformation(),
                             leadingIcon = { Icon(Icons.Rounded.Key, contentDescription = null) },
-                            shape = RoundedCornerShape(16.dp),
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
@@ -311,77 +288,80 @@ fun ConnectScreen(
                 }
             }
 
-            // Saved Hosts
+            // Saved Hosts (Expressive grouped cards — zero dividers)
             if (state.prefs.hosts.isNotEmpty()) {
                 Spacer(Modifier.height(18.dp))
-                GoogleSectionCard(title = "已保存的电脑主机") {
-                    state.prefs.hosts.forEachIndexed { idx, host ->
-                        if (idx > 0) {
-                            HorizontalDivider(
-                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                                modifier = Modifier.padding(horizontal = 16.dp),
-                            )
-                        }
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onConnectSaved(host) }
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    SectionHeader(title = "已保存的电脑主机")
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        state.prefs.hosts.forEachIndexed { idx, host ->
                             Surface(
-                                shape = CircleShape,
-                                color = MaterialTheme.colorScheme.primaryContainer,
-                                modifier = Modifier.size(40.dp),
+                                onClick = { onConnectSaved(host) },
+                                shape = expressiveGroupShape(idx, state.prefs.hosts.size),
+                                color = AppSurfaces.cardContainer(),
+                                modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        Icons.Rounded.Computer,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        modifier = Modifier.size(20.dp),
-                                    )
-                                }
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text(
-                                        text = host.name,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                    val channelChip = when {
-                                        host.preferredChannel == TransportChannel.CLOUDFLARED -> "Cloudflared"
-                                        host.preferredChannel == TransportChannel.TAILSCALE -> "Tailscale"
-                                        host.hasMultipleChannels -> "双通道"
-                                        host.hasTunnelChannel -> "Cloudflared"
-                                        else -> "Tailscale"
-                                    }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
                                     Surface(
                                         shape = CircleShape,
-                                        color = MaterialTheme.colorScheme.secondaryContainer,
+                                        color = MaterialTheme.colorScheme.primaryContainer,
+                                        modifier = Modifier.size(40.dp),
                                     ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                Icons.Rounded.Computer,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                modifier = Modifier.size(20.dp),
+                                            )
+                                        }
+                                    }
+                                    Spacer(Modifier.width(12.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Text(
+                                                text = host.name,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                            val channelChip = when {
+                                                host.preferredChannel == TransportChannel.CLOUDFLARED -> "Cloudflared"
+                                                host.preferredChannel == TransportChannel.TAILSCALE -> "Tailscale"
+                                                host.hasMultipleChannels -> "双通道"
+                                                host.hasTunnelChannel -> "Cloudflared"
+                                                else -> "Tailscale"
+                                            }
+                                            Surface(
+                                                shape = CircleShape,
+                                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                            ) {
+                                                Text(
+                                                    text = channelChip,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                                )
+                                            }
+                                        }
                                         Text(
-                                            text = channelChip,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                            text = host.displayAddress,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    IconButton(onClick = { onRemoveSaved(host.id) }) {
+                                        Icon(
+                                            Icons.Rounded.DeleteOutline,
+                                            contentDescription = "删除主机",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                     }
                                 }
-                                Text(
-                                    text = host.displayAddress,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            IconButton(onClick = { onRemoveSaved(host.id) }) {
-                                Icon(
-                                    Icons.Rounded.DeleteOutline,
-                                    contentDescription = "删除主机",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
                             }
                         }
                     }
@@ -390,13 +370,11 @@ fun ConnectScreen(
 
             Spacer(Modifier.height(18.dp))
 
-            // Quick setup guide pill card
+            // Quick setup guide pill card (borderless)
             Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLowest,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f), RoundedCornerShape(20.dp)),
+                shape = RoundedCornerShape(22.dp),
+                color = AppSurfaces.cardContainer(),
+                modifier = Modifier.fillMaxWidth(),
             ) {
                 Row(
                     modifier = Modifier.padding(16.dp),

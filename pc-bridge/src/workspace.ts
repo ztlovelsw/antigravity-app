@@ -3,11 +3,18 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import type { Readable } from 'node:stream';
 import { promisify } from 'node:util';
 import { readSettings, updateSettings } from './config.js';
 
 const execFileAsync = promisify(execFile);
 const execAsync = promisify(exec);
+
+export interface WorkspaceDescriptor {
+  id: string;
+  name: string;
+  path: string;
+}
 
 export interface FileEntry {
   name: string;
@@ -48,9 +55,21 @@ export interface GitOverview {
   branch: string;
   changes: GitChange[];
   diff: string;
+  diffTruncated?: boolean;
+  diffError?: string;
 }
 
-const IGNORED_DIRS = new Set(['node_modules', '.git', '.gradle', 'build', 'dist', '.idea', '__pycache__', '.next', 'target']);
+const IGNORED_DIRS = new Set([
+  'node_modules',
+  '.git',
+  '.gradle',
+  'build',
+  'dist',
+  '.idea',
+  '__pycache__',
+  '.next',
+  'target',
+]);
 const SYSTEM_HIDDEN_DIRS = new Set([
   '$recycle.bin',
   'system volume information',
@@ -60,9 +79,37 @@ const SYSTEM_HIDDEN_DIRS = new Set([
   'perflogs',
 ]);
 
-function normalizePathForCompare(p: string): string {
+const IS_CASE_INSENSITIVE_FS = process.platform === 'win32' || process.platform === 'darwin';
+const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+const MAX_TOTAL_UPLOADS_BYTES = 200 * 1024 * 1024;
+const ATTACHMENT_TTL_MS = 24 * 60 * 60 * 1000;
+const MANAGED_UPLOADS_ROOT = path.join(os.homedir(), '.antigravity-remote', 'uploads');
+
+export function normalizePathForCompare(p: string): string {
   const resolved = path.resolve(p).replace(/[\\/]+$/, '');
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  return IS_CASE_INSENSITIVE_FS ? resolved.toLowerCase() : resolved;
+}
+
+export function isPathWithinRoot(rootPath: string, candidatePath: string): boolean {
+  const normRoot = normalizePathForCompare(rootPath);
+  const normCandidate = normalizePathForCompare(candidatePath);
+  if (normCandidate === normRoot) return true;
+  const sep = path.sep;
+  const prefix = normRoot.endsWith(sep) ? normRoot : normRoot + sep;
+  return normCandidate.startsWith(prefix);
+}
+
+function safeRealpath(targetPath: string): string {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
+export function computeWorkspaceId(workspacePath: string): string {
+  const canonical = normalizePathForCompare(safeRealpath(workspacePath));
+  return 'ws-' + crypto.createHash('sha256').update(canonical, 'utf8').digest('hex').slice(0, 12);
 }
 
 export function getTrustedWorkspaces(): string[] {
@@ -70,10 +117,49 @@ export function getTrustedWorkspaces(): string[] {
   const list = Array.isArray(settings.trustedWorkspaces) ? settings.trustedWorkspaces : [];
   const existing = list.filter((p) => typeof p === 'string' && fs.existsSync(p));
   const cwd = process.cwd();
-  if (!existing.some((p) => normalizePathForCompare(p) === normalizePathForCompare(cwd))) {
+  if (!existing.some((p) => normalizePathForCompare(safeRealpath(p)) === normalizePathForCompare(safeRealpath(cwd)))) {
     existing.unshift(cwd);
   }
   return existing;
+}
+
+export function getTrustedWorkspaceDescriptors(): WorkspaceDescriptor[] {
+  return getTrustedWorkspaces().map((wsPath) => {
+    const resolved = path.resolve(wsPath);
+    return {
+      id: computeWorkspaceId(resolved),
+      name: path.basename(resolved.replace(/[\\/]+$/, '')) || resolved,
+      path: resolved,
+    };
+  });
+}
+
+/**
+ * Resolves a workspace argument (either opaque workspace ID or path) strictly against
+ * server-registered trusted workspaces. Rejects arbitrary unregistered paths.
+ */
+export function resolveTrustedWorkspace(
+  workspaceOrId?: string,
+  options: { fallbackToDefault?: boolean } = { fallbackToDefault: true }
+): WorkspaceDescriptor {
+  const descriptors = getTrustedWorkspaceDescriptors();
+  const trimmed = (workspaceOrId ?? '').trim();
+
+  if (!trimmed) {
+    if (options.fallbackToDefault && descriptors.length > 0) {
+      return descriptors[0];
+    }
+    throw new Error('未找到可用的受信任工作区');
+  }
+
+  const byId = descriptors.find((d) => d.id === trimmed);
+  if (byId) return byId;
+
+  const candidateKey = normalizePathForCompare(safeRealpath(trimmed));
+  const byPath = descriptors.find((d) => normalizePathForCompare(safeRealpath(d.path)) === candidateKey);
+  if (byPath) return byPath;
+
+  throw new Error('工作区未在受信任列表中，请先在 PC 端或工作区管理中信任该目录');
 }
 
 function getHostShortcuts(): HostShortcut[] {
@@ -85,7 +171,6 @@ function getHostShortcuts(): HostShortcut[] {
     { label: '下载', path: path.join(home, 'Downloads') },
   ];
 
-  // If current trusted workspaces live under another common parent (e.g., D:\Desktop), surface it too
   for (const ws of getTrustedWorkspaces()) {
     const parent = path.dirname(path.resolve(ws));
     if (parent && parent !== path.resolve(ws)) {
@@ -148,7 +233,7 @@ function listSystemRoots(trustedSet: Set<string>): HostDirectoryEntry[] {
 
 export function browseHostDirectories(rawPath?: string): HostDirectoryBrowseResult {
   const shortcuts = getHostShortcuts();
-  const trustedSet = new Set(getTrustedWorkspaces().map(normalizePathForCompare));
+  const trustedSet = new Set(getTrustedWorkspaces().map((w) => normalizePathForCompare(safeRealpath(w))));
   const trimmed = (rawPath ?? '').trim();
 
   if (!trimmed) {
@@ -202,7 +287,7 @@ export function browseHostDirectories(rawPath?: string): HostDirectoryBrowseResu
       name: dirent.name,
       fullPath,
       isDrive: false,
-      isTrusted: trustedSet.has(normalizePathForCompare(fullPath)),
+      isTrusted: trustedSet.has(normalizePathForCompare(safeRealpath(fullPath))),
     });
   }
 
@@ -212,7 +297,7 @@ export function browseHostDirectories(rawPath?: string): HostDirectoryBrowseResu
     currentPath: resolved,
     parentPath,
     isRootView: false,
-    currentIsTrusted: trustedSet.has(normalizePathForCompare(resolved)),
+    currentIsTrusted: trustedSet.has(normalizePathForCompare(safeRealpath(resolved))),
     shortcuts,
     entries,
   };
@@ -244,14 +329,16 @@ export function createHostDirectory(parentPath: string, folderName: string): { p
 export function trustWorkspaceDirectory(rawPath: string): {
   ok: true;
   workspace: string;
+  workspaceId: string;
   alreadyTrusted: boolean;
   workspaces: string[];
+  workspaceEntries: WorkspaceDescriptor[];
 } {
   const trimmed = rawPath.trim();
   if (!trimmed) {
     throw new Error('工作区目录路径不能为空');
   }
-  const resolved = path.resolve(trimmed);
+  const resolved = safeRealpath(path.resolve(trimmed));
   if (!fs.existsSync(resolved)) {
     throw new Error(`目录不存在: ${resolved}`);
   }
@@ -265,7 +352,7 @@ export function trustWorkspaceDirectory(rawPath: string): {
     : [];
 
   const targetKey = normalizePathForCompare(resolved);
-  const existingMatch = currentList.find((w) => normalizePathForCompare(w) === targetKey);
+  const existingMatch = currentList.find((w) => normalizePathForCompare(safeRealpath(w)) === targetKey);
   const alreadyTrusted = Boolean(existingMatch);
 
   if (!alreadyTrusted) {
@@ -274,27 +361,60 @@ export function trustWorkspaceDirectory(rawPath: string): {
     });
   }
 
+  const finalWorkspace = existingMatch ?? resolved;
   return {
     ok: true,
-    workspace: existingMatch ?? resolved,
+    workspace: finalWorkspace,
+    workspaceId: computeWorkspaceId(finalWorkspace),
     alreadyTrusted,
     workspaces: getTrustedWorkspaces(),
+    workspaceEntries: getTrustedWorkspaceDescriptors(),
   };
 }
 
+/**
+ * Resolves a relative path within a workspace root using both lexical and canonical realpath
+ * boundary checks so symlinks and Windows junctions cannot escape the workspace.
+ */
 export function resolveSafePath(workspace: string, relPath = ''): string {
-  const base = path.resolve(workspace);
-  const target = path.resolve(base, relPath || '.');
-  const baseLower = base.toLowerCase();
-  const targetLower = target.toLowerCase();
-  if (targetLower !== baseLower && !targetLower.startsWith(baseLower + path.sep)) {
+  const baseLexical = path.resolve(workspace);
+  if (!fs.existsSync(baseLexical)) {
+    throw new Error('Workspace directory does not exist');
+  }
+  const baseReal = fs.realpathSync(baseLexical);
+  const targetLexical = path.resolve(baseReal, relPath || '.');
+
+  if (!isPathWithinRoot(baseReal, targetLexical)) {
     throw new Error('Path traversal blocked');
   }
-  return target;
+
+  if (fs.existsSync(targetLexical)) {
+    const targetReal = fs.realpathSync(targetLexical);
+    if (!isPathWithinRoot(baseReal, targetReal)) {
+      throw new Error('Symlink path traversal blocked');
+    }
+    return targetReal;
+  }
+
+  // Verify nearest existing ancestor is inside baseReal for non-existent paths
+  let parent = path.dirname(targetLexical);
+  while (parent && parent !== path.dirname(parent)) {
+    if (fs.existsSync(parent)) {
+      const parentReal = fs.realpathSync(parent);
+      if (!isPathWithinRoot(baseReal, parentReal)) {
+        throw new Error('Symlink ancestor traversal blocked');
+      }
+      break;
+    }
+    parent = path.dirname(parent);
+  }
+
+  return targetLexical;
 }
 
 export function listWorkspaceFiles(workspace: string, relPath = ''): FileEntry[] {
-  const dir = resolveSafePath(workspace, relPath);
+  const baseReal = fs.realpathSync(path.resolve(workspace));
+  const dir = resolveSafePath(baseReal, relPath);
   if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) return [];
 
   const entries: FileEntry[] = [];
@@ -303,8 +423,14 @@ export function listWorkspaceFiles(workspace: string, relPath = ''): FileEntry[]
     const full = path.join(dir, dirent.name);
     let size = 0;
     let modifiedAt = '';
+    let isDirectory = dirent.isDirectory();
     try {
-      const st = fs.statSync(full);
+      const realEntry = fs.realpathSync(full);
+      if (!isPathWithinRoot(baseReal, realEntry)) {
+        continue; // hide symlinks/junctions pointing outside workspace
+      }
+      const st = fs.statSync(realEntry);
+      isDirectory = st.isDirectory();
       size = st.size;
       modifiedAt = st.mtime.toISOString();
     } catch {
@@ -314,7 +440,7 @@ export function listWorkspaceFiles(workspace: string, relPath = ''): FileEntry[]
     entries.push({
       name: dirent.name,
       relativePath: rel,
-      isDirectory: dirent.isDirectory(),
+      isDirectory,
       size,
       modifiedAt,
     });
@@ -323,9 +449,10 @@ export function listWorkspaceFiles(workspace: string, relPath = ''): FileEntry[]
 }
 
 export function searchWorkspaceFiles(workspace: string, query: string, maxResults = 40): FileEntry[] {
-  const base = path.resolve(workspace);
+  const baseReal = fs.realpathSync(path.resolve(workspace));
   const q = query.trim().toLowerCase();
   const results: FileEntry[] = [];
+  const visitedDirs = new Set<string>([normalizePathForCompare(baseReal)]);
 
   const walk = (dir: string, relBase: string, depth: number) => {
     if (depth > 5 || results.length >= maxResults) return;
@@ -338,38 +465,55 @@ export function searchWorkspaceFiles(workspace: string, query: string, maxResult
     for (const d of items) {
       if (results.length >= maxResults) return;
       if (IGNORED_DIRS.has(d.name)) continue;
+      const full = path.join(dir, d.name);
+      let realFull: string;
+      let st: fs.Stats;
+      try {
+        realFull = fs.realpathSync(full);
+        if (!isPathWithinRoot(baseReal, realFull)) continue;
+        st = fs.statSync(realFull);
+      } catch {
+        continue;
+      }
       const rel = relBase ? `${relBase}/${d.name}` : d.name;
       if (!q || rel.toLowerCase().includes(q)) {
-        const full = path.join(dir, d.name);
-        try {
-          const st = fs.statSync(full);
-          results.push({
-            name: d.name,
-            relativePath: rel,
-            isDirectory: d.isDirectory(),
-            size: st.size,
-            modifiedAt: st.mtime.toISOString(),
-          });
-        } catch {
-          // ignore
-        }
+        results.push({
+          name: d.name,
+          relativePath: rel,
+          isDirectory: st.isDirectory(),
+          size: st.size,
+          modifiedAt: st.mtime.toISOString(),
+        });
       }
-      if (d.isDirectory()) {
-        walk(path.join(dir, d.name), rel, depth + 1);
+      if (st.isDirectory()) {
+        const dirKey = normalizePathForCompare(realFull);
+        if (!visitedDirs.has(dirKey)) {
+          visitedDirs.add(dirKey);
+          walk(realFull, rel, depth + 1);
+        }
       }
     }
   };
-  walk(base, '', 0);
+  walk(baseReal, '', 0);
   return results;
 }
 
-export function readWorkspaceFile(workspace: string, relPath: string): { path: string; content: string; truncated: boolean; size: number } {
-  const target = resolveSafePath(workspace, relPath);
-  const stat = fs.statSync(target);
-  if (!stat.isFile()) throw new Error('Target is not a file');
-  const maxBytes = 120_000;
+export function readWorkspaceFile(
+  workspace: string,
+  relPath: string
+): { path: string; content: string; truncated: boolean; size: number } {
+  const baseReal = fs.realpathSync(path.resolve(workspace));
+  const target = resolveSafePath(baseReal, relPath);
   const fd = fs.openSync(target, 'r');
   try {
+    // Re-check canonical path after opening to reduce TOCTOU exposure
+    const realAfterOpen = fs.realpathSync(target);
+    if (!isPathWithinRoot(baseReal, realAfterOpen)) {
+      throw new Error('Symlink path traversal blocked');
+    }
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw new Error('Target is not a file');
+    const maxBytes = 120_000;
     const buf = Buffer.alloc(Math.min(stat.size, maxBytes));
     const readBytes = fs.readSync(fd, buf, 0, buf.length, 0);
     return {
@@ -384,46 +528,98 @@ export function readWorkspaceFile(workspace: string, relPath: string): { path: s
 }
 
 export async function getGitOverview(workspace: string): Promise<GitOverview> {
-  const cwd = path.resolve(workspace);
+  const cwd = fs.realpathSync(path.resolve(workspace));
+
+  // Step 1: definitively determine whether this directory is a Git repository
   try {
-    const { stdout: branchOut } = await execFileAsync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+    const { stdout: insideOut } = await execFileAsync('git', ['rev-parse', '--is-inside-work-tree'], {
+      cwd,
+      timeout: 4000,
+      windowsHide: true,
+    });
+    if (insideOut.trim() !== 'true') {
+      return { isRepo: false, branch: '', changes: [], diff: '' };
+    }
+  } catch {
+    return { isRepo: false, branch: '', changes: [], diff: '' };
+  }
+
+  // Step 2: load branch, status, and diff independently so partial timeouts/overflows don't flip isRepo
+  const [branchRes, statusRes, diffRes] = await Promise.allSettled([
+    execFileAsync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
       cwd,
       timeout: 5000,
       windowsHide: true,
-    });
-    const { stdout: statusOut } = await execFileAsync('git', ['status', '--porcelain'], {
+    }),
+    execFileAsync('git', ['status', '--porcelain'], {
       cwd,
-      timeout: 5000,
+      timeout: 6000,
+      maxBuffer: 1024 * 1024,
       windowsHide: true,
-    });
-    const { stdout: diffOut } = await execFileAsync('git', ['diff', '--stat=80', '-p', '--no-color'], {
+    }),
+    execFileAsync('git', ['diff', '--stat=80', '-p', '--no-color'], {
       cwd,
       timeout: 8000,
       maxBuffer: 1024 * 1024,
       windowsHide: true,
-    });
+    }),
+  ]);
 
-    const changes: GitChange[] = statusOut
-      .split(/\r?\n/)
-      .filter((l) => l.length >= 3)
-      .map((l) => ({
-        status: l.slice(0, 2).trim() || 'M',
-        path: l.slice(3).trim(),
-      }));
+  const branch = branchRes.status === 'fulfilled' ? branchRes.value.stdout.trim() : 'HEAD';
+  const changes: GitChange[] =
+    statusRes.status === 'fulfilled'
+      ? statusRes.value.stdout
+          .split(/\r?\n/)
+          .filter((l) => l.length >= 3)
+          .map((l) => ({
+            status: l.slice(0, 2).trim() || 'M',
+            path: l.slice(3).trim(),
+          }))
+      : [];
 
-    return {
-      isRepo: true,
-      branch: branchOut.trim(),
-      changes,
-      diff: diffOut.slice(0, 80_000),
-    };
-  } catch {
-    return { isRepo: false, branch: '', changes: [], diff: '' };
+  let diff = '';
+  let diffTruncated = false;
+  let diffError: string | undefined;
+
+  if (diffRes.status === 'fulfilled') {
+    const rawDiff = diffRes.value.stdout;
+    if (rawDiff.length > 80_000) {
+      diff = rawDiff.slice(0, 80_000);
+      diffTruncated = true;
+    } else {
+      diff = rawDiff;
+    }
+  } else {
+    const err = diffRes.reason as { code?: string; killed?: boolean; stdout?: string; message?: string };
+    if (typeof err?.stdout === 'string' && err.stdout.length > 0) {
+      diff = err.stdout.slice(0, 80_000);
+      diffTruncated = true;
+    }
+    if (err?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+      diffTruncated = true;
+      diffError = 'Diff output exceeded buffer limit and was truncated.';
+    } else if (err?.killed) {
+      diffError = 'Diff computation timed out.';
+    } else {
+      diffError = err?.message || 'Failed to compute diff';
+    }
   }
+
+  return {
+    isRepo: true,
+    branch,
+    changes,
+    diff,
+    ...(diffTruncated ? { diffTruncated } : {}),
+    ...(diffError ? { diffError } : {}),
+  };
 }
 
-export async function runQuickCommand(workspace: string, command: string): Promise<{ stdout: string; stderr: string; exitCode: number; durationMs: number }> {
-  const cwd = path.resolve(workspace);
+export async function runQuickCommand(
+  workspace: string,
+  command: string
+): Promise<{ stdout: string; stderr: string; exitCode: number; durationMs: number }> {
+  const cwd = fs.realpathSync(path.resolve(workspace));
   const start = Date.now();
   try {
     const { stdout, stderr } = await execAsync(command, {
@@ -449,6 +645,8 @@ export async function runQuickCommand(workspace: string, command: string): Promi
   }
 }
 
+// ---------- Bridge-Managed Attachment Storage (Device + Workspace Scoped, TTL & Quota) ----------
+
 export interface UploadedAttachment {
   id: string;
   name: string;
@@ -457,56 +655,315 @@ export interface UploadedAttachment {
   fullPath: string;
   relativePath: string;
   isImage: boolean;
+  workspaceId?: string;
+}
+
+export interface ManagedAttachmentRecord extends UploadedAttachment {
+  deviceId: string;
+  workspaceId: string;
+  createdAtMs: number;
+  uploadDir: string;
 }
 
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.heic', '.heif']);
 
-export function saveUploadedAttachment(options: {
-  workspace?: string;
-  fileName: string;
-  mimeType?: string;
-  dataBase64: string;
-}): UploadedAttachment {
-  const rawName = (options.fileName || 'attachment').trim();
-  const safeBase = path.basename(rawName).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(0, 120) || 'attachment';
-  const cleanB64 = options.dataBase64.replace(/^data:[^;]+;base64,/, '').trim();
-  if (!cleanB64) {
-    throw new Error('附件内容为空');
-  }
-  const buffer = Buffer.from(cleanB64, 'base64');
-  const maxBytes = 20 * 1024 * 1024;
-  if (buffer.length > maxBytes) {
-    throw new Error('单个附件不能超过 20 MB');
+function sanitizeUploadFileName(rawName: string): string {
+  const base = path.basename((rawName || 'attachment').trim());
+  return base.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(0, 120) || 'attachment';
+}
+
+function sanitizeSegment(raw: string, fallback: string): string {
+  const clean = raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48);
+  return clean || fallback;
+}
+
+export class AttachmentStore {
+  private readonly rootDir: string;
+  private readonly records = new Map<string, ManagedAttachmentRecord>();
+  private readonly maxFileBytes: number;
+  private readonly maxTotalBytes: number;
+  private readonly ttlMs: number;
+
+  constructor(
+    options: {
+      rootDir?: string;
+      maxFileBytes?: number;
+      maxTotalBytes?: number;
+      ttlMs?: number;
+    } = {}
+  ) {
+    this.rootDir = options.rootDir ?? MANAGED_UPLOADS_ROOT;
+    this.maxFileBytes = options.maxFileBytes ?? MAX_UPLOAD_BYTES;
+    this.maxTotalBytes = options.maxTotalBytes ?? MAX_TOTAL_UPLOADS_BYTES;
+    this.ttlMs = options.ttlMs ?? ATTACHMENT_TTL_MS;
+    fs.mkdirSync(this.rootDir, { recursive: true });
+    this.cleanupExpiredFilesOnDisk();
   }
 
-  let baseDir = path.join(os.tmpdir(), 'antigravity-remote-uploads');
-  let insideWorkspace = false;
-  if (options.workspace && options.workspace.trim()) {
-    const resolvedWs = path.resolve(options.workspace.trim());
-    if (fs.existsSync(resolvedWs) && fs.statSync(resolvedWs).isDirectory()) {
-      baseDir = path.join(resolvedWs, '.antigravity-uploads');
-      insideWorkspace = true;
+  public getRootDir(): string {
+    return this.rootDir;
+  }
+
+  private getScopedDir(deviceId: string, workspaceId: string): string {
+    const devSeg = sanitizeSegment(deviceId, 'device');
+    const wsSeg = sanitizeSegment(workspaceId, 'default');
+    const dir = path.join(this.rootDir, devSeg, wsSeg);
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  private createRecord(params: {
+    deviceId: string;
+    workspaceId: string;
+    fileName: string;
+    mimeType?: string;
+    size: number;
+    fullPath: string;
+    uploadDir: string;
+  }): ManagedAttachmentRecord {
+    const id = `att-${crypto.randomBytes(8).toString('hex')}`;
+    const ext = path.extname(params.fileName).toLowerCase();
+    const mimeType = (params.mimeType || 'application/octet-stream').trim();
+    const isImage = mimeType.toLowerCase().startsWith('image/') || IMAGE_EXTENSIONS.has(ext);
+    const rec: ManagedAttachmentRecord = {
+      id,
+      name: params.fileName,
+      mimeType,
+      size: params.size,
+      fullPath: params.fullPath,
+      relativePath: path.relative(this.rootDir, params.fullPath).replace(/\\/g, '/'),
+      isImage,
+      deviceId: params.deviceId,
+      workspaceId: params.workspaceId,
+      createdAtMs: Date.now(),
+      uploadDir: params.uploadDir,
+    };
+    this.records.set(id, rec);
+    return rec;
+  }
+
+  public saveBase64(options: {
+    deviceId: string;
+    workspaceId: string;
+    fileName: string;
+    mimeType?: string;
+    dataBase64: string;
+  }): ManagedAttachmentRecord {
+    this.cleanup();
+    const safeBase = sanitizeUploadFileName(options.fileName);
+    const cleanB64 = options.dataBase64.replace(/^data:[^;]+;base64,/, '').trim();
+    if (!cleanB64) {
+      throw new Error('附件内容为空');
+    }
+    const approxBytes = Math.floor((cleanB64.length * 3) / 4);
+    if (approxBytes > this.maxFileBytes + 1024) {
+      throw new Error(`单个附件不能超过 ${Math.round(this.maxFileBytes / (1024 * 1024))} MB`);
+    }
+    const buffer = Buffer.from(cleanB64, 'base64');
+    if (buffer.length === 0) {
+      throw new Error('附件内容为空');
+    }
+    if (buffer.length > this.maxFileBytes) {
+      throw new Error(`单个附件不能超过 ${Math.round(this.maxFileBytes / (1024 * 1024))} MB`);
+    }
+
+    const uploadDir = this.getScopedDir(options.deviceId, options.workspaceId);
+    const rand = crypto.randomBytes(4).toString('hex');
+    const storedName = `${Date.now()}-${rand}-${safeBase}`;
+    const fullPath = path.join(uploadDir, storedName);
+    fs.writeFileSync(fullPath, buffer);
+
+    const rec = this.createRecord({
+      deviceId: options.deviceId,
+      workspaceId: options.workspaceId,
+      fileName: safeBase,
+      mimeType: options.mimeType,
+      size: buffer.length,
+      fullPath,
+      uploadDir,
+    });
+    this.enforceDiskQuota();
+    return rec;
+  }
+
+  public async saveStream(options: {
+    deviceId: string;
+    workspaceId: string;
+    fileName: string;
+    mimeType?: string;
+    stream: Readable;
+  }): Promise<ManagedAttachmentRecord> {
+    this.cleanup();
+    const safeBase = sanitizeUploadFileName(options.fileName);
+    const uploadDir = this.getScopedDir(options.deviceId, options.workspaceId);
+    const rand = crypto.randomBytes(4).toString('hex');
+    const storedName = `${Date.now()}-${rand}-${safeBase}`;
+    const fullPath = path.join(uploadDir, storedName);
+
+    let totalBytes = 0;
+    const writeStream = fs.createWriteStream(fullPath, { flags: 'wx' });
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const fail = (err: Error) => {
+          if (settled) return;
+          settled = true;
+          options.stream.unpipe?.();
+          writeStream.destroy();
+          reject(err);
+        };
+
+        options.stream.on('data', (chunk: Buffer | string) => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          totalBytes += buf.length;
+          if (totalBytes > this.maxFileBytes) {
+            fail(new Error(`单个附件不能超过 ${Math.round(this.maxFileBytes / (1024 * 1024))} MB`));
+            return;
+          }
+          if (!writeStream.write(buf)) {
+            options.stream.pause();
+            writeStream.once('drain', () => options.stream.resume());
+          }
+        });
+
+        options.stream.once('end', () => {
+          if (!settled) writeStream.end();
+        });
+        options.stream.once('error', (err) => fail(err));
+        writeStream.once('error', (err) => fail(err));
+        writeStream.once('finish', () => {
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        });
+      });
+
+      if (totalBytes === 0) {
+        throw new Error('附件内容为空');
+      }
+
+      const rec = this.createRecord({
+        deviceId: options.deviceId,
+        workspaceId: options.workspaceId,
+        fileName: safeBase,
+        mimeType: options.mimeType,
+        size: totalBytes,
+        fullPath,
+        uploadDir,
+      });
+      this.enforceDiskQuota();
+      return rec;
+    } catch (err) {
+      try {
+        if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath);
+      } catch {
+        // ignore cleanup failure
+      }
+      throw err;
     }
   }
 
-  fs.mkdirSync(baseDir, { recursive: true });
-  const id = crypto.randomUUID().slice(0, 8);
-  const storedName = `${Date.now()}-${id}-${safeBase}`;
-  const fullPath = path.join(baseDir, storedName);
-  fs.writeFileSync(fullPath, buffer);
+  /**
+   * Resolves client-referenced attachment IDs strictly verifying ownership (deviceId) and workspace binding.
+   */
+  public resolveForRun(params: {
+    deviceId: string;
+    workspaceId: string;
+    attachmentIds: string[];
+  }): ManagedAttachmentRecord[] {
+    this.cleanup();
+    const resolved: ManagedAttachmentRecord[] = [];
+    for (const id of params.attachmentIds) {
+      const rec = this.records.get(id);
+      if (!rec) {
+        throw new Error(`附件不存在或已过期: ${id}`);
+      }
+      if (rec.deviceId !== params.deviceId) {
+        throw new Error(`无权访问该附件: ${id}`);
+      }
+      if (rec.workspaceId !== params.workspaceId) {
+        throw new Error(`附件与当前工作区不匹配: ${id}`);
+      }
+      if (!fs.existsSync(rec.fullPath) || !isPathWithinRoot(this.rootDir, safeRealpath(rec.fullPath))) {
+        this.records.delete(id);
+        throw new Error(`附件文件不可用: ${id}`);
+      }
+      resolved.push(rec);
+    }
+    return resolved;
+  }
 
-  const ext = path.extname(safeBase).toLowerCase();
-  const mimeType = (options.mimeType || 'application/octet-stream').trim();
-  const isImage = mimeType.toLowerCase().startsWith('image/') || IMAGE_EXTENSIONS.has(ext);
-  const relativePath = insideWorkspace ? `.antigravity-uploads/${storedName}` : fullPath;
+  public cleanup(): void {
+    const now = Date.now();
+    for (const [id, rec] of this.records.entries()) {
+      if (now - rec.createdAtMs > this.ttlMs || !fs.existsSync(rec.fullPath)) {
+        this.records.delete(id);
+        try {
+          if (fs.existsSync(rec.fullPath)) fs.unlinkSync(rec.fullPath);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
 
+  private enforceDiskQuota(): void {
+    const sorted = Array.from(this.records.values()).sort((a, b) => a.createdAtMs - b.createdAtMs);
+    let total = sorted.reduce((acc, r) => acc + r.size, 0);
+    while (total > this.maxTotalBytes && sorted.length > 1) {
+      const oldest = sorted.shift()!;
+      this.records.delete(oldest.id);
+      total -= oldest.size;
+      try {
+        if (fs.existsSync(oldest.fullPath)) fs.unlinkSync(oldest.fullPath);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private cleanupExpiredFilesOnDisk(): void {
+    const now = Date.now();
+    const walk = (dir: string) => {
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walk(full);
+        } else if (entry.isFile()) {
+          try {
+            const st = fs.statSync(full);
+            if (now - st.mtimeMs > this.ttlMs) {
+              fs.unlinkSync(full);
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+    };
+    walk(this.rootDir);
+  }
+}
+
+export const attachmentStore = new AttachmentStore();
+
+export function toPublicAttachment(rec: ManagedAttachmentRecord): UploadedAttachment {
   return {
-    id,
-    name: safeBase,
-    mimeType,
-    size: buffer.length,
-    fullPath,
-    relativePath,
-    isImage,
+    id: rec.id,
+    name: rec.name,
+    mimeType: rec.mimeType,
+    size: rec.size,
+    fullPath: rec.fullPath,
+    relativePath: rec.relativePath,
+    isImage: rec.isImage,
+    workspaceId: rec.workspaceId,
   };
 }

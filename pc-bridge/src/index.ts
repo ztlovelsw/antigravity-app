@@ -1,10 +1,10 @@
+import crypto from 'node:crypto';
 import http from 'node:http';
 import os from 'node:os';
-import cors from 'cors';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import QRCode from 'qrcode';
 import { WebSocketServer, WebSocket } from 'ws';
-import { AuthManager } from './auth.js';
+import { AuthManager, type AuthenticatedPrincipal, type AuthenticatedRequest } from './auth.js';
 import { AgyRunner, type StreamEvent } from './agy-runner.js';
 import {
   CloudflaredManager,
@@ -28,11 +28,13 @@ import {
   updateSettings,
 } from './config.js';
 import {
-  getConversationTranscript,
+  getConversationTranscriptPage,
   listArtifacts,
   listConversations,
   readArtifact,
 } from './conversations.js';
+import { validatePromptRequest } from './schemas.js';
+import { SecurityPolicyManager, type BridgeSecurityPolicyPatch } from './security.js';
 import { getTailscaleInfo, type TailscaleInfo } from './tailscale.js';
 import {
   getConversationContext,
@@ -41,15 +43,18 @@ import {
   invalidateQuotaCache,
 } from './telemetry.js';
 import {
+  attachmentStore,
   browseHostDirectories,
   createHostDirectory,
   getGitOverview,
+  getTrustedWorkspaceDescriptors,
   getTrustedWorkspaces,
   listWorkspaceFiles,
   readWorkspaceFile,
+  resolveTrustedWorkspace,
   runQuickCommand,
-  saveUploadedAttachment,
   searchWorkspaceFiles,
+  toPublicAttachment,
   trustWorkspaceDirectory,
 } from './workspace.js';
 
@@ -58,6 +63,7 @@ interface CliOptions {
   installCloudflared: boolean;
   port?: number;
   cloudflared: CloudflaredConfigPatch;
+  security: BridgeSecurityPolicyPatch;
 }
 
 function parseCliArgs(argv: string[]): CliOptions {
@@ -65,6 +71,7 @@ function parseCliArgs(argv: string[]): CliOptions {
     help: false,
     installCloudflared: false,
     cloudflared: {},
+    security: {},
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -77,6 +84,14 @@ function parseCliArgs(argv: string[]): CliOptions {
       opts.cloudflared.enabled = true;
     } else if (arg === '--no-cloudflared') {
       opts.cloudflared.enabled = false;
+    } else if (arg === '--allow-terminal') {
+      opts.security.allowTerminal = true;
+    } else if (arg === '--disallow-terminal') {
+      opts.security.allowTerminal = false;
+    } else if (arg === '--allow-skip-permissions') {
+      opts.security.allowSkipPermissions = true;
+    } else if (arg === '--disallow-skip-permissions') {
+      opts.security.allowSkipPermissions = false;
     } else if (arg.startsWith('--port=')) {
       const n = Number(arg.slice('--port='.length));
       if (Number.isInteger(n) && n > 0 && n <= 65535) opts.port = n;
@@ -125,13 +140,17 @@ Options:
                                        Cloudflared transport protocol (default: auto)
   --cloudflared-bin=<path>             Path to cloudflared executable
   --install-cloudflared                Download official cloudflared binary to ~/.antigravity-remote/bin
+  --allow-terminal                     Allow paired mobile clients to execute workspace terminal commands
+  --allow-skip-permissions             Allow clients to request --dangerously-skip-permissions
   -h, --help                           Show this help message
 `);
 }
 
 const cli = parseCliArgs(process.argv.slice(2));
 const PORT = cli.port ?? Number(process.env.AGY_BRIDGE_PORT || 18765);
+const PAIR_CSRF_TOKEN = crypto.randomBytes(24).toString('base64url');
 const auth = new AuthManager();
+const security = new SecurityPolicyManager({ cliOverrides: cli.security });
 const runner = new AgyRunner();
 runner.on('stream', (ev: StreamEvent) => {
   if (ev.type === 'result' || ev.type === 'error' || ev.type === 'aborted') {
@@ -140,9 +159,20 @@ runner.on('stream', (ev: StreamEvent) => {
 });
 const cloudflared = new CloudflaredManager(PORT, cli.cloudflared);
 const app = express();
+app.disable('x-powered-by');
 
-app.use(cors());
-app.use(express.json({ limit: '28mb' }));
+// Small default JSON limit for unauthenticated / normal endpoints; large upload parsing happens ONLY after auth.
+const defaultJsonParser = express.json({ limit: '512kb' });
+const uploadJsonParser = express.json({ limit: '28mb' });
+
+app.use((req, res, next) => {
+  // Never parse streaming binary uploads or large JSON uploads before auth runs
+  if (req.path === '/api/uploads' || req.path === '/api/uploads/stream') {
+    next();
+    return;
+  }
+  defaultJsonParser(req, res, next);
+});
 
 // ---------- Request Origin & Security Helpers ----------
 
@@ -164,6 +194,16 @@ function isLoopbackSocket(remoteAddress: string | undefined): boolean {
   return remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
 }
 
+function isSameOriginHeader(headerValue: string | undefined, hostHeader: string | undefined): boolean {
+  if (!headerValue || !hostHeader) return false;
+  try {
+    const parsed = new URL(headerValue);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.host.toLowerCase() === hostHeader.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
 function isDirectLocalRequest(req: Request): boolean {
   if (!isLoopbackSocket(req.socket.remoteAddress)) return false;
   for (const h of PROXY_HEADERS) {
@@ -177,16 +217,48 @@ function isDirectLocalRequest(req: Request): boolean {
 }
 
 function requireDirectLocal(req: Request, res: Response, next: NextFunction): void {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.setHeader('Vary', 'Origin');
   if (!isDirectLocalRequest(req)) {
     res.status(403).send('Pairing dashboard is strictly restricted to direct localhost access on this PC.');
     return;
   }
+
+  // Strictly block cross-origin browser reads/writes to the local management dashboard
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+  if (origin && !isSameOriginHeader(origin, req.headers.host)) {
+    res.status(403).json({ error: 'Cross-origin access to local management dashboard is forbidden.' });
+    return;
+  }
+
+  const fetchSite = typeof req.headers['sec-fetch-site'] === 'string' ? req.headers['sec-fetch-site'] : '';
+  if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+    res.status(403).json({ error: 'Cross-site access to local management dashboard is forbidden.' });
+    return;
+  }
+
+  // State-changing dashboard operations require both same-origin and per-process CSRF token
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    const referer = typeof req.headers.referer === 'string' ? req.headers.referer : undefined;
+    const validSource =
+      isSameOriginHeader(origin, req.headers.host) || isSameOriginHeader(referer, req.headers.host);
+    const csrf = typeof req.headers['x-pair-csrf'] === 'string' ? req.headers['x-pair-csrf'] : '';
+    const csrfMatch =
+      csrf.length === PAIR_CSRF_TOKEN.length &&
+      crypto.timingSafeEqual(Buffer.from(csrf, 'utf8'), Buffer.from(PAIR_CSRF_TOKEN, 'utf8'));
+    if (!validSource || !csrfMatch) {
+      res.status(403).json({ error: 'Invalid CSRF token or request origin.' });
+      return;
+    }
+  }
+
   next();
 }
 
 function getClientKey(req: Request): string {
   const cfIp = typeof req.headers['cf-connecting-ip'] === 'string' ? req.headers['cf-connecting-ip'].trim() : '';
-  if (cfIp && isLoopbackSocket(req.socket.remoteAddress)) {
+  const cfInfo = cloudflared.getInfo();
+  if (cfIp && isLoopbackSocket(req.socket.remoteAddress) && (cfInfo.running || cfInfo.mode === 'external')) {
     return `cf:${cfIp}`;
   }
   return req.socket.remoteAddress || 'unknown';
@@ -198,7 +270,7 @@ interface QrPairPayload {
   v: number;
   host: string;
   port: number;
-  token: string;
+  pairingCode: string;
   name: string;
   useHttps?: boolean;
   tunnelUrl?: string;
@@ -211,16 +283,16 @@ function buildPairingQrPayload(
   preferred: QrChannelChoice = 'auto'
 ): QrPairPayload {
   const name = ts.selfHostName || os.hostname();
-  const token = auth.getToken();
+  const pairingCode = auth.getActivePairingCode().code;
   const tunnelUrl = cf.publicUrl || undefined;
   const tailscaleIp = ts.selfIp || undefined;
 
   if (preferred === 'tailscale' || (!tunnelUrl && tailscaleIp)) {
     return {
-      v: 2,
+      v: 3,
       host: tailscaleIp || '127.0.0.1',
       port: PORT,
-      token,
+      pairingCode,
       name,
       useHttps: false,
       channel: 'tailscale',
@@ -229,10 +301,10 @@ function buildPairingQrPayload(
 
   if (preferred === 'auto' && tailscaleIp && tunnelUrl) {
     return {
-      v: 2,
+      v: 3,
       host: tailscaleIp,
       port: PORT,
-      token,
+      pairingCode,
       name,
       useHttps: false,
       tunnelUrl,
@@ -246,10 +318,10 @@ function buildPairingQrPayload(
       const useHttps = parsed.protocol === 'https:';
       const parsedPort = parsed.port ? Number(parsed.port) : useHttps ? 443 : 80;
       return {
-        v: 2,
+        v: 3,
         host: parsed.hostname,
         port: parsedPort,
-        token,
+        pairingCode,
         name,
         useHttps,
         tunnelUrl,
@@ -261,10 +333,10 @@ function buildPairingQrPayload(
   }
 
   return {
-    v: 2,
+    v: 3,
     host: '127.0.0.1',
     port: PORT,
-    token,
+    pairingCode,
     name,
     useHttps: false,
     channel: 'tailscale',
@@ -283,29 +355,34 @@ function parseCloudflaredPatch(body: unknown): CloudflaredConfigPatch {
   return patch;
 }
 
+function paramStr(val: string | string[] | undefined): string {
+  if (Array.isArray(val)) return val[0] ?? '';
+  return typeof val === 'string' ? val : '';
+}
+
+function parseSecurityPatch(body: unknown): BridgeSecurityPolicyPatch {
+  const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+  const patch: BridgeSecurityPolicyPatch = {};
+  if (typeof b.allowTerminal === 'boolean') patch.allowTerminal = b.allowTerminal;
+  if (typeof b.allowSkipPermissions === 'boolean') patch.allowSkipPermissions = b.allowSkipPermissions;
+  if (typeof b.allowHostBrowse === 'boolean') patch.allowHostBrowse = b.allowHostBrowse;
+  return patch;
+}
+
 // ---------- Public Health & Pairing Endpoints ----------
 
-app.get('/api/health', async (_req, res) => {
-  const [ts, agyVersion] = await Promise.all([getTailscaleInfo(), getAgyVersion()]);
-  const cf = cloudflared.getInfo();
+// Minimal public liveness endpoint: exposes no host metadata, IPs, tunnel URLs, or subprocess probes.
+app.get('/api/health', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   res.json({
     ok: true,
     service: 'antigravity-pc-bridge',
-    hostName: ts.selfHostName || os.hostname(),
-    tailscaleIp: ts.selfIp,
-    tailscaleAvailable: ts.available,
-    cloudflaredAvailable: Boolean(cf.publicUrl) && (cf.state === 'connected' || cf.state === 'external' || cf.state === 'connecting'),
-    cloudflaredUrl: cf.publicUrl,
-    cloudflaredState: cf.state,
-    cloudflaredMode: cf.mode,
-    agyVersion,
-    platform: process.platform,
-    activeRuns: runner.getActiveRuns().length,
     timestamp: new Date().toISOString(),
   });
 });
 
 app.post('/api/pair/exchange', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   const clientKey = getClientKey(req);
   const limit = auth.checkPairingRateLimit(clientKey);
   if (!limit.allowed) {
@@ -317,18 +394,29 @@ app.post('/api/pair/exchange', async (req, res) => {
   }
 
   const code = typeof req.body?.code === 'string' ? req.body.code : '';
-  if (!auth.verifyPairingCode(code)) {
+  const deviceName = typeof req.body?.deviceName === 'string' ? req.body.deviceName : 'Android Device';
+  if (!auth.consumePairingCode(code)) {
     auth.recordPairingFailure(clientKey);
     res.status(403).json({ error: 'Invalid or expired 6-digit pairing code.' });
     return;
   }
 
   auth.resetPairingFailures(clientKey);
+  const issued = auth.issueDeviceToken(deviceName);
+  security.recordAudit({
+    action: 'device_paired',
+    deviceId: issued.deviceId,
+    deviceName,
+    allowed: true,
+  });
+
   const ts = await getTailscaleInfo();
   const cf = cloudflared.getInfo();
   res.json({
     ok: true,
-    token: auth.getToken(),
+    token: issued.token,
+    deviceId: issued.deviceId,
+    scopes: issued.scopes,
     hostName: ts.selfHostName || os.hostname(),
     tailscaleIp: ts.selfIp,
     port: PORT,
@@ -353,6 +441,9 @@ async function buildPairDashboardState(qrChoiceRaw?: string) {
     port: PORT,
     tailscale: ts,
     cloudflared: cf,
+    security: security.getPolicy(),
+    devices: auth.listDevices(),
+    hasLegacyToken: auth.hasLegacyToken(),
     pairing: {
       code: pairing.code,
       expiresInMinutes: Math.max(1, Math.round((pairing.expiresAt - Date.now()) / 60000)),
@@ -365,12 +456,45 @@ async function buildPairDashboardState(qrChoiceRaw?: string) {
 
 app.get('/pair/api/state', requireDirectLocal, async (req, res) => {
   const qrChoice = typeof req.query.qrChannel === 'string' ? req.query.qrChannel : 'auto';
-  res.setHeader('Cache-Control', 'no-store');
   res.json(await buildPairDashboardState(qrChoice));
 });
 
 app.post('/pair/api/pair/refresh-code', requireDirectLocal, (_req, res) => {
   res.json(auth.generatePairingCode());
+});
+
+app.post('/pair/api/security', requireDirectLocal, (req, res) => {
+  const patch = parseSecurityPatch(req.body);
+  const policy = security.updatePolicy(patch);
+  security.recordAudit({
+    action: 'update_security_policy',
+    deviceId: 'pc-local-dashboard',
+    detail: JSON.stringify(policy),
+    allowed: true,
+  });
+  res.json({ ok: true, security: policy });
+});
+
+app.post('/pair/api/devices/:id/revoke', requireDirectLocal, (req, res) => {
+  const deviceId = paramStr(req.params.id);
+  const ok = auth.revokeDevice(deviceId);
+  security.recordAudit({
+    action: 'revoke_device',
+    deviceId: 'pc-local-dashboard',
+    detail: deviceId,
+    allowed: ok,
+  });
+  res.json({ ok, devices: auth.listDevices() });
+});
+
+app.post('/pair/api/devices/revoke-legacy', requireDirectLocal, (_req, res) => {
+  auth.revokeLegacyToken();
+  security.recordAudit({
+    action: 'revoke_legacy_token',
+    deviceId: 'pc-local-dashboard',
+    allowed: true,
+  });
+  res.json({ ok: true, hasLegacyToken: auth.hasLegacyToken() });
 });
 
 app.post('/pair/api/cloudflared/start', requireDirectLocal, async (req, res) => {
@@ -416,15 +540,17 @@ app.get('/pair', requireDirectLocal, async (req, res) => {
     typeof req.query.qrChannel === 'string' ? req.query.qrChannel : 'auto'
   );
   const initialJson = JSON.stringify(initialState).replace(/</g, '\\u003c');
+  const csrfJson = JSON.stringify(PAIR_CSRF_TOKEN).replace(/</g, '\\u003c');
 
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Frame-Options', 'DENY');
   res.send(`<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Antigravity Remote — 配对与通讯通道</title>
+<title>Antigravity Remote — 配对与安全控制</title>
 <style>
   :root { color-scheme: light; --bg:#F8FAFD; --card:#FFFFFF; --surface:#F0F4F9; --primary:#0B57D0; --primary-bg:#E8F0FE; --green:#146C2E; --green-bg:#E6F4EA; --warn:#B06000; --warn-bg:#FEF7E0; --err:#B3261E; --err-bg:#FCE8E6; --text:#1F1F1F; --muted:#5F6368; --border:#E1E3E1; }
   * { box-sizing:border-box; }
@@ -457,12 +583,15 @@ app.get('/pair', requireDirectLocal, async (req, res) => {
   .url-row { display:flex; align-items:center; gap:8px; background:#FFF; border:1px solid var(--border); border-radius:12px; padding:8px 10px; margin-top:8px; font-family:ui-monospace,Consolas,monospace; font-size:12px; word-break:break-all; }
   .url-row span { flex:1; color:var(--primary); font-weight:600; }
   .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:10px; }
+  .toggle-row { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:6px 0; font-size:13px; }
+  .dev-row { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:6px 0; border-top:1px solid var(--border); font-size:12px; }
+  .dev-row:first-child { border-top:0; }
   label.field { display:block; margin-top:10px; font-size:12px; font-weight:600; color:var(--muted); }
-  input, select { width:100%; margin-top:4px; padding:9px 12px; border-radius:12px; border:1px solid #C4C7C5; font-size:13px; font-family:inherit; background:#FFF; }
+  input[type=text], input[type=password], select { width:100%; margin-top:4px; padding:9px 12px; border-radius:12px; border:1px solid #C4C7C5; font-size:13px; font-family:inherit; background:#FFF; }
   button.btn { border:0; border-radius:999px; padding:9px 16px; font-size:13px; font-weight:600; cursor:pointer; background:var(--primary); color:#FFF; }
   button.btn:disabled { opacity:.55; cursor:not-allowed; }
   button.tonal { border:0; border-radius:999px; padding:8px 14px; font-size:12px; font-weight:600; cursor:pointer; background:var(--primary-bg); color:var(--primary); }
-  button.danger { border:0; border-radius:999px; padding:8px 14px; font-size:12px; font-weight:600; cursor:pointer; background:var(--err-bg); color:var(--err); }
+  button.danger { border:0; border-radius:999px; padding:6px 12px; font-size:12px; font-weight:600; cursor:pointer; background:var(--err-bg); color:var(--err); }
   button.ghost { border:1px solid var(--border); border-radius:999px; padding:6px 12px; font-size:12px; font-weight:600; cursor:pointer; background:#FFF; color:var(--text); }
   details { margin-top:10px; }
   summary { font-size:12px; color:var(--muted); cursor:pointer; font-weight:600; }
@@ -475,7 +604,7 @@ app.get('/pair', requireDirectLocal, async (req, res) => {
     <div class="card center">
       <div class="badge" id="heroBadge">Antigravity Bridge</div>
       <h1>连接 Antigravity 手机端</h1>
-      <p class="sub">支持 <b>Tailscale 加密内网</b> 与 <b>Cloudflared 公网隧道</b> 双通道扫码连接。</p>
+      <p class="sub">扫码后将通过<b>一次性配对码</b>为该设备签发独立可吊销凭据。</p>
 
       <div class="seg" id="qrTabs">
         <button data-ch="auto" class="active">自动/双通道</button>
@@ -487,7 +616,7 @@ app.get('/pair', requireDirectLocal, async (req, res) => {
 
       <div class="code-box">
         <div>
-          <div class="code-label" id="codeLabel">6 位配对码</div>
+          <div class="code-label" id="codeLabel">6 位一次性配对码</div>
           <div class="code" id="pairCode">------</div>
         </div>
         <button class="tonal" id="refreshCodeBtn">刷新配对码</button>
@@ -504,7 +633,7 @@ app.get('/pair', requireDirectLocal, async (req, res) => {
 
       <div class="box" id="cfInstallBox" style="display:none;">
         <div style="font-size:13px;font-weight:600;">未检测到 cloudflared 客户端</div>
-        <div class="hint">点击下方按钮自动从 Cloudflare 官方 GitHub Releases 下载并安装到用户目录，或使用 <code>winget install Cloudflare.cloudflared</code> / <code>scoop install cloudflared</code>。</div>
+        <div class="hint">点击下方按钮自动下载官方校验版本，或使用 <code>winget install Cloudflare.cloudflared</code>。</div>
         <div class="row">
           <button class="btn" id="cfInstallBtn">一键下载安装 cloudflared</button>
         </div>
@@ -524,6 +653,27 @@ app.get('/pair', requireDirectLocal, async (req, res) => {
           <button class="btn" id="cfStartBtn">开启隧道</button>
           <button class="danger" id="cfStopBtn" style="display:none;">停止隧道</button>
         </div>
+      </div>
+
+      <div class="box">
+        <div style="font-size:13px;font-weight:600;margin-bottom:4px;">PC 端安全权限策略（默认最小权限）</div>
+        <div class="toggle-row">
+          <span>允许手机端执行终端命令</span>
+          <input id="secTerminal" type="checkbox" />
+        </div>
+        <div class="toggle-row">
+          <span>允许跳过 AGY 权限检查</span>
+          <input id="secSkipPerms" type="checkbox" />
+        </div>
+        <div class="toggle-row">
+          <span>允许浏览宿主机目录以添加工作区</span>
+          <input id="secHostBrowse" type="checkbox" />
+        </div>
+      </div>
+
+      <div class="box">
+        <div style="font-size:13px;font-weight:600;margin-bottom:6px;">已配对设备管理</div>
+        <div id="deviceList" class="hint">暂无独立配对设备</div>
       </div>
 
       <div class="box">
@@ -568,6 +718,7 @@ app.get('/pair', requireDirectLocal, async (req, res) => {
   </div>
 
 <script>
+const PAIR_CSRF = ${csrfJson};
 let currentQrChannel = 'auto';
 let appState = ${initialJson};
 let busyAction = false;
@@ -588,10 +739,11 @@ function render(st) {
   appState = st;
   const cf = st.cloudflared || {};
   const ts = st.tailscale || {};
+  const sec = st.security || {};
 
   document.getElementById('qrImg').src = st.qrDataUrl;
   document.getElementById('pairCode').textContent = st.pairing.code;
-  document.getElementById('codeLabel').textContent = '6 位配对码（约 ' + st.pairing.expiresInMinutes + ' 分钟内有效）';
+  document.getElementById('codeLabel').textContent = '6 位一次性配对码（约 ' + st.pairing.expiresInMinutes + ' 分钟内有效）';
 
   const qrCh = st.qrPayload.channel || 'auto';
   const badgeText = qrCh === 'cloudflared'
@@ -610,6 +762,25 @@ function render(st) {
     '<div><b>当前二维码路由:</b> ' + escapeHtml(st.qrPayload.tunnelUrl ? (qrCh === 'auto' ? '双通道自动优选' : qrCh) : (st.qrPayload.host + ':' + st.qrPayload.port)) + '</div>'
   ];
   document.getElementById('pairMeta').innerHTML = metaLines.join('');
+
+  document.getElementById('secTerminal').checked = Boolean(sec.allowTerminal);
+  document.getElementById('secSkipPerms').checked = Boolean(sec.allowSkipPermissions);
+  document.getElementById('secHostBrowse').checked = Boolean(sec.allowHostBrowse);
+
+  const devices = Array.isArray(st.devices) ? st.devices : [];
+  const devEl = document.getElementById('deviceList');
+  if (devices.length === 0 && !st.hasLegacyToken) {
+    devEl.innerHTML = '暂无已配对设备';
+  } else {
+    const rows = devices.map(d =>
+      '<div class="dev-row"><span><b>' + escapeHtml(d.name) + '</b> (' + escapeHtml(d.id) + ')</span>' +
+      '<button class="danger" data-revoke="' + escapeHtml(d.id) + '">吊销</button></div>'
+    );
+    if (st.hasLegacyToken) {
+      rows.push('<div class="dev-row"><span><b>旧版共享令牌</b></span><button class="danger" data-revoke-legacy="1">吊销旧令牌</button></div>');
+    }
+    devEl.innerHTML = rows.join('');
+  }
 
   const [cls, label] = stateLabel(cf);
   const pill = document.getElementById('cfPill');
@@ -676,7 +847,10 @@ async function postJson(url, body) {
   try {
     const res = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Pair-Csrf': PAIR_CSRF
+      },
       body: JSON.stringify(body || {})
     });
     const data = await res.json();
@@ -703,6 +877,27 @@ document.getElementById('qrTabs').addEventListener('click', (e) => {
   if (!btn) return;
   currentQrChannel = btn.dataset.ch;
   pollState();
+});
+
+document.getElementById('secTerminal').addEventListener('change', (e) => {
+  postJson('/pair/api/security', { allowTerminal: e.target.checked });
+});
+document.getElementById('secSkipPerms').addEventListener('change', (e) => {
+  postJson('/pair/api/security', { allowSkipPermissions: e.target.checked });
+});
+document.getElementById('secHostBrowse').addEventListener('change', (e) => {
+  postJson('/pair/api/security', { allowHostBrowse: e.target.checked });
+});
+document.getElementById('deviceList').addEventListener('click', (e) => {
+  const devBtn = e.target.closest('button[data-revoke]');
+  if (devBtn) {
+    postJson('/pair/api/devices/' + encodeURIComponent(devBtn.dataset.revoke) + '/revoke');
+    return;
+  }
+  const legBtn = e.target.closest('button[data-revoke-legacy]');
+  if (legBtn) {
+    postJson('/pair/api/devices/revoke-legacy');
+  }
 });
 
 document.getElementById('cfMode').addEventListener('change', updateFormVisibility);
@@ -750,6 +945,20 @@ app.use('/api', (_req, res, next) => {
   next();
 });
 
+// Lightweight authenticated probe for fast channel selection (no model/version subprocesses)
+app.get('/api/ping', async (_req, res) => {
+  const ts = await getTailscaleInfo();
+  const cf = cloudflared.getInfo();
+  res.json({
+    ok: true,
+    hostName: ts.selfHostName || os.hostname(),
+    tailscaleIp: ts.selfIp,
+    cloudflaredUrl: cf.publicUrl,
+    activeRunsCount: runner.getActiveRuns().length,
+    timestamp: new Date().toISOString(),
+  });
+});
+
 app.get('/api/status', async (_req, res) => {
   const [ts, agyVersion, models] = await Promise.all([
     getTailscaleInfo(),
@@ -759,6 +968,7 @@ app.get('/api/status', async (_req, res) => {
   ]);
   const cf = cloudflared.getInfo();
   const settings = readSettings();
+  const workspaceEntries = getTrustedWorkspaceDescriptors();
   res.json({
     hostName: ts.selfHostName || os.hostname(),
     agyVersion,
@@ -766,7 +976,9 @@ app.get('/api/status', async (_req, res) => {
     tailscale: ts,
     cloudflared: cf,
     settings,
-    workspaces: getTrustedWorkspaces(),
+    security: security.getPolicy(),
+    workspaces: workspaceEntries.map((w) => w.path),
+    workspaceEntries,
     activeRuns: runner.getActiveRuns(),
     modelCount: models.length,
     quota: getQuotaSummary(),
@@ -778,14 +990,67 @@ app.get('/api/quota', async (req, res) => {
   res.json(await getQuotaSummaryLive({ forceRefresh }));
 });
 
-app.post('/api/uploads', (req, res) => {
+// Streaming binary upload endpoint (zero full-file RAM buffering / no Base64 inflation)
+app.post('/api/uploads/stream', auth.requireScope('chat'), async (req, res) => {
   try {
+    const principal = (req as AuthenticatedRequest).principal!;
+    const rawWs =
+      (typeof req.headers['x-workspace-id'] === 'string' && req.headers['x-workspace-id']) ||
+      (typeof req.headers['x-workspace'] === 'string' && req.headers['x-workspace']) ||
+      (typeof req.query.workspaceId === 'string' && req.query.workspaceId) ||
+      (typeof req.query.workspace === 'string' && req.query.workspace) ||
+      undefined;
+    const ws = resolveTrustedWorkspace(rawWs);
+
+    const rawNameHeader = typeof req.headers['x-file-name'] === 'string' ? req.headers['x-file-name'] : '';
+    let fileName = 'attachment';
+    if (rawNameHeader) {
+      try {
+        fileName = decodeURIComponent(rawNameHeader);
+      } catch {
+        fileName = rawNameHeader;
+      }
+    }
+    const mimeType =
+      (typeof req.headers['x-mime-type'] === 'string' && req.headers['x-mime-type']) ||
+      (typeof req.headers['content-type'] === 'string' && req.headers['content-type']) ||
+      'application/octet-stream';
+
+    const saved = await attachmentStore.saveStream({
+      deviceId: principal.deviceId,
+      workspaceId: ws.id,
+      fileName,
+      mimeType,
+      stream: req,
+    });
+    res.json({ ok: true, attachment: toPublicAttachment(saved) });
+  } catch (err: unknown) {
+    res.status(400).json({ error: String((err as Error).message || err) });
+  }
+});
+
+// JSON Base64 upload endpoint (mounted strictly AFTER auth.middleware)
+app.post('/api/uploads', auth.requireScope('chat'), uploadJsonParser, (req, res) => {
+  try {
+    const principal = (req as AuthenticatedRequest).principal!;
     const fileName = typeof req.body?.fileName === 'string' ? req.body.fileName : 'attachment';
     const mimeType = typeof req.body?.mimeType === 'string' ? req.body.mimeType : 'application/octet-stream';
     const dataBase64 = typeof req.body?.dataBase64 === 'string' ? req.body.dataBase64 : '';
-    const workspace = typeof req.body?.workspace === 'string' ? req.body.workspace : undefined;
-    const saved = saveUploadedAttachment({ workspace, fileName, mimeType, dataBase64 });
-    res.json({ ok: true, attachment: saved });
+    const workspaceArg =
+      typeof req.body?.workspaceId === 'string'
+        ? req.body.workspaceId
+        : typeof req.body?.workspace === 'string'
+          ? req.body.workspace
+          : undefined;
+    const ws = resolveTrustedWorkspace(workspaceArg);
+    const saved = attachmentStore.saveBase64({
+      deviceId: principal.deviceId,
+      workspaceId: ws.id,
+      fileName,
+      mimeType,
+      dataBase64,
+    });
+    res.json({ ok: true, attachment: toPublicAttachment(saved) });
   } catch (err: unknown) {
     res.status(400).json({ error: String((err as Error).message || err) });
   }
@@ -796,12 +1061,12 @@ app.get('/api/tailscale', async (_req, res) => {
 });
 
 // Cloudflared Tunnel Management Endpoints
-app.get('/api/channels/cloudflared', async (_req, res) => {
+app.get('/api/channels/cloudflared', auth.requireScope('config'), async (_req, res) => {
   await cloudflared.refreshBinary();
   res.json(cloudflared.getInfo());
 });
 
-app.post('/api/channels/cloudflared/start', async (req, res) => {
+app.post('/api/channels/cloudflared/start', auth.requireScope('config'), async (req, res) => {
   try {
     const patch = parseCloudflaredPatch(req.body);
     const info = await cloudflared.start(Object.keys(patch).length > 0 ? patch : undefined, 8000);
@@ -811,7 +1076,7 @@ app.post('/api/channels/cloudflared/start', async (req, res) => {
   }
 });
 
-app.post('/api/channels/cloudflared/stop', async (_req, res) => {
+app.post('/api/channels/cloudflared/stop', auth.requireScope('config'), async (_req, res) => {
   try {
     const info = await cloudflared.stop(true);
     res.json({ ok: true, cloudflared: info });
@@ -820,7 +1085,7 @@ app.post('/api/channels/cloudflared/stop', async (_req, res) => {
   }
 });
 
-app.patch('/api/channels/cloudflared/config', async (req, res) => {
+app.patch('/api/channels/cloudflared/config', auth.requireScope('config'), async (req, res) => {
   try {
     const patch = parseCloudflaredPatch(req.body);
     const info = await cloudflared.updateConfig(patch, true);
@@ -830,39 +1095,47 @@ app.patch('/api/channels/cloudflared/config', async (req, res) => {
   }
 });
 
-app.post('/api/pair/refresh-code', (_req, res) => {
+app.post('/api/pair/refresh-code', auth.requireScope('config'), (_req, res) => {
   res.json(auth.generatePairingCode());
 });
 
 // Conversations & Transcripts & Artifacts
-app.get('/api/conversations', (req, res) => {
+app.get('/api/conversations', auth.requireScope('chat'), (req, res) => {
   const query = typeof req.query.q === 'string' ? req.query.q : undefined;
   const workspace = typeof req.query.workspace === 'string' ? req.query.workspace : undefined;
   const limit = req.query.limit ? Number(req.query.limit) : 60;
   res.json({ conversations: listConversations({ query, workspace, limit }) });
 });
 
-app.get('/api/conversations/:id/messages', (req, res) => {
+app.get('/api/conversations/:id/messages', auth.requireScope('chat'), async (req, res) => {
+  const convId = paramStr(req.params.id);
+  const limit = req.query.limit ? Number(req.query.limit) : undefined;
+  const beforeStep = req.query.beforeStep ? Number(req.query.beforeStep) : undefined;
+  const page = await getConversationTranscriptPage(convId, { limit, beforeStep });
   res.json({
-    conversationId: req.params.id,
-    messages: getConversationTranscript(req.params.id),
+    conversationId: convId,
+    messages: page.messages,
+    hasMore: page.hasMore,
+    nextBeforeStep: page.nextBeforeStep,
+    totalCount: page.totalCount,
   });
 });
 
-app.get('/api/conversations/:id/context', (req, res) => {
-  res.json(getConversationContext(req.params.id));
+app.get('/api/conversations/:id/context', auth.requireScope('chat'), (req, res) => {
+  res.json(getConversationContext(paramStr(req.params.id)));
 });
 
-app.get('/api/conversations/:id/artifacts', (req, res) => {
+app.get('/api/conversations/:id/artifacts', auth.requireScope('files'), (req, res) => {
+  const convId = paramStr(req.params.id);
   res.json({
-    conversationId: req.params.id,
-    artifacts: listArtifacts(req.params.id),
+    conversationId: convId,
+    artifacts: listArtifacts(convId),
   });
 });
 
-app.get('/api/conversations/:id/artifact', (req, res) => {
+app.get('/api/conversations/:id/artifact', auth.requireScope('files'), (req, res) => {
   const relPath = typeof req.query.path === 'string' ? req.query.path : '';
-  const data = readArtifact(req.params.id, relPath);
+  const data = readArtifact(paramStr(req.params.id), relPath);
   if (!data) {
     res.status(404).json({ error: 'Artifact not found' });
     return;
@@ -870,50 +1143,121 @@ app.get('/api/conversations/:id/artifact', (req, res) => {
   res.json(data);
 });
 
-// Chat / Run Control
-app.post('/api/chat/send', (req, res) => {
-  const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
-  const attachments = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
-  if (!prompt && attachments.length === 0) {
-    res.status(400).json({ error: 'Prompt or attachments are required' });
-    return;
+// Shared validated run execution for both HTTP and WebSocket
+function executePromptRequest(
+  rawBody: unknown,
+  principal: AuthenticatedPrincipal
+): { runId: string; deduplicated: boolean; status: string } {
+  const validated = validatePromptRequest(rawBody);
+  if (!validated.ok) {
+    throw new Error(validated.error);
   }
-  const { runId } = runner.startRun({
-    prompt,
-    conversationId: typeof req.body.conversationId === 'string' ? req.body.conversationId : undefined,
-    workspace: typeof req.body.workspace === 'string' ? req.body.workspace : undefined,
-    model: typeof req.body.model === 'string' ? req.body.model : undefined,
-    mode: req.body.mode,
-    effort: req.body.effort,
-    sandbox: Boolean(req.body.sandbox),
-    addDirs: Array.isArray(req.body.addDirs) ? req.body.addDirs : undefined,
-    skipPermissions: Boolean(req.body.skipPermissions),
-    attachments,
+  const req = validated.value;
+  const ws = resolveTrustedWorkspace(req.workspace);
+
+  const policy = security.getPolicy();
+  if (req.skipPermissions && !policy.allowSkipPermissions) {
+    security.recordAudit({
+      action: 'chat_skip_permissions',
+      deviceId: principal.deviceId,
+      deviceName: principal.deviceName,
+      workspace: ws.path,
+      allowed: false,
+    });
+    throw new Error('PC 端未开启「允许跳过 AGY 权限检查」，请先在本地 /pair 管理页启用');
+  }
+
+  if (req.skipPermissions) {
+    security.recordAudit({
+      action: 'chat_skip_permissions',
+      deviceId: principal.deviceId,
+      deviceName: principal.deviceName,
+      workspace: ws.path,
+      allowed: true,
+    });
+  }
+
+  const attachmentIds: string[] = [];
+  for (const att of req.attachments) {
+    if (!att.id) {
+      throw new Error('附件必须通过 /api/uploads 上传并使用服务端签发的附件 ID');
+    }
+    attachmentIds.push(att.id);
+  }
+
+  const verifiedAttachments =
+    attachmentIds.length > 0
+      ? attachmentStore.resolveForRun({
+          deviceId: principal.deviceId,
+          workspaceId: ws.id,
+          attachmentIds,
+        })
+      : [];
+
+  return runner.startRun({
+    runId: req.runId,
+    prompt: req.prompt,
+    conversationId: req.conversationId,
+    workspace: ws.path,
+    model: req.model,
+    mode: req.mode,
+    effort: req.effort,
+    sandbox: req.sandbox,
+    allowSkipPermissions: policy.allowSkipPermissions,
+    skipPermissions: req.skipPermissions,
+    attachments: verifiedAttachments.map((a) => ({
+      id: a.id,
+      name: a.name,
+      fullPath: a.fullPath,
+      uploadDir: a.uploadDir,
+      mimeType: a.mimeType,
+      isImage: a.isImage,
+    })),
+    deviceId: principal.deviceId,
   });
-  res.json({ ok: true, runId });
+}
+
+// Chat / Run Control
+app.post('/api/chat/send', auth.requireScope('chat'), (req, res) => {
+  try {
+    const principal = (req as AuthenticatedRequest).principal!;
+    const result = executePromptRequest(req.body, principal);
+    res.json({ ok: true, ...result });
+  } catch (err: unknown) {
+    res.status(400).json({ error: String((err as Error).message || err) });
+  }
 });
 
-app.post('/api/chat/abort', (req, res) => {
+app.post('/api/chat/abort', auth.requireScope('chat'), (req, res) => {
   const runId = typeof req.body?.runId === 'string' ? req.body.runId : '';
   const ok = runner.abortRun(runId);
   res.json({ ok });
 });
 
-app.get('/api/runs/active', (_req, res) => {
+app.get('/api/runs/active', auth.requireScope('chat'), (_req, res) => {
   res.json({ runs: runner.getActiveRuns() });
 });
 
+app.get('/api/runs/:runId', auth.requireScope('chat'), (req, res) => {
+  const status = runner.getRunStatus(paramStr(req.params.runId));
+  if (!status) {
+    res.status(404).json({ error: 'Run not found' });
+    return;
+  }
+  res.json(status);
+});
+
 // Models, Settings, Slash Commands, Skills, MCP, Plugins
-app.get('/api/models', async (req, res) => {
+app.get('/api/models', auth.requireScope('chat'), async (req, res) => {
   const refresh = req.query.refresh === 'true';
   res.json({ models: await listModels(refresh) });
 });
 
-app.get('/api/settings', (_req, res) => {
+app.get('/api/settings', auth.requireScope('config'), (_req, res) => {
   res.json({ settings: readSettings() });
 });
 
-app.patch('/api/settings', (req, res) => {
+app.patch('/api/settings', auth.requireScope('config'), (req, res) => {
   try {
     const updated = updateSettings(req.body ?? {});
     res.json({ settings: updated });
@@ -922,16 +1266,16 @@ app.patch('/api/settings', (req, res) => {
   }
 });
 
-app.get('/api/slash-commands', (_req, res) => {
+app.get('/api/slash-commands', auth.requireScope('chat'), (_req, res) => {
   res.json({ commands: listSlashCommands() });
 });
 
-app.get('/api/skills', (_req, res) => {
+app.get('/api/skills', auth.requireScope('chat'), (_req, res) => {
   res.json({ skills: listSkills() });
 });
 
-app.get('/api/skills/:name', (req, res) => {
-  const content = readSkillContent(req.params.name);
+app.get('/api/skills/:name', auth.requireScope('chat'), (req, res) => {
+  const content = readSkillContent(paramStr(req.params.name));
   if (!content) {
     res.status(404).json({ error: 'Skill not found' });
     return;
@@ -939,21 +1283,21 @@ app.get('/api/skills/:name', (req, res) => {
   res.json(content);
 });
 
-app.get('/api/mcp', async (_req, res) => {
+app.get('/api/mcp', auth.requireScope('config'), async (_req, res) => {
   res.json({ servers: await listMcpServers() });
 });
 
-app.post('/api/mcp/:name/toggle', async (req, res) => {
+app.post('/api/mcp/:name/toggle', auth.requireScope('config'), async (req, res) => {
   try {
     const enabled = Boolean(req.body?.enabled);
-    const output = await setMcpEnabled(req.params.name, enabled);
+    const output = await setMcpEnabled(paramStr(req.params.name), enabled);
     res.json({ ok: true, output, servers: await listMcpServers() });
   } catch (err: unknown) {
     res.status(500).json({ error: String((err as Error).message || err) });
   }
 });
 
-app.post('/api/mcp', async (req, res) => {
+app.post('/api/mcp', auth.requireScope('config'), async (req, res) => {
   try {
     const name = String(req.body?.name ?? '').trim();
     const target = String(req.body?.target ?? '').trim();
@@ -969,23 +1313,23 @@ app.post('/api/mcp', async (req, res) => {
   }
 });
 
-app.delete('/api/mcp/:name', async (req, res) => {
+app.delete('/api/mcp/:name', auth.requireScope('config'), async (req, res) => {
   try {
-    const output = await removeMcpServer(req.params.name);
+    const output = await removeMcpServer(paramStr(req.params.name));
     res.json({ ok: true, output, servers: await listMcpServers() });
   } catch (err: unknown) {
     res.status(500).json({ error: String((err as Error).message || err) });
   }
 });
 
-app.get('/api/plugins', async (_req, res) => {
+app.get('/api/plugins', auth.requireScope('config'), async (_req, res) => {
   res.json({ plugins: await listPlugins() });
 });
 
-app.post('/api/plugins/:name/toggle', async (req, res) => {
+app.post('/api/plugins/:name/toggle', auth.requireScope('config'), async (req, res) => {
   try {
     const enabled = Boolean(req.body?.enabled);
-    const output = await setPluginEnabled(req.params.name, enabled);
+    const output = await setPluginEnabled(paramStr(req.params.name), enabled);
     res.json({ ok: true, output, plugins: await listPlugins() });
   } catch (err: unknown) {
     res.status(500).json({ error: String((err as Error).message || err) });
@@ -993,21 +1337,37 @@ app.post('/api/plugins/:name/toggle', async (req, res) => {
 });
 
 // Workspace Files, Host Directory Browser, Trust & Git & Quick Terminal
-app.get('/api/workspaces', (_req, res) => {
-  res.json({ workspaces: getTrustedWorkspaces() });
+app.get('/api/workspaces', auth.requireScope('files'), (_req, res) => {
+  const workspaceEntries = getTrustedWorkspaceDescriptors();
+  res.json({
+    workspaces: workspaceEntries.map((w) => w.path),
+    workspaceEntries,
+  });
 });
 
-app.post('/api/workspaces/trust', (req, res) => {
+app.post('/api/workspaces/trust', auth.requireScope('config'), (req, res) => {
   try {
+    const principal = (req as AuthenticatedRequest).principal!;
     const dirPath = typeof req.body?.path === 'string' ? req.body.path : '';
     const result = trustWorkspaceDirectory(dirPath);
+    security.recordAudit({
+      action: 'trust_workspace',
+      deviceId: principal.deviceId,
+      deviceName: principal.deviceName,
+      workspace: result.workspace,
+      allowed: true,
+    });
     res.json(result);
   } catch (err: unknown) {
     res.status(400).json({ error: String((err as Error).message || err) });
   }
 });
 
-app.get('/api/host/directories', (req, res) => {
+app.get('/api/host/directories', auth.requireScope('config'), (req, res) => {
+  if (!security.getPolicy().allowHostBrowse) {
+    res.status(403).json({ error: 'PC 端已禁用宿主机目录浏览，请在本地 /pair 管理页开启' });
+    return;
+  }
   try {
     const dirPath = typeof req.query.path === 'string' ? req.query.path : '';
     res.json(browseHostDirectories(dirPath));
@@ -1016,72 +1376,141 @@ app.get('/api/host/directories', (req, res) => {
   }
 });
 
-app.post('/api/host/mkdir', (req, res) => {
+app.post('/api/host/mkdir', auth.requireScope('config'), (req, res) => {
+  const principal = (req as AuthenticatedRequest).principal!;
+  if (!security.getPolicy().allowHostBrowse) {
+    security.recordAudit({
+      action: 'host_mkdir',
+      deviceId: principal.deviceId,
+      allowed: false,
+    });
+    res.status(403).json({ error: 'PC 端已禁用宿主机目录操作，请在本地 /pair 管理页开启' });
+    return;
+  }
   try {
     const parentPath = typeof req.body?.parentPath === 'string' ? req.body.parentPath : '';
     const name = typeof req.body?.name === 'string' ? req.body.name : '';
     const created = createHostDirectory(parentPath, name);
+    security.recordAudit({
+      action: 'host_mkdir',
+      deviceId: principal.deviceId,
+      workspace: created.path,
+      allowed: true,
+    });
     res.json({ ok: true, ...created });
   } catch (err: unknown) {
     res.status(400).json({ error: String((err as Error).message || err) });
   }
 });
 
-app.get('/api/workspace/files', (req, res) => {
+app.get('/api/workspace/files', auth.requireScope('files'), (req, res) => {
   try {
-    const workspace = String(req.query.workspace || getTrustedWorkspaces()[0] || process.cwd());
+    const wsArg =
+      (typeof req.query.workspaceId === 'string' && req.query.workspaceId) ||
+      (typeof req.query.workspace === 'string' && req.query.workspace) ||
+      undefined;
+    const ws = resolveTrustedWorkspace(wsArg);
     const relPath = typeof req.query.path === 'string' ? req.query.path : '';
     const q = typeof req.query.q === 'string' ? req.query.q : '';
-    const entries = q ? searchWorkspaceFiles(workspace, q) : listWorkspaceFiles(workspace, relPath);
-    res.json({ workspace, path: relPath, entries });
+    const entries = q ? searchWorkspaceFiles(ws.path, q) : listWorkspaceFiles(ws.path, relPath);
+    res.json({ workspace: ws.path, workspaceId: ws.id, path: relPath, entries });
   } catch (err: unknown) {
     res.status(400).json({ error: String((err as Error).message || err) });
   }
 });
 
-app.get('/api/workspace/file', (req, res) => {
+app.get('/api/workspace/file', auth.requireScope('files'), (req, res) => {
   try {
-    const workspace = String(req.query.workspace || getTrustedWorkspaces()[0] || process.cwd());
+    const wsArg =
+      (typeof req.query.workspaceId === 'string' && req.query.workspaceId) ||
+      (typeof req.query.workspace === 'string' && req.query.workspace) ||
+      undefined;
+    const ws = resolveTrustedWorkspace(wsArg);
     const relPath = String(req.query.path || '');
-    res.json(readWorkspaceFile(workspace, relPath));
+    res.json(readWorkspaceFile(ws.path, relPath));
   } catch (err: unknown) {
     res.status(400).json({ error: String((err as Error).message || err) });
   }
 });
 
-app.get('/api/workspace/git', async (req, res) => {
-  const workspace = String(req.query.workspace || getTrustedWorkspaces()[0] || process.cwd());
-  res.json(await getGitOverview(workspace));
+app.get('/api/workspace/git', auth.requireScope('files'), async (req, res) => {
+  try {
+    const wsArg =
+      (typeof req.query.workspaceId === 'string' && req.query.workspaceId) ||
+      (typeof req.query.workspace === 'string' && req.query.workspace) ||
+      undefined;
+    const ws = resolveTrustedWorkspace(wsArg);
+    res.json(await getGitOverview(ws.path));
+  } catch (err: unknown) {
+    res.status(400).json({ error: String((err as Error).message || err) });
+  }
 });
 
-app.post('/api/workspace/terminal', async (req, res) => {
-  const workspace = String(req.body?.workspace || getTrustedWorkspaces()[0] || process.cwd());
+app.post('/api/workspace/terminal', auth.requireScope('terminal'), async (req, res) => {
+  const principal = (req as AuthenticatedRequest).principal!;
   const command = String(req.body?.command || '').trim();
+  const wsArg =
+    (typeof req.body?.workspaceId === 'string' && req.body.workspaceId) ||
+    (typeof req.body?.workspace === 'string' && req.body.workspace) ||
+    undefined;
+
+  if (!security.getPolicy().allowTerminal) {
+    security.recordAudit({
+      action: 'workspace_terminal',
+      deviceId: principal.deviceId,
+      deviceName: principal.deviceName,
+      detail: command,
+      allowed: false,
+    });
+    res.status(403).json({
+      error: 'PC 端默认已关闭远程终端执行。如需启用，请在电脑本地打开 /pair 管理页开启「允许手机端执行终端命令」。',
+    });
+    return;
+  }
+
   if (!command) {
     res.status(400).json({ error: 'Command is required' });
     return;
   }
-  res.json(await runQuickCommand(workspace, command));
+
+  try {
+    const ws = resolveTrustedWorkspace(wsArg);
+    security.recordAudit({
+      action: 'workspace_terminal',
+      deviceId: principal.deviceId,
+      deviceName: principal.deviceName,
+      workspace: ws.path,
+      detail: command,
+      allowed: true,
+    });
+    res.json(await runQuickCommand(ws.path, command));
+  } catch (err: unknown) {
+    res.status(400).json({ error: String((err as Error).message || err) });
+  }
 });
 
 // ---------- WebSocket Real-Time Streaming ----------
 
+const WS_SOFT_BACKPRESSURE_BYTES = 512 * 1024;
+const WS_HARD_BACKPRESSURE_BYTES = 4 * 1024 * 1024;
+
 function attachWebSocket(server: http.Server): WebSocketServer {
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 1024 * 1024 });
   const aliveMap = new WeakMap<WebSocket, boolean>();
+  const principalMap = new WeakMap<WebSocket, AuthenticatedPrincipal>();
 
   wss.on('connection', (ws, req) => {
-    const url = new URL(req.url || '/ws', 'http://localhost');
     const authHeader = req.headers.authorization;
     const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
-    const token = bearer || url.searchParams.get('token') || undefined;
+    const principal = auth.authenticateToken(bearer);
 
-    if (!auth.verifyToken(token)) {
+    if (!principal) {
       ws.close(4001, 'Unauthorized');
       return;
     }
 
     aliveMap.set(ws, true);
+    principalMap.set(ws, principal);
     ws.on('pong', () => {
       aliveMap.set(ws, true);
     });
@@ -1095,29 +1524,94 @@ function attachWebSocket(server: http.Server): WebSocketServer {
     );
 
     ws.on('message', (raw) => {
+      let msg: Record<string, unknown>;
       try {
-        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
-        if (msg.type === 'ping') {
-          aliveMap.set(ws, true);
-          ws.send(JSON.stringify({ type: 'pong', ts: msg.ts ?? Date.now() }));
-        } else if (msg.type === 'send_prompt' && (typeof msg.prompt === 'string' || Array.isArray(msg.attachments))) {
-          runner.startRun({
-            runId: typeof msg.runId === 'string' ? msg.runId : undefined,
-            prompt: typeof msg.prompt === 'string' ? msg.prompt : '',
-            conversationId: typeof msg.conversationId === 'string' ? msg.conversationId : undefined,
-            workspace: typeof msg.workspace === 'string' ? msg.workspace : undefined,
-            model: typeof msg.model === 'string' ? msg.model : undefined,
-            mode: msg.mode as 'accept-edits' | 'auto' | 'plan' | undefined,
-            effort: msg.effort as 'low' | 'medium' | 'high' | 'xhigh' | 'max' | undefined,
-            sandbox: Boolean(msg.sandbox),
-            skipPermissions: Boolean(msg.skipPermissions),
-            attachments: Array.isArray(msg.attachments) ? (msg.attachments as Array<{ name: string; fullPath: string; mimeType?: string; isImage?: boolean }>) : undefined,
-          });
-        } else if (msg.type === 'abort' && typeof msg.runId === 'string') {
-          runner.abortRun(msg.runId);
-        }
+        msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
       } catch {
-        // ignore malformed client frame
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: 'error',
+              error: 'Malformed JSON frame',
+              timestamp: new Date().toISOString(),
+            })
+          );
+        }
+        return;
+      }
+
+      const clientPrincipal = principalMap.get(ws);
+      if (!clientPrincipal) {
+        ws.close(4001, 'Unauthorized');
+        return;
+      }
+
+      if (msg.type === 'ping') {
+        aliveMap.set(ws, true);
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'pong', ts: msg.ts ?? Date.now() }));
+        }
+        return;
+      }
+
+      if (msg.type === 'send_prompt') {
+        const reqRunId = typeof msg.runId === 'string' ? msg.runId : '';
+        if (!auth.hasScope(clientPrincipal, 'chat')) {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                type: 'run_ack',
+                runId: reqRunId,
+                accepted: false,
+                error: 'Current device lacks chat scope',
+                timestamp: new Date().toISOString(),
+              })
+            );
+          }
+          return;
+        }
+        try {
+          const result = executePromptRequest(msg, clientPrincipal);
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                type: 'run_ack',
+                runId: result.runId,
+                accepted: true,
+                deduplicated: result.deduplicated,
+                state: result.status,
+                timestamp: new Date().toISOString(),
+              })
+            );
+          }
+        } catch (err: unknown) {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                type: 'run_ack',
+                runId: reqRunId,
+                accepted: false,
+                error: String((err as Error).message || err),
+                timestamp: new Date().toISOString(),
+              })
+            );
+          }
+        }
+        return;
+      }
+
+      if (msg.type === 'abort' && typeof msg.runId === 'string') {
+        const ok = runner.abortRun(msg.runId);
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: 'abort_ack',
+              runId: msg.runId,
+              accepted: ok,
+              timestamp: new Date().toISOString(),
+            })
+          );
+        }
       }
     });
   });
@@ -1137,20 +1631,26 @@ function attachWebSocket(server: http.Server): WebSocketServer {
   }, 25_000);
   heartbeat.unref();
 
-  wss.on('close', () => {
-    clearInterval(heartbeat);
-  });
-
   const onStream = (ev: StreamEvent) => {
     const payload = JSON.stringify(ev);
+    const isCoalescableDelta = ev.type === 'text_delta' || ev.type === 'thought_delta';
     for (const client of wss.clients) {
-      if (client.readyState === WebSocket.OPEN) {
-        client.send(payload);
+      if (client.readyState !== WebSocket.OPEN) continue;
+      if (client.bufferedAmount > WS_HARD_BACKPRESSURE_BYTES) {
+        client.terminate();
+        continue;
       }
+      if (isCoalescableDelta && client.bufferedAmount > WS_SOFT_BACKPRESSURE_BYTES) {
+        // Drop intermediate delta frame under backpressure; client will notice seq gap and resync snapshot
+        continue;
+      }
+      client.send(payload);
     }
   };
   runner.on('stream', onStream);
+
   wss.on('close', () => {
+    clearInterval(heartbeat);
     runner.off('stream', onStream);
   });
 
@@ -1182,14 +1682,16 @@ async function start() {
   }
 
   const servers: http.Server[] = [];
+  const wsServers: WebSocketServer[] = [];
   for (const host of bindHosts) {
     const server = http.createServer(app);
-    attachWebSocket(server);
+    const wss = attachWebSocket(server);
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
       server.listen(PORT, host, () => resolve());
     });
     servers.push(server);
+    wsServers.push(wss);
   }
 
   let startupBannerPrinted = false;
@@ -1216,6 +1718,7 @@ async function start() {
   const pairing = auth.getActivePairingCode();
   const qrPayloadObj = buildPairingQrPayload(ts, cf, 'auto');
   const qrPayload = JSON.stringify(qrPayloadObj);
+  const policy = security.getPolicy();
 
   console.log('\n==============================================================');
   console.log('  ANTIGRAVITY REMOTE — PC BRIDGE (TAILSCALE + CLOUDFLARED)');
@@ -1235,8 +1738,10 @@ async function start() {
   );
   console.log(`  Bound Addrs  : ${bindHosts.map((h) => `${h}:${PORT}`).join(', ')}`);
   console.log(`  Pairing Page : http://127.0.0.1:${PORT}/pair`);
-  console.log(`  6-Digit Code : ${pairing.code}`);
-  console.log(`  Auth Token   : ${auth.getToken()}`);
+  console.log(`  6-Digit Code : ${pairing.code} (one-time)`);
+  console.log(
+    `  Security     : terminal=${policy.allowTerminal ? 'ON' : 'OFF'}, skipPermissions=${policy.allowSkipPermissions ? 'ON' : 'OFF'}`
+  );
   console.log('==============================================================\n');
   startupBannerPrinted = true;
 
@@ -1254,16 +1759,46 @@ async function start() {
   const shutdown = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
-    await cloudflared.stop(false);
-    await Promise.all(
-      servers.map(
-        (s) =>
-          new Promise<void>((resolve) => {
-            s.close(() => resolve());
-          })
-      )
-    );
-    process.exit(0);
+
+    const forceExitTimer = setTimeout(() => {
+      console.error('[Antigravity Bridge] Graceful shutdown timed out; forcing exit.');
+      process.exit(1);
+    }, 5_000);
+    forceExitTimer.unref();
+
+    try {
+      runner.abortAllRuns();
+
+      for (const wss of wsServers) {
+        for (const client of wss.clients) {
+          try {
+            client.close(1001, 'Server shutting down');
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      await Promise.all([
+        cloudflared.stop(false),
+        ...wsServers.map(
+          (wss) =>
+            new Promise<void>((resolve) => {
+              wss.close(() => resolve());
+            })
+        ),
+        ...servers.map(
+          (s) =>
+            new Promise<void>((resolve) => {
+              s.close(() => resolve());
+              s.closeAllConnections?.();
+            })
+        ),
+      ]);
+    } finally {
+      clearTimeout(forceExitTimer);
+      process.exit(0);
+    }
   };
 
   process.once('SIGINT', () => void shutdown());

@@ -1,7 +1,9 @@
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { AGY_DATA_DIR } from './config.js';
+import { isPathWithinRoot } from './workspace.js';
 
 const SUMMARIES_DB_PATH = path.join(AGY_DATA_DIR, 'conversation_summaries.db');
 const BRAIN_DIR = path.join(AGY_DATA_DIR, 'brain');
@@ -450,15 +452,14 @@ function cleanUserContent(raw: string): string {
     .trim();
 }
 
-export function getConversationTranscript(conversationId: string): ChatMessageItem[] {
-  if (!/^[a-zA-Z0-9_-]+$/.test(conversationId)) return [];
-  const logDir = path.join(BRAIN_DIR, conversationId, '.system_generated', 'logs');
-  const compactPath = path.join(logDir, 'transcript.jsonl');
-  const fullPath = path.join(logDir, 'transcript_full.jsonl');
-  const filePath = fs.existsSync(compactPath) ? compactPath : fullPath;
-  if (!fs.existsSync(filePath)) return [];
+export interface TranscriptPage {
+  messages: ChatMessageItem[];
+  hasMore: boolean;
+  nextBeforeStep: number | null;
+  totalCount: number;
+}
 
-  const rawLines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/).filter((l) => l.trim());
+function parseTranscriptLines(conversationId: string, rawLines: string[]): ChatMessageItem[] {
   const messages: ChatMessageItem[] = [];
 
   for (let i = 0; i < rawLines.length; i++) {
@@ -555,21 +556,87 @@ export function getConversationTranscript(conversationId: string): ChatMessageIt
   return messages;
 }
 
+function paginateMessages(
+  allMessages: ChatMessageItem[],
+  options: { limit?: number; beforeStep?: number } = {}
+): TranscriptPage {
+  const totalCount = allMessages.length;
+  let filtered = allMessages;
+  if (typeof options.beforeStep === 'number' && Number.isFinite(options.beforeStep)) {
+    filtered = filtered.filter((m) => m.stepIndex < options.beforeStep!);
+  }
+  if (typeof options.limit === 'number' && Number.isFinite(options.limit) && options.limit > 0) {
+    const clamped = Math.min(Math.max(Math.floor(options.limit), 1), 500);
+    const startIdx = Math.max(0, filtered.length - clamped);
+    const page = filtered.slice(startIdx);
+    const hasMore = startIdx > 0;
+    const nextBeforeStep = hasMore && page.length > 0 ? page[0].stepIndex : null;
+    return { messages: page, hasMore, nextBeforeStep, totalCount };
+  }
+  return { messages: filtered, hasMore: false, nextBeforeStep: null, totalCount };
+}
+
+export async function getConversationTranscriptPage(
+  conversationId: string,
+  options: { limit?: number; beforeStep?: number } = {}
+): Promise<TranscriptPage> {
+  if (!/^[a-zA-Z0-9_-]+$/.test(conversationId)) {
+    return { messages: [], hasMore: false, nextBeforeStep: null, totalCount: 0 };
+  }
+  const logDir = path.join(BRAIN_DIR, conversationId, '.system_generated', 'logs');
+  const compactPath = path.join(logDir, 'transcript.jsonl');
+  const fullPath = path.join(logDir, 'transcript_full.jsonl');
+  const filePath = fs.existsSync(compactPath) ? compactPath : fullPath;
+  if (!fs.existsSync(filePath)) {
+    return { messages: [], hasMore: false, nextBeforeStep: null, totalCount: 0 };
+  }
+
+  try {
+    const raw = await fsp.readFile(filePath, 'utf8');
+    const rawLines = raw.split(/\r?\n/).filter((l) => l.trim());
+    const allMessages = parseTranscriptLines(conversationId, rawLines);
+    return paginateMessages(allMessages, options);
+  } catch {
+    return { messages: [], hasMore: false, nextBeforeStep: null, totalCount: 0 };
+  }
+}
+
+export function getConversationTranscript(conversationId: string): ChatMessageItem[] {
+  if (!/^[a-zA-Z0-9_-]+$/.test(conversationId)) return [];
+  const logDir = path.join(BRAIN_DIR, conversationId, '.system_generated', 'logs');
+  const compactPath = path.join(logDir, 'transcript.jsonl');
+  const fullPath = path.join(logDir, 'transcript_full.jsonl');
+  const filePath = fs.existsSync(compactPath) ? compactPath : fullPath;
+  if (!fs.existsSync(filePath)) return [];
+
+  const rawLines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/).filter((l) => l.trim());
+  return parseTranscriptLines(conversationId, rawLines);
+}
+
 export function listArtifacts(conversationId: string): ArtifactItem[] {
   if (!/^[a-zA-Z0-9_-]+$/.test(conversationId)) return [];
   const convDir = path.join(BRAIN_DIR, conversationId);
   if (!fs.existsSync(convDir)) return [];
+  const baseReal = fs.realpathSync(convDir);
 
   const results: ArtifactItem[] = [];
   const walk = (dir: string, relBase: string) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       if (entry.name.startsWith('.')) continue; // skip .system_generated
       const full = path.join(dir, entry.name);
+      let realFull: string;
+      let stat: fs.Stats;
+      try {
+        realFull = fs.realpathSync(full);
+        if (!isPathWithinRoot(baseReal, realFull)) continue;
+        stat = fs.statSync(realFull);
+      } catch {
+        continue;
+      }
       const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) {
-        walk(full, rel);
-      } else if (entry.isFile()) {
-        const stat = fs.statSync(full);
+      if (stat.isDirectory()) {
+        walk(realFull, rel);
+      } else if (stat.isFile()) {
         const ext = path.extname(entry.name).toLowerCase();
         const isText = ['.md', '.txt', '.json', '.ts', '.js', '.kt', '.py', '.yaml', '.yml', '.xml', '.html', '.css', '.sh', '.ps1'].includes(ext);
         results.push({
@@ -582,16 +649,46 @@ export function listArtifacts(conversationId: string): ArtifactItem[] {
       }
     }
   };
-  walk(convDir, '');
+  walk(baseReal, '');
   return results.sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
 }
 
-export function readArtifact(conversationId: string, relativePath: string): { path: string; content: string } | null {
+export function readArtifact(
+  conversationId: string,
+  relativePath: string,
+  brainDirOverride?: string
+): { path: string; content: string; truncated?: boolean; size?: number } | null {
   if (!/^[a-zA-Z0-9_-]+$/.test(conversationId)) return null;
-  const base = path.resolve(BRAIN_DIR, conversationId);
-  const resolved = path.resolve(base, relativePath);
-  if (!resolved.startsWith(base + path.sep)) return null;
-  if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) return null;
-  const content = fs.readFileSync(resolved, 'utf8');
-  return { path: relativePath, content: content.slice(0, 200_000) };
+  const rootBrain = brainDirOverride ?? BRAIN_DIR;
+  const convDir = path.resolve(rootBrain, conversationId);
+  if (!fs.existsSync(convDir)) return null;
+  const baseReal = fs.realpathSync(convDir);
+  const resolved = path.resolve(baseReal, relativePath);
+  if (!isPathWithinRoot(baseReal, resolved) || resolved === baseReal) return null;
+  if (!fs.existsSync(resolved)) return null;
+
+  let targetReal: string;
+  try {
+    targetReal = fs.realpathSync(resolved);
+  } catch {
+    return null;
+  }
+  if (!isPathWithinRoot(baseReal, targetReal) || targetReal === baseReal) return null;
+
+  const fd = fs.openSync(targetReal, 'r');
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) return null;
+    const maxBytes = 200_000;
+    const buf = Buffer.alloc(Math.min(stat.size, maxBytes));
+    const readBytes = fs.readSync(fd, buf, 0, buf.length, 0);
+    return {
+      path: relativePath,
+      content: buf.subarray(0, readBytes).toString('utf8'),
+      truncated: stat.size > maxBytes,
+      size: stat.size,
+    };
+  } finally {
+    fs.closeSync(fd);
+  }
 }

@@ -1,5 +1,6 @@
 package com.antigravity.remote.service
 
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -91,10 +92,28 @@ class ActiveSessionIslandService : Service() {
         super.onDestroy()
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Android 15+ enforces time limits on FOREGROUND_SERVICE_TYPE_DATA_SYNC; stop cleanly to avoid system crash.
+        clearTransientRunnable?.let { mainHandler.removeCallbacks(it) }
+        clearTransientRunnable = null
+        hasActiveTransient = false
+        stopAndClearNotifications()
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ensureChannels(this)
 
-        when (intent?.action) {
+        if (intent == null) {
+            // Process was restarted by the system without an in-memory ViewModel session; clean up gracefully.
+            if (!desiredPersistent.needsService()) {
+                stopAndClearNotifications()
+                return START_NOT_STICKY
+            }
+            applyPersistentOrStop(startedByForegroundCall = false)
+            return START_NOT_STICKY
+        }
+
+        when (intent.action) {
             ACTION_STOP -> {
                 clearTransientRunnable?.let { mainHandler.removeCallbacks(it) }
                 clearTransientRunnable = null
@@ -160,12 +179,9 @@ class ActiveSessionIslandService : Service() {
             }
         }
 
-        val st = desiredPersistent
-        return if (st.keepAliveEnabled || st.hasActiveSession) {
-            START_STICKY
-        } else {
-            START_NOT_STICKY
-        }
+        // Use START_NOT_STICKY because WebSocket ownership lives in the in-process ViewModel;
+        // if the OS kills the process, avoid restarting an empty zombie foreground service.
+        return START_NOT_STICKY
     }
 
     private fun applyPersistentOrStop(startedByForegroundCall: Boolean) {
@@ -418,6 +434,7 @@ class ActiveSessionIslandService : Service() {
             }
         }
 
+        @SuppressLint("NewApi", "InlinedApi")
         private fun buildPromotedNotification(
             context: Context,
             channelId: String,
@@ -466,10 +483,11 @@ class ActiveSessionIslandService : Service() {
                     .setVisibility(Notification.VISIBILITY_PUBLIC)
                     .setCategory(Notification.CATEGORY_PROGRESS)
                     .setStyle(style)
-                    .setRequestPromotedOngoing(promote)
                     .setShortCriticalText(safeChip)
                     .addExtras(extras)
                     .setContentIntent(pending)
+
+                runCatching { builder.setRequestPromotedOngoing(promote) }
 
                 if (showChronometer && startedAtMs > 0L) {
                     builder.setUsesChronometer(true).setWhen(startedAtMs).setShowWhen(true)

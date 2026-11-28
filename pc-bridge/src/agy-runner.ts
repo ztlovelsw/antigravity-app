@@ -6,9 +6,11 @@ import { EventEmitter } from 'node:events';
 import type { Readable } from 'node:stream';
 import { getConversationRunState } from './conversations.js';
 
-export interface PromptAttachmentRef {
+export interface VerifiedAttachmentRef {
+  id: string;
   name: string;
   fullPath: string;
+  uploadDir: string;
   mimeType?: string;
   isImage?: boolean;
 }
@@ -17,14 +19,16 @@ export interface RunPromptOptions {
   runId?: string;
   prompt: string;
   conversationId?: string;
-  workspace?: string;
+  workspace: string;
   model?: string;
   mode?: 'accept-edits' | 'auto' | 'plan';
   effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
   sandbox?: boolean;
-  addDirs?: string[];
+  /** Only honored when PC security policy explicitly authorizes skipping permissions. */
+  allowSkipPermissions?: boolean;
   skipPermissions?: boolean;
-  attachments?: PromptAttachmentRef[];
+  attachments?: VerifiedAttachmentRef[];
+  deviceId?: string;
 }
 
 export interface ActiveRunSummary {
@@ -38,6 +42,28 @@ export interface ActiveRunSummary {
   lastTool?: string;
   accumulatedText?: string;
   accumulatedThought?: string;
+  lastSeq?: number;
+}
+
+export interface RunStatusSnapshot {
+  runId: string;
+  status: 'running' | 'completed' | 'error' | 'aborted';
+  conversationId?: string;
+  workspace?: string;
+  startedAt: string;
+  finishedAt?: string;
+  phase?: string;
+  lastTool?: string;
+  accumulatedText?: string;
+  accumulatedThought?: string;
+  error?: string;
+  lastSeq: number;
+}
+
+export interface StartRunResult {
+  runId: string;
+  deduplicated: boolean;
+  status: 'running' | 'completed' | 'error' | 'aborted';
 }
 
 export interface StreamEvent {
@@ -52,6 +78,7 @@ export interface StreamEvent {
     | 'error'
     | 'aborted';
   runId: string;
+  seq?: number;
   conversationId?: string;
   stepIndex?: number;
   stepType?: string;
@@ -90,6 +117,7 @@ interface ActiveRun {
   accumulatedThought: string;
   stdoutBuf: string;
   stderrBuf: string;
+  seq: number;
   terminalEmitted: boolean;
   finalized: boolean;
   postResultKillTimer?: NodeJS.Timeout;
@@ -103,8 +131,29 @@ const EXIT_CLOSE_GRACE_MS = 400;
 const WATCHDOG_INTERVAL_MS = 12_000;
 const RECONCILE_THROTTLE_MS = 4_000;
 
+const MAX_CONCURRENT_RUNS = Math.max(1, Number(process.env.AGY_MAX_CONCURRENT_RUNS || 6));
+const MAX_STDOUT_LINE_BYTES = 2 * 1024 * 1024;
+const MAX_STDERR_BYTES = 64 * 1024;
+const MAX_ACCUMULATED_CHARS = 512 * 1024;
+const RUN_IDLE_TIMEOUT_MS = Math.max(60_000, Number(process.env.AGY_RUN_IDLE_TIMEOUT_MS || 15 * 60 * 1000));
+const RECENT_RUN_TTL_MS = 30 * 60 * 1000;
+const MAX_RECENT_RUNS = 128;
+
+function appendCappedTail(existing: string, chunk: string, maxChars: number): string {
+  const combined = existing + chunk;
+  if (combined.length <= maxChars) return combined;
+  return combined.slice(combined.length - maxChars);
+}
+
+function appendCappedHead(existing: string, chunk: string, maxChars: number): string {
+  if (existing.length >= maxChars) return existing;
+  const remaining = maxChars - existing.length;
+  return existing + (chunk.length <= remaining ? chunk : chunk.slice(0, remaining));
+}
+
 export class AgyRunner extends EventEmitter {
   private activeRuns = new Map<string, ActiveRun>();
+  private recentRuns = new Map<string, RunStatusSnapshot & { recordedAtMs: number }>();
   private watchdogTimer: NodeJS.Timeout | null = null;
   private lastReconcileAtMs = 0;
 
@@ -123,6 +172,49 @@ export class AgyRunner extends EventEmitter {
     }
   }
 
+  private pruneRecentRuns(): void {
+    const now = Date.now();
+    for (const [id, snap] of this.recentRuns.entries()) {
+      if (now - snap.recordedAtMs > RECENT_RUN_TTL_MS) {
+        this.recentRuns.delete(id);
+      }
+    }
+    if (this.recentRuns.size > MAX_RECENT_RUNS) {
+      const overflow = this.recentRuns.size - MAX_RECENT_RUNS;
+      const keys = Array.from(this.recentRuns.keys());
+      for (let i = 0; i < overflow; i += 1) {
+        this.recentRuns.delete(keys[i]);
+      }
+    }
+  }
+
+  private recordTerminalRun(active: ActiveRun, status: 'completed' | 'error' | 'aborted', error?: string): void {
+    this.pruneRecentRuns();
+    this.recentRuns.set(active.runId, {
+      runId: active.runId,
+      status,
+      conversationId: active.conversationId,
+      workspace: active.workspace,
+      startedAt: active.startedAt,
+      finishedAt: new Date().toISOString(),
+      phase: active.phase,
+      lastTool: active.lastTool,
+      accumulatedText: active.accumulatedText || undefined,
+      accumulatedThought: active.accumulatedThought || undefined,
+      error,
+      lastSeq: active.seq,
+      recordedAtMs: Date.now(),
+    });
+  }
+
+  private deleteIfSameRun(active: ActiveRun): boolean {
+    if (this.activeRuns.get(active.runId) === active) {
+      this.activeRuns.delete(active.runId);
+      return true;
+    }
+    return false;
+  }
+
   private formatRunSummary(r: ActiveRun): ActiveRunSummary {
     return {
       runId: r.runId,
@@ -135,6 +227,7 @@ export class AgyRunner extends EventEmitter {
       lastTool: r.lastTool,
       accumulatedText: r.accumulatedText || undefined,
       accumulatedThought: r.accumulatedThought || undefined,
+      lastSeq: r.seq,
     };
   }
 
@@ -146,13 +239,36 @@ export class AgyRunner extends EventEmitter {
     return Array.from(this.activeRuns.values()).map((r) => this.formatRunSummary(r));
   }
 
+  public getRunStatus(runId: string): RunStatusSnapshot | null {
+    const active = this.activeRuns.get(runId);
+    if (active) {
+      return {
+        runId: active.runId,
+        status: 'running',
+        conversationId: active.conversationId,
+        workspace: active.workspace,
+        startedAt: active.startedAt,
+        phase: active.phase,
+        lastTool: active.lastTool,
+        accumulatedText: active.accumulatedText || undefined,
+        accumulatedThought: active.accumulatedThought || undefined,
+        lastSeq: active.seq,
+      };
+    }
+    this.pruneRecentRuns();
+    const recent = this.recentRuns.get(runId);
+    if (!recent) return null;
+    const { recordedAtMs: _ignored, ...snapshot } = recent;
+    return snapshot;
+  }
+
   private getActiveRunSnapshot(): ActiveRunSummary[] {
     return Array.from(this.activeRuns.values()).map((r) => this.formatRunSummary(r));
   }
 
   /**
-   * Detects runs whose agy CLI child hung (or was superseded by a desktop IDE continuation)
-   * after the conversation itself already transitioned back to CASCADE_RUN_STATUS_IDLE.
+   * Detects runs whose agy CLI child hung (or exceeded inactivity deadline, or was superseded
+   * by a desktop IDE continuation after transitioning back to IDLE).
    */
   public reconcileStaleRuns(): void {
     this.lastReconcileAtMs = Date.now();
@@ -164,9 +280,30 @@ export class AgyRunner extends EventEmitter {
     const now = Date.now();
     for (const active of Array.from(this.activeRuns.values())) {
       if (active.finalized || active.terminalEmitted) {
-        this.activeRuns.delete(active.runId);
+        this.deleteIfSameRun(active);
         continue;
       }
+
+      // Hard inactivity deadline for hung CLI children without progress
+      if (now - active.lastActivityAtMs >= RUN_IDLE_TIMEOUT_MS) {
+        active.terminalEmitted = true;
+        active.finalized = true;
+        this.clearRunTimers(active);
+        this.deleteIfSameRun(active);
+        this.terminateProcessTree(active.proc);
+        const errMsg = `Run timed out after ${Math.round(RUN_IDLE_TIMEOUT_MS / 1000)}s of inactivity`;
+        this.recordTerminalRun(active, 'error', errMsg);
+        this.emitRunEvent(active, {
+          type: 'error',
+          runId: active.runId,
+          conversationId: active.conversationId,
+          error: errMsg,
+          timestamp: new Date().toISOString(),
+          activeRuns: this.getActiveRunSnapshot(),
+        });
+        continue;
+      }
+
       if (!active.conversationId) continue;
       if (now - active.lastActivityAtMs < STALE_ACTIVITY_THRESHOLD_MS) continue;
 
@@ -180,9 +317,10 @@ export class AgyRunner extends EventEmitter {
         active.terminalEmitted = true;
         active.finalized = true;
         this.clearRunTimers(active);
-        this.activeRuns.delete(active.runId);
+        this.deleteIfSameRun(active);
         this.terminateProcessTree(active.proc);
-        this.emitEvent({
+        this.recordTerminalRun(active, 'completed');
+        this.emitRunEvent(active, {
           type: 'result',
           runId: active.runId,
           conversationId: active.conversationId,
@@ -196,10 +334,25 @@ export class AgyRunner extends EventEmitter {
     this.maybeStopWatchdog();
   }
 
-  public startRun(options: RunPromptOptions): { runId: string } {
+  public startRun(options: RunPromptOptions): StartRunResult {
     const runId = options.runId || crypto.randomUUID();
-    const cwd = options.workspace && fs.existsSync(options.workspace) ? options.workspace : process.cwd();
 
+    // Atomic idempotency check: never spawn duplicate child processes for the same runId
+    const existingActive = this.activeRuns.get(runId);
+    if (existingActive) {
+      return { runId, deduplicated: true, status: 'running' };
+    }
+    this.pruneRecentRuns();
+    const existingRecent = this.recentRuns.get(runId);
+    if (existingRecent) {
+      return { runId, deduplicated: true, status: existingRecent.status };
+    }
+
+    if (this.activeRuns.size >= MAX_CONCURRENT_RUNS) {
+      throw new Error(`并发运行任务数已达上限 (${MAX_CONCURRENT_RUNS})，请稍候再试`);
+    }
+
+    const cwd = fs.realpathSync(path.resolve(options.workspace));
     const args: string[] = ['--output-format', 'stream-json'];
 
     if (options.conversationId && options.conversationId.trim()) {
@@ -217,29 +370,22 @@ export class AgyRunner extends EventEmitter {
     if (options.sandbox) {
       args.push('--sandbox');
     }
-    if (options.skipPermissions) {
+    if (options.skipPermissions && options.allowSkipPermissions) {
       args.push('--dangerously-skip-permissions');
-    }
-
-    const extraDirs = new Set<string>();
-    if (Array.isArray(options.addDirs)) {
-      for (const d of options.addDirs) {
-        if (d && fs.existsSync(d)) extraDirs.add(path.resolve(d));
-      }
     }
 
     const validAttachments = Array.isArray(options.attachments)
       ? options.attachments.filter((a) => a && typeof a.fullPath === 'string' && fs.existsSync(a.fullPath))
       : [];
 
+    // Only grant AGY access to bridge-managed scoped upload directories for verified attachments
+    const managedUploadDirs = new Set<string>();
     for (const att of validAttachments) {
-      const dir = path.dirname(path.resolve(att.fullPath));
-      if (!dir.toLowerCase().startsWith(path.resolve(cwd).toLowerCase())) {
-        extraDirs.add(dir);
+      if (att.uploadDir && fs.existsSync(att.uploadDir)) {
+        managedUploadDirs.add(fs.realpathSync(att.uploadDir));
       }
     }
-
-    for (const d of extraDirs) {
+    for (const d of managedUploadDirs) {
       args.push('--add-dir', d);
     }
 
@@ -255,10 +401,8 @@ export class AgyRunner extends EventEmitter {
       finalPrompt = finalPrompt.trim() ? `${finalPrompt}\n\n${attBlock}` : attBlock;
     }
 
-    // Attach prompt safely with --print=<prompt> so flags are never misparsed
     args.push(`--print=${finalPrompt}`);
 
-    // Ignore stdin so child commands (e.g. ripgrep) never detect an open pipe and block on stdin EOF
     const proc = spawn('agy', args, {
       cwd,
       windowsHide: true,
@@ -273,20 +417,23 @@ export class AgyRunner extends EventEmitter {
       workspace: cwd,
       startedAt: new Date().toISOString(),
       lastActivityAtMs: Date.now(),
-      title: options.prompt.trim().slice(0, 42) || (validAttachments[0]?.name ? `附件: ${validAttachments[0].name}` : '活跃任务'),
+      title:
+        options.prompt.trim().slice(0, 42) ||
+        (validAttachments[0]?.name ? `附件: ${validAttachments[0].name}` : '活跃任务'),
       model: options.model,
       phase: 'starting',
       accumulatedText: '',
       accumulatedThought: '',
       stdoutBuf: '',
       stderrBuf: '',
+      seq: 0,
       terminalEmitted: false,
       finalized: false,
     };
     this.activeRuns.set(runId, active);
     this.ensureWatchdog();
 
-    this.emitEvent({
+    this.emitRunEvent(active, {
       type: 'run_started',
       runId,
       conversationId: options.conversationId,
@@ -306,25 +453,31 @@ export class AgyRunner extends EventEmitter {
         if (!line) continue;
         this.handleJsonLine(active, line);
       }
+      if (active.stdoutBuf.length > MAX_STDOUT_LINE_BYTES) {
+        // Prevent unbounded memory growth from malformed non-newline stdout
+        active.stdoutBuf = active.stdoutBuf.slice(-4096);
+      }
     });
 
     proc.stderr.setEncoding('utf8');
     proc.stderr.on('data', (chunk: string) => {
-      active.stderrBuf += chunk;
+      active.stderrBuf = appendCappedTail(active.stderrBuf, chunk, MAX_STDERR_BYTES);
     });
 
     proc.on('error', (err) => {
       this.clearRunTimers(active);
-      const wasActive = this.activeRuns.delete(runId);
+      const wasActive = this.deleteIfSameRun(active);
       this.maybeStopWatchdog();
       if (active.finalized || active.terminalEmitted || !wasActive) return;
       active.finalized = true;
       active.terminalEmitted = true;
-      this.emitEvent({
+      const errMsg = `Failed to launch agy CLI: ${err.message}`;
+      this.recordTerminalRun(active, 'error', errMsg);
+      this.emitRunEvent(active, {
         type: 'error',
         runId,
         conversationId: active.conversationId,
-        error: `Failed to launch agy CLI: ${err.message}`,
+        error: errMsg,
         timestamp: new Date().toISOString(),
         activeRuns: this.getActiveRunSnapshot(),
       });
@@ -332,7 +485,6 @@ export class AgyRunner extends EventEmitter {
 
     proc.on('exit', (code, signal) => {
       if (active.finalized || active.exitFallbackTimer) return;
-      // Wait briefly for stdout to flush and 'close' to fire; if a grandchild inherited stdio, force-finalize
       active.exitFallbackTimer = setTimeout(() => {
         active.exitFallbackTimer = undefined;
         this.finalizeRun(active, code, signal);
@@ -350,7 +502,7 @@ export class AgyRunner extends EventEmitter {
       this.finalizeRun(active, code, signal);
     });
 
-    return { runId };
+    return { runId, deduplicated: false, status: 'running' };
   }
 
   public abortRun(runId: string): boolean {
@@ -359,10 +511,11 @@ export class AgyRunner extends EventEmitter {
     active.terminalEmitted = true;
     active.finalized = true;
     this.clearRunTimers(active);
-    this.activeRuns.delete(runId);
+    this.deleteIfSameRun(active);
     this.maybeStopWatchdog();
     this.terminateProcessTree(active.proc);
-    this.emitEvent({
+    this.recordTerminalRun(active, 'aborted');
+    this.emitRunEvent(active, {
       type: 'aborted',
       runId,
       conversationId: active.conversationId,
@@ -370,6 +523,15 @@ export class AgyRunner extends EventEmitter {
       activeRuns: this.getActiveRunSnapshot(),
     });
     return true;
+  }
+
+  public abortAllRuns(): number {
+    const ids = Array.from(this.activeRuns.keys());
+    let count = 0;
+    for (const id of ids) {
+      if (this.abortRun(id)) count += 1;
+    }
+    return count;
   }
 
   private clearRunTimers(active: ActiveRun): void {
@@ -414,7 +576,7 @@ export class AgyRunner extends EventEmitter {
       this.handleJsonLine(active, leftover);
     }
 
-    this.activeRuns.delete(active.runId);
+    this.deleteIfSameRun(active);
     this.maybeStopWatchdog();
 
     if (active.terminalEmitted) return;
@@ -423,7 +585,8 @@ export class AgyRunner extends EventEmitter {
     const now = new Date().toISOString();
     const remaining = this.getActiveRunSnapshot();
     if (signal === 'SIGTERM' || signal === 'SIGKILL') {
-      this.emitEvent({
+      this.recordTerminalRun(active, 'aborted');
+      this.emitRunEvent(active, {
         type: 'aborted',
         runId: active.runId,
         conversationId: active.conversationId,
@@ -431,16 +594,19 @@ export class AgyRunner extends EventEmitter {
         activeRuns: remaining,
       });
     } else if (code !== 0 && code !== null) {
-      this.emitEvent({
+      const errMsg = active.stderrBuf.trim() || `agy exited with code ${code}`;
+      this.recordTerminalRun(active, 'error', errMsg);
+      this.emitRunEvent(active, {
         type: 'error',
         runId: active.runId,
         conversationId: active.conversationId,
-        error: active.stderrBuf.trim() || `agy exited with code ${code}`,
+        error: errMsg,
         timestamp: now,
         activeRuns: remaining,
       });
     } else {
-      this.emitEvent({
+      this.recordTerminalRun(active, 'completed');
+      this.emitRunEvent(active, {
         type: 'result',
         runId: active.runId,
         conversationId: active.conversationId,
@@ -463,7 +629,7 @@ export class AgyRunner extends EventEmitter {
         const convId = String(msg.conversation_id ?? active.conversationId ?? '');
         if (convId) active.conversationId = convId;
         const initObj = (msg.init ?? {}) as Record<string, unknown>;
-        this.emitEvent({
+        this.emitRunEvent(active, {
           type: 'init',
           runId: active.runId,
           conversationId: active.conversationId,
@@ -484,8 +650,12 @@ export class AgyRunner extends EventEmitter {
 
         if (typeof su.thinking_delta === 'string' && su.thinking_delta.length > 0) {
           active.phase = 'thinking';
-          active.accumulatedThought += su.thinking_delta;
-          this.emitEvent({
+          active.accumulatedThought = appendCappedHead(
+            active.accumulatedThought,
+            su.thinking_delta,
+            MAX_ACCUMULATED_CHARS
+          );
+          this.emitRunEvent(active, {
             type: 'thought_delta',
             runId: active.runId,
             conversationId: active.conversationId,
@@ -499,8 +669,12 @@ export class AgyRunner extends EventEmitter {
 
         if (typeof su.text_delta === 'string' && su.text_delta.length > 0) {
           active.phase = 'responding';
-          active.accumulatedText += su.text_delta;
-          this.emitEvent({
+          active.accumulatedText = appendCappedHead(
+            active.accumulatedText,
+            su.text_delta,
+            MAX_ACCUMULATED_CHARS
+          );
+          this.emitRunEvent(active, {
             type: 'text_delta',
             runId: active.runId,
             conversationId: active.conversationId,
@@ -517,11 +691,11 @@ export class AgyRunner extends EventEmitter {
           active.phase = 'tool';
           active.lastTool = toolName;
           const toolArgs = su.tool_args
-            ? JSON.stringify(su.tool_args)
+            ? JSON.stringify(su.tool_args).slice(0, 4000)
             : typeof su.summary === 'string'
-              ? su.summary
+              ? su.summary.slice(0, 4000)
               : undefined;
-          this.emitEvent({
+          this.emitRunEvent(active, {
             type: 'tool_step',
             runId: active.runId,
             conversationId: active.conversationId,
@@ -536,7 +710,7 @@ export class AgyRunner extends EventEmitter {
 
         if (state === 'DONE' && stepType === 'agent_response') {
           const u = (su.usage ?? null) as Record<string, unknown> | null;
-          this.emitEvent({
+          this.emitRunEvent(active, {
             type: 'step_done',
             runId: active.runId,
             conversationId: active.conversationId,
@@ -565,10 +739,10 @@ export class AgyRunner extends EventEmitter {
         if (convId) active.conversationId = convId;
         const u = (resObj.usage ?? null) as Record<string, unknown> | null;
 
-        // Remove from activeRuns immediately before emitting 'result' so /api/runs/active never returns a finished run
         active.terminalEmitted = true;
-        this.activeRuns.delete(active.runId);
+        this.deleteIfSameRun(active);
         this.maybeStopWatchdog();
+        this.recordTerminalRun(active, 'completed');
 
         if (!active.postResultKillTimer && !active.finalized) {
           active.postResultKillTimer = setTimeout(() => {
@@ -580,7 +754,7 @@ export class AgyRunner extends EventEmitter {
           active.postResultKillTimer.unref();
         }
 
-        this.emitEvent({
+        this.emitRunEvent(active, {
           type: 'result',
           runId: active.runId,
           conversationId: active.conversationId,
@@ -605,7 +779,8 @@ export class AgyRunner extends EventEmitter {
     }
   }
 
-  private emitEvent(ev: StreamEvent): void {
-    this.emit('stream', ev);
+  private emitRunEvent(active: ActiveRun, ev: StreamEvent): void {
+    active.seq += 1;
+    this.emit('stream', { ...ev, seq: active.seq });
   }
 }

@@ -1,6 +1,12 @@
 package com.antigravity.remote.data
 
+import android.content.ContentResolver
+import android.net.Uri
+import android.os.Build
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -9,6 +15,8 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
@@ -19,16 +27,27 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import okhttp3.CacheControl
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.BufferedSink
 import java.io.IOException
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 enum class WsConnectionState { DISCONNECTED, CONNECTING, CONNECTED, ERROR }
 
@@ -39,25 +58,52 @@ data class ResolvedConnection(
 )
 
 class BridgeClient {
+    companion object {
+        private const val MAX_UPLOAD_BYTES = 20L * 1024L * 1024L
+        private const val PONG_DEADLINE_MS = 10_000L
+        private val CRITICAL_EVENT_TYPES = setOf("run_ack", "abort_ack", "result", "error", "aborted", "connected")
+    }
+
     val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
         encodeDefaults = true
     }
 
+    private val eventScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    private val transportSecurityInterceptor = Interceptor { chain ->
+        val url = chain.request().url
+        if (!url.isHttps && !isTailscaleOrLoopbackHost(url.host)) {
+            throw IOException("仅允许 HTTPS/WSS 或 Tailscale(100.64.0.0/10)/本机直连，已阻止明文连接: ${url.host}")
+        }
+        chain.proceed(chain.request())
+    }
+
     private val httpClient = OkHttpClient.Builder()
+        .addInterceptor(transportSecurityInterceptor)
         .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(35, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(35, TimeUnit.SECONDS)
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
 
     private val probeHttpClient = httpClient.newBuilder()
         .connectTimeout(2500, TimeUnit.MILLISECONDS)
-        .readTimeout(5000, TimeUnit.MILLISECONDS)
+        .readTimeout(3500, TimeUnit.MILLISECONDS)
+        .callTimeout(4500, TimeUnit.MILLISECONDS)
+        .build()
+
+    private val uploadHttpClient = httpClient.newBuilder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .callTimeout(120, TimeUnit.SECONDS)
         .build()
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private val connectionGeneration = AtomicLong(0L)
 
     @Volatile
     private var activeWebSocket: WebSocket? = null
@@ -67,6 +113,8 @@ class BridgeClient {
     private var resolvedBaseUrl: String? = null
     @Volatile
     private var lastPongAtMs: Long = 0L
+    @Volatile
+    private var pendingPingSentAtMs: Long = 0L
 
     private val _wsState = MutableStateFlow(WsConnectionState.DISCONNECTED)
     val wsState: StateFlow<WsConnectionState> = _wsState.asStateFlow()
@@ -77,8 +125,10 @@ class BridgeClient {
     private val _latencyMs = MutableStateFlow<Long?>(null)
     val latencyMs: StateFlow<Long?> = _latencyMs.asStateFlow()
 
-    private val _events = MutableSharedFlow<StreamEvent>(extraBufferCapacity = 256)
+    private val _events = MutableSharedFlow<StreamEvent>(extraBufferCapacity = 512)
     val events: SharedFlow<StreamEvent> = _events.asSharedFlow()
+
+    fun currentGeneration(): Long = connectionGeneration.get()
 
     fun setProfile(profile: HostProfile?) {
         currentProfile = profile
@@ -116,10 +166,32 @@ class BridgeClient {
             ?: throw IOException("Not connected to any PC host")
     }
 
+    private fun validateTransportUrl(baseUrl: String) {
+        val httpUrl = baseUrl.toHttpUrlOrNull() ?: throw IOException("无效地址: $baseUrl")
+        if (!httpUrl.isHttps && !isTailscaleOrLoopbackHost(httpUrl.host)) {
+            throw IOException("仅允许 HTTPS/WSS 或 Tailscale/本机直连，已阻止明文连接: ${httpUrl.host}")
+        }
+    }
+
+    /**
+     * Checks both stale traffic timeout and explicit application-level pong deadline.
+     */
     fun isSocketHealthy(maxStaleMs: Long = 35_000L): Boolean {
         if (_wsState.value != WsConnectionState.CONNECTED || activeWebSocket == null) return false
+        val now = System.currentTimeMillis()
+        val pendingPing = pendingPingSentAtMs
+        if (pendingPing > 0L && (now - pendingPing) > PONG_DEADLINE_MS) {
+            return false
+        }
         val last = lastPongAtMs
-        return last > 0L && (System.currentTimeMillis() - last) <= maxStaleMs
+        return last > 0L && (now - last) <= maxStaleMs
+    }
+
+    private fun emitEventReliably(ev: StreamEvent) {
+        if (_events.tryEmit(ev)) return
+        if (ev.type in CRITICAL_EVENT_TYPES) {
+            eventScope.launch { _events.emit(ev) }
+        }
     }
 
     fun connectWebSocket(profile: HostProfile, force: Boolean = true, baseUrlOverride: String? = null) {
@@ -136,15 +208,21 @@ class BridgeClient {
             _wsState.value = WsConnectionState.ERROR
             return
         }
+        if (runCatching { validateTransportUrl(targetBaseUrl) }.isFailure) {
+            _wsState.value = WsConnectionState.ERROR
+            return
+        }
 
         if (!force && currentProfile?.id == profile.id && resolvedBaseUrl == targetBaseUrl &&
             (_wsState.value == WsConnectionState.CONNECTED || _wsState.value == WsConnectionState.CONNECTING)
         ) {
             return
         }
+        val gen = connectionGeneration.incrementAndGet()
         currentProfile = profile
         resolvedBaseUrl = targetBaseUrl
         _activeChannel.value = inferChannelForUrl(profile, targetBaseUrl)
+        pendingPingSentAtMs = 0L
 
         val prev = activeWebSocket
         activeWebSocket = null
@@ -160,42 +238,47 @@ class BridgeClient {
         var createdSocket: WebSocket? = null
         createdSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                if (webSocket !== activeWebSocket) return
+                if (webSocket !== activeWebSocket || connectionGeneration.get() != gen) return
                 lastPongAtMs = System.currentTimeMillis()
+                pendingPingSentAtMs = 0L
                 _wsState.value = WsConnectionState.CONNECTED
                 sendPing()
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                if (webSocket !== activeWebSocket) return
+                if (webSocket !== activeWebSocket || connectionGeneration.get() != gen) return
                 runCatching {
                     val ev = json.decodeFromString<StreamEvent>(text)
+                    val now = System.currentTimeMillis()
+                    lastPongAtMs = now
+                    pendingPingSentAtMs = 0L
                     if (ev.type == "pong" && ev.ts != null) {
-                        lastPongAtMs = System.currentTimeMillis()
-                        _latencyMs.value = (lastPongAtMs - ev.ts).coerceAtLeast(1L)
+                        _latencyMs.value = (now - ev.ts).coerceAtLeast(1L)
                     } else {
-                        lastPongAtMs = System.currentTimeMillis()
-                        _events.tryEmit(ev)
+                        emitEventReliably(ev)
                     }
                 }
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 webSocket.close(1000, null)
-                if (webSocket !== activeWebSocket) return
+                if (webSocket !== activeWebSocket || connectionGeneration.get() != gen) return
                 activeWebSocket = null
+                pendingPingSentAtMs = 0L
                 _wsState.value = WsConnectionState.DISCONNECTED
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (webSocket !== activeWebSocket) return
+                if (webSocket !== activeWebSocket || connectionGeneration.get() != gen) return
                 activeWebSocket = null
+                pendingPingSentAtMs = 0L
                 _wsState.value = WsConnectionState.DISCONNECTED
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (webSocket !== activeWebSocket) return
+                if (webSocket !== activeWebSocket || connectionGeneration.get() != gen) return
                 activeWebSocket = null
+                pendingPingSentAtMs = 0L
                 _wsState.value = WsConnectionState.ERROR
             }
         })
@@ -203,6 +286,8 @@ class BridgeClient {
     }
 
     fun disconnectWebSocket() {
+        connectionGeneration.incrementAndGet()
+        pendingPingSentAtMs = 0L
         val prev = activeWebSocket
         activeWebSocket = null
         runCatching { prev?.close(1000, "Client closed") }
@@ -211,11 +296,16 @@ class BridgeClient {
 
     fun sendPing(): Boolean {
         val ws = activeWebSocket ?: return false
+        val now = System.currentTimeMillis()
         val payload = buildJsonObject {
             put("type", "ping")
-            put("ts", System.currentTimeMillis())
+            put("ts", now)
         }.toString()
-        return ws.send(payload)
+        val ok = ws.send(payload)
+        if (ok && pendingPingSentAtMs == 0L) {
+            pendingPingSentAtMs = now
+        }
+        return ok
     }
 
     fun sendPromptWs(
@@ -244,8 +334,8 @@ class BridgeClient {
                 putJsonArray("attachments") {
                     attachments.forEach { att ->
                         addJsonObject {
+                            put("id", att.id)
                             put("name", att.name)
-                            put("fullPath", att.fullPath)
                             put("mimeType", att.mimeType)
                             put("isImage", att.isImage)
                         }
@@ -265,52 +355,111 @@ class BridgeClient {
         return ws.send(payload)
     }
 
-    // ---------- Public Pairing ----------
+    // ---------- Cancellable OkHttp Execution ----------
 
-    suspend fun exchangePairingCode(baseUrl: String, code: String): Result<PairExchangeResponse> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val url = "${baseUrl.trimEnd('/')}/api/pair/exchange".toHttpUrlOrNull()
-                    ?: throw IOException("无效的服务器地址: $baseUrl")
-                val body = json.encodeToString(PairExchangeRequest.serializer(), PairExchangeRequest(code))
-                    .toRequestBody(jsonMediaType)
-                val req = Request.Builder()
-                    .url(url)
-                    .post(body)
-                    .build()
-                httpClient.newCall(req).execute().use { res ->
-                    val raw = res.body?.string().orEmpty()
-                    if (!res.isSuccessful) {
-                        val msg = runCatching {
-                            json.decodeFromString<PairExchangeResponse>(raw).error
-                        }.getOrNull() ?: "Pairing failed (HTTP ${res.code})"
-                        throw IOException(msg)
-                    }
-                    json.decodeFromString<PairExchangeResponse>(raw)
+    private suspend fun Call.awaitResponse(): Response = suspendCancellableCoroutine { cont ->
+        cont.invokeOnCancellation {
+            runCatching { cancel() }
+        }
+        enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) {
+                    cont.resumeWithException(e)
                 }
             }
+
+            override fun onResponse(call: Call, response: Response) {
+                if (cont.isActive) {
+                    cont.resume(response)
+                } else {
+                    response.close()
+                }
+            }
+        })
+    }
+
+    private suspend inline fun <T> executeCancellable(
+        client: OkHttpClient,
+        request: Request,
+        crossinline parser: (Response) -> T,
+    ): Result<T> = withContext(Dispatchers.IO) {
+        try {
+            val result = client.newCall(request).awaitResponse().use { res ->
+                parser(res)
+            }
+            Result.success(result)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
         }
+    }
+
+    // ---------- Public Pairing ----------
+
+    suspend fun exchangePairingCode(baseUrl: String, code: String): Result<PairExchangeResponse> {
+        val url = "${baseUrl.trimEnd('/')}/api/pair/exchange".toHttpUrlOrNull()
+            ?: return Result.failure(IOException("无效的服务器地址: $baseUrl"))
+        val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android Device" }
+        val body = json.encodeToString(
+            PairExchangeRequest.serializer(),
+            PairExchangeRequest(code = code, deviceName = deviceName),
+        ).toRequestBody(jsonMediaType)
+        val req = Request.Builder()
+            .url(url)
+            .post(body)
+            .build()
+        return executeCancellable(httpClient, req) { res ->
+            val raw = res.body?.string().orEmpty()
+            if (!res.isSuccessful) {
+                val msg = runCatching {
+                    json.decodeFromString<PairExchangeResponse>(raw).error
+                }.getOrNull() ?: "Pairing failed (HTTP ${res.code})"
+                throw IOException(msg)
+            }
+            json.decodeFromString<PairExchangeResponse>(raw)
+        }
+    }
+
+    private suspend fun probeChannelPing(baseUrl: String, token: String, useFastProbe: Boolean): Result<Boolean> {
+        val url = "${baseUrl.trimEnd('/')}/api/ping".toHttpUrlOrNull()
+            ?: return Result.failure(IOException("Invalid URL: $baseUrl"))
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $token")
+            .cacheControl(CacheControl.FORCE_NETWORK)
+            .get()
+            .build()
+        val client = if (useFastProbe) probeHttpClient else httpClient
+        return executeCancellable(client, req) { res ->
+            val raw = res.body?.string().orEmpty()
+            if (res.code == 404) {
+                // Older bridge without /api/ping: allow fallback to /api/status
+                return@executeCancellable true
+            }
+            if (!res.isSuccessful) throw IOException(extractErrorMessage(res.code, raw))
+            true
+        }
+    }
 
     private suspend fun fetchStatusForBaseUrl(
         baseUrl: String,
         token: String,
         useFastProbe: Boolean = false,
-    ): Result<BridgeStatusResponse> = withContext(Dispatchers.IO) {
-        runCatching {
-            val url = "${baseUrl.trimEnd('/')}/api/status".toHttpUrlOrNull()
-                ?: throw IOException("Invalid URL: $baseUrl")
-            val req = Request.Builder()
-                .url(url)
-                .header("Authorization", "Bearer $token")
-                .cacheControl(CacheControl.FORCE_NETWORK)
-                .get()
-                .build()
-            val client = if (useFastProbe) probeHttpClient else httpClient
-            client.newCall(req).execute().use { res ->
-                val raw = res.body?.string().orEmpty()
-                if (!res.isSuccessful) throw IOException(extractErrorMessage(res.code, raw))
-                json.decodeFromString<BridgeStatusResponse>(raw)
-            }
+    ): Result<BridgeStatusResponse> {
+        val url = "${baseUrl.trimEnd('/')}/api/status".toHttpUrlOrNull()
+            ?: return Result.failure(IOException("Invalid URL: $baseUrl"))
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $token")
+            .cacheControl(CacheControl.FORCE_NETWORK)
+            .get()
+            .build()
+        val client = if (useFastProbe) probeHttpClient else httpClient
+        return executeCancellable(client, req) { res ->
+            val raw = res.body?.string().orEmpty()
+            if (!res.isSuccessful) throw IOException(extractErrorMessage(res.code, raw))
+            json.decodeFromString<BridgeStatusResponse>(raw)
         }
     }
 
@@ -343,25 +492,26 @@ class BridgeClient {
                 ResolvedConnection(st, url, channel)
             }
         } else {
-            coroutineScope {
+            // Fast lightweight /api/ping race with true OkHttp Call cancellation, then full /api/status on winner
+            val winner: Result<Pair<TransportChannel, String>> = coroutineScope {
                 val (directCh, directBase) = candidates[0]
                 val (tunnelCh, tunnelBase) = candidates[1]
-                val directDef = async { fetchStatusForBaseUrl(directBase, profile.token, useFastProbe = true) }
-                val tunnelDef = async { fetchStatusForBaseUrl(tunnelBase, profile.token, useFastProbe = false) }
+                val directDef = async { probeChannelPing(directBase, profile.token, useFastProbe = true) }
+                val tunnelDef = async { probeChannelPing(tunnelBase, profile.token, useFastProbe = false) }
 
                 val quickDirect = withTimeoutOrNull(1400L) { directDef.await() }
                 if (quickDirect != null && quickDirect.isSuccess) {
                     tunnelDef.cancel()
-                    Result.success(ResolvedConnection(quickDirect.getOrThrow(), directBase, directCh))
+                    Result.success(directCh to directBase)
                 } else {
                     val tunnelRes = tunnelDef.await()
                     if (tunnelRes.isSuccess) {
                         directDef.cancel()
-                        Result.success(ResolvedConnection(tunnelRes.getOrThrow(), tunnelBase, tunnelCh))
+                        Result.success(tunnelCh to tunnelBase)
                     } else {
                         val finalDirect = quickDirect ?: directDef.await()
                         if (finalDirect.isSuccess) {
-                            Result.success(ResolvedConnection(finalDirect.getOrThrow(), directBase, directCh))
+                            Result.success(directCh to directBase)
                         } else {
                             val dErr = finalDirect.exceptionOrNull()?.message ?: "Tailscale unreachable"
                             val tErr = tunnelRes.exceptionOrNull()?.message ?: "Cloudflared unreachable"
@@ -370,6 +520,14 @@ class BridgeClient {
                     }
                 }
             }
+            winner.fold(
+                onSuccess = { (winChannel, winUrl) ->
+                    fetchStatusForBaseUrl(winUrl, profile.token).map { st ->
+                        ResolvedConnection(st, winUrl, winChannel)
+                    }
+                },
+                onFailure = { Result.failure(it) },
+            )
         }
 
         resolved.onSuccess { conn ->
@@ -395,24 +553,24 @@ class BridgeClient {
         path: String,
         query: Map<String, String> = emptyMap(),
         profileOverride: HostProfile? = null,
-    ): Result<T> = withContext(Dispatchers.IO) {
-        runCatching {
-            val profile = profileOverride ?: currentProfile ?: throw IOException("Not connected to any PC host")
-            val base = effectiveBaseUrl(profileOverride).trimEnd('/')
-            val urlBuilder = "$base$path".toHttpUrlOrNull()?.newBuilder()
-                ?: throw IOException("Invalid URL: $base$path")
-            query.forEach { (k, v) -> if (v.isNotEmpty()) urlBuilder.addQueryParameter(k, v) }
-            val req = Request.Builder()
-                .url(urlBuilder.build())
-                .header("Authorization", "Bearer ${profile.token}")
-                .cacheControl(CacheControl.FORCE_NETWORK)
-                .get()
-                .build()
-            httpClient.newCall(req).execute().use { res ->
-                val raw = res.body?.string().orEmpty()
-                if (!res.isSuccessful) throw IOException(extractErrorMessage(res.code, raw))
-                json.decodeFromString<T>(raw)
-            }
+    ): Result<T> {
+        val profile = profileOverride ?: currentProfile
+            ?: return Result.failure(IOException("Not connected to any PC host"))
+        val base = runCatching { effectiveBaseUrl(profileOverride).trimEnd('/') }
+            .getOrElse { return Result.failure(it) }
+        val urlBuilder = "$base$path".toHttpUrlOrNull()?.newBuilder()
+            ?: return Result.failure(IOException("Invalid URL: $base$path"))
+        query.forEach { (k, v) -> if (v.isNotEmpty()) urlBuilder.addQueryParameter(k, v) }
+        val req = Request.Builder()
+            .url(urlBuilder.build())
+            .header("Authorization", "Bearer ${profile.token}")
+            .cacheControl(CacheControl.FORCE_NETWORK)
+            .get()
+            .build()
+        return executeCancellable(httpClient, req) { res ->
+            val raw = res.body?.string().orEmpty()
+            if (!res.isSuccessful) throw IOException(extractErrorMessage(res.code, raw))
+            json.decodeFromString<T>(raw)
         }
     }
 
@@ -421,26 +579,30 @@ class BridgeClient {
         path: String,
         bodyObj: JsonObject,
         profileOverride: HostProfile? = null,
-    ): Result<T> = withContext(Dispatchers.IO) {
-        runCatching {
-            val profile = profileOverride ?: currentProfile ?: throw IOException("Not connected to any PC host")
-            val base = effectiveBaseUrl(profileOverride).trimEnd('/')
-            val url = "$base$path".toHttpUrlOrNull() ?: throw IOException("Invalid URL: $base$path")
-            val req = Request.Builder()
-                .url(url)
-                .header("Authorization", "Bearer ${profile.token}")
-                .method(method, bodyObj.toString().toRequestBody(jsonMediaType))
-                .build()
-            httpClient.newCall(req).execute().use { res ->
-                val raw = res.body?.string().orEmpty()
-                if (!res.isSuccessful) throw IOException(extractErrorMessage(res.code, raw))
-                json.decodeFromString<T>(raw)
-            }
+    ): Result<T> {
+        val profile = profileOverride ?: currentProfile
+            ?: return Result.failure(IOException("Not connected to any PC host"))
+        val base = runCatching { effectiveBaseUrl(profileOverride).trimEnd('/') }
+            .getOrElse { return Result.failure(it) }
+        val url = "$base$path".toHttpUrlOrNull()
+            ?: return Result.failure(IOException("Invalid URL: $base$path"))
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer ${profile.token}")
+            .method(method, bodyObj.toString().toRequestBody(jsonMediaType))
+            .build()
+        return executeCancellable(httpClient, req) { res ->
+            val raw = res.body?.string().orEmpty()
+            if (!res.isSuccessful) throw IOException(extractErrorMessage(res.code, raw))
+            json.decodeFromString<T>(raw)
         }
     }
 
     suspend fun fetchStatus(profileOverride: HostProfile? = null): Result<BridgeStatusResponse> =
         getApi("/api/status", profileOverride = profileOverride)
+
+    suspend fun fetchRunStatus(runId: String): Result<RunStatusResponse> =
+        getApi("/api/runs/$runId")
 
     suspend fun fetchCloudflaredInfo(): Result<CloudflaredInfo> =
         getApi("/api/channels/cloudflared")
@@ -483,8 +645,13 @@ class BridgeClient {
     suspend fun fetchConversations(query: String = "", workspace: String = ""): Result<ConversationsResponse> =
         getApi("/api/conversations", query = mapOf("q" to query, "workspace" to workspace, "limit" to "80"))
 
-    suspend fun fetchMessages(conversationId: String): Result<MessagesResponse> =
-        getApi("/api/conversations/$conversationId/messages")
+    suspend fun fetchMessages(conversationId: String, limit: Int? = null, beforeStep: Int? = null): Result<MessagesResponse> {
+        val params = buildMap {
+            if (limit != null && limit > 0) put("limit", limit.toString())
+            if (beforeStep != null) put("beforeStep", beforeStep.toString())
+        }
+        return getApi("/api/conversations/$conversationId/messages", query = params)
+    }
 
     suspend fun fetchArtifacts(conversationId: String): Result<ArtifactsResponse> =
         getApi("/api/conversations/$conversationId/artifacts")
@@ -517,21 +684,19 @@ class BridgeClient {
             put("type", type)
         })
 
-    suspend fun deleteMcpServer(name: String): Result<McpResponse> = withContext(Dispatchers.IO) {
-        runCatching {
-            val profile = currentProfile ?: throw IOException("Not connected")
-            val base = effectiveBaseUrl().trimEnd('/')
-            val url = "$base/api/mcp/$name".toHttpUrlOrNull() ?: throw IOException("Invalid URL")
-            val req = Request.Builder()
-                .url(url)
-                .header("Authorization", "Bearer ${profile.token}")
-                .delete()
-                .build()
-            httpClient.newCall(req).execute().use { res ->
-                val raw = res.body?.string().orEmpty()
-                if (!res.isSuccessful) throw IOException("HTTP ${res.code}: $raw")
-                json.decodeFromString<McpResponse>(raw)
-            }
+    suspend fun deleteMcpServer(name: String): Result<McpResponse> {
+        val profile = currentProfile ?: return Result.failure(IOException("Not connected"))
+        val base = runCatching { effectiveBaseUrl().trimEnd('/') }.getOrElse { return Result.failure(it) }
+        val url = "$base/api/mcp/$name".toHttpUrlOrNull() ?: return Result.failure(IOException("Invalid URL"))
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer ${profile.token}")
+            .delete()
+            .build()
+        return executeCancellable(httpClient, req) { res ->
+            val raw = res.body?.string().orEmpty()
+            if (!res.isSuccessful) throw IOException(extractErrorMessage(res.code, raw))
+            json.decodeFromString<McpResponse>(raw)
         }
     }
 
@@ -580,17 +745,71 @@ class BridgeClient {
             put("path", path)
         })
 
-    suspend fun uploadAttachment(
+    /**
+     * Streams attachment bytes directly from ContentResolver to POST /api/uploads/stream
+     * with a strict 20 MB cap (no whole-file byte array or Base64 RAM inflation).
+     */
+    suspend fun uploadAttachmentStream(
+        contentResolver: ContentResolver,
+        uri: Uri,
         workspace: String?,
         fileName: String,
         mimeType: String,
-        dataBase64: String,
-    ): Result<UploadAttachmentResponse> = sendJsonApi("POST", "/api/uploads", buildJsonObject {
-        if (!workspace.isNullOrBlank()) put("workspace", workspace)
-        put("fileName", fileName)
-        put("mimeType", mimeType)
-        put("dataBase64", dataBase64)
-    })
+        knownSize: Long = -1L,
+    ): Result<UploadAttachmentResponse> {
+        if (knownSize > MAX_UPLOAD_BYTES) {
+            return Result.failure(IOException("单个附件不能超过 20 MB"))
+        }
+        val profile = currentProfile ?: return Result.failure(IOException("Not connected to any PC host"))
+        val base = runCatching { effectiveBaseUrl().trimEnd('/') }.getOrElse { return Result.failure(it) }
+        val urlBuilder = "$base/api/uploads/stream".toHttpUrlOrNull()?.newBuilder()
+            ?: return Result.failure(IOException("Invalid URL: $base/api/uploads/stream"))
+        if (!workspace.isNullOrBlank()) {
+            urlBuilder.addQueryParameter("workspace", workspace)
+        }
+
+        val mediaType = mimeType.toMediaTypeOrNull() ?: "application/octet-stream".toMediaType()
+        val body = object : RequestBody() {
+            override fun contentType(): MediaType = mediaType
+            override fun contentLength(): Long = if (knownSize > 0L) knownSize else -1L
+            override fun isOneShot(): Boolean = true
+            override fun writeTo(sink: BufferedSink) {
+                val input = contentResolver.openInputStream(uri)
+                    ?: throw IOException("无法打开附件流: $fileName")
+                input.use { stream ->
+                    val buffer = ByteArray(16 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val read = stream.read(buffer)
+                        if (read <= 0) break
+                        total += read
+                        if (total > MAX_UPLOAD_BYTES) {
+                            throw IOException("单个附件不能超过 20 MB")
+                        }
+                        sink.write(buffer, 0, read)
+                    }
+                    if (total == 0L) {
+                        throw IOException("附件内容为空")
+                    }
+                }
+            }
+        }
+
+        val encodedName = runCatching { URLEncoder.encode(fileName, "UTF-8") }.getOrDefault("attachment")
+        val req = Request.Builder()
+            .url(urlBuilder.build())
+            .header("Authorization", "Bearer ${profile.token}")
+            .header("X-File-Name", encodedName)
+            .header("X-Mime-Type", mimeType.ifBlank { "application/octet-stream" })
+            .post(body)
+            .build()
+
+        return executeCancellable(uploadHttpClient, req) { res ->
+            val raw = res.body?.string().orEmpty()
+            if (!res.isSuccessful) throw IOException(extractErrorMessage(res.code, raw))
+            json.decodeFromString<UploadAttachmentResponse>(raw)
+        }
+    }
 
     suspend fun fetchQuota(forceRefresh: Boolean = true): Result<QuotaSummary> =
         getApi(

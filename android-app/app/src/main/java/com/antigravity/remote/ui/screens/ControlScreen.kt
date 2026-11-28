@@ -34,6 +34,11 @@ import com.antigravity.remote.ui.components.ConnectionStatusPill
 import com.antigravity.remote.ui.components.GoogleSectionCard
 import com.antigravity.remote.ui.components.MarkdownContent
 import com.antigravity.remote.ui.components.QuotaSectionCard
+import com.antigravity.remote.ui.components.SectionHeader
+import com.antigravity.remote.ui.components.TonalSegmentedControl
+import com.antigravity.remote.ui.components.TonalTextField
+import com.antigravity.remote.ui.components.expressiveGroupShape
+import com.antigravity.remote.ui.theme.AppSurfaces
 import com.antigravity.remote.ui.theme.ThemeMode
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -72,10 +77,12 @@ fun ControlScreen(
     var copiedTunnelUrl by remember(state.status?.cloudflared?.publicUrl) { mutableStateOf(false) }
     var expandPeers by remember { mutableStateOf(false) }
 
+    val pageBg = AppSurfaces.pageBackground()
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background),
+            .background(pageBg),
     ) {
         TopAppBar(
             navigationIcon = {
@@ -89,7 +96,7 @@ fun ControlScreen(
                     Icon(Icons.Rounded.Refresh, contentDescription = "刷新状态")
                 }
             },
-            colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
+            colors = TopAppBarDefaults.topAppBarColors(containerColor = pageBg),
         )
 
         Column(
@@ -178,41 +185,33 @@ fun ControlScreen(
                         )
                     }
 
-                    // Transport Channel Switcher
+                    // Transport Channel Switcher (borderless pill segmented control)
                     if (activeHost != null) {
-                        Spacer(Modifier.height(12.dp))
+                        Spacer(Modifier.height(14.dp))
                         val hasDirect = activeHost.hasDirectChannel || !ts?.selfIp.isNullOrBlank()
                         val hasTunnel = activeHost.hasTunnelChannel || !cf?.publicUrl.isNullOrBlank()
-                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                            SegmentedButton(
-                                selected = activeHost.preferredChannel == TransportChannel.AUTO,
-                                onClick = { onSelectTransportChannel(TransportChannel.AUTO) },
-                                enabled = !state.isConnecting,
-                                shape = SegmentedButtonDefaults.itemShape(0, 3),
-                                icon = {},
-                            ) { Text("自动") }
-                            SegmentedButton(
-                                selected = activeHost.preferredChannel == TransportChannel.TAILSCALE,
-                                onClick = { onSelectTransportChannel(TransportChannel.TAILSCALE) },
-                                enabled = !state.isConnecting && hasDirect,
-                                shape = SegmentedButtonDefaults.itemShape(1, 3),
-                                icon = {},
-                            ) { Text("Tailscale") }
-                            SegmentedButton(
-                                selected = activeHost.preferredChannel == TransportChannel.CLOUDFLARED,
-                                onClick = { onSelectTransportChannel(TransportChannel.CLOUDFLARED) },
-                                enabled = !state.isConnecting && hasTunnel,
-                                shape = SegmentedButtonDefaults.itemShape(2, 3),
-                                icon = {},
-                            ) { Text("Cloudflared") }
-                        }
+                        val channels = listOf(
+                            TransportChannel.AUTO,
+                            TransportChannel.TAILSCALE,
+                            TransportChannel.CLOUDFLARED,
+                        )
+                        TonalSegmentedControl(
+                            options = listOf("自动", "Tailscale", "Cloudflared"),
+                            selectedIndex = channels.indexOf(activeHost.preferredChannel).coerceAtLeast(0),
+                            enabledFlags = listOf(
+                                !state.isConnecting,
+                                !state.isConnecting && hasDirect,
+                                !state.isConnecting && hasTunnel,
+                            ),
+                            onSelect = { idx -> onSelectTransportChannel(channels[idx]) },
+                        )
                     }
 
                     // Cloudflared Tunnel Control Sub-card
                     Spacer(Modifier.height(12.dp))
                     Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.55f),
+                        shape = RoundedCornerShape(18.dp),
+                        color = AppSurfaces.nestedContainer(),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(
@@ -351,7 +350,7 @@ fun ControlScreen(
                                 }
 
                                 if (cf?.running == true || cf?.enabled == true) {
-                                    OutlinedButton(
+                                    FilledTonalButton(
                                         onClick = {
                                             if (activeChannel == TransportChannel.CLOUDFLARED) {
                                                 showConfirmStopTunnelDialog = true
@@ -361,6 +360,10 @@ fun ControlScreen(
                                         },
                                         enabled = !state.isUpdatingTunnel,
                                         shape = CircleShape,
+                                        colors = ButtonDefaults.filledTonalButtonColors(
+                                            containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f),
+                                            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                                        ),
                                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                         modifier = Modifier.heightIn(min = 36.dp),
                                     ) {
@@ -370,10 +373,14 @@ fun ControlScreen(
                                     }
                                 }
 
-                                OutlinedButton(
+                                FilledTonalButton(
                                     onClick = { showTunnelConfigDialog = true },
                                     enabled = !state.isUpdatingTunnel,
                                     shape = CircleShape,
+                                    colors = ButtonDefaults.filledTonalButtonColors(
+                                        containerColor = AppSurfaces.pillContainer(),
+                                        contentColor = MaterialTheme.colorScheme.onSurface,
+                                    ),
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                     modifier = Modifier.heightIn(min = 36.dp),
                                 ) {
@@ -386,57 +393,67 @@ fun ControlScreen(
                     }
 
                     if (!ts?.peers.isNullOrEmpty()) {
-                        Spacer(Modifier.height(12.dp))
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { expandPeers = !expandPeers }
-                                .padding(top = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                        Spacer(Modifier.height(10.dp))
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = AppSurfaces.nestedContainer(),
+                            modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text(
-                                text = "Tailnet 节点 (${ts.peers.count { it.online }}/${ts.peers.size} 在线)",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Icon(
-                                if (expandPeers) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        if (expandPeers) {
-                            Spacer(Modifier.height(8.dp))
-                            ts.peers.forEach { peer ->
+                            Column(modifier = Modifier.fillMaxWidth()) {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(vertical = 5.dp),
+                                        .clickable { expandPeers = !expandPeers }
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(8.dp)
-                                            .clip(CircleShape)
-                                            .background(
-                                                if (peer.online) MaterialTheme.colorScheme.tertiary
-                                                else MaterialTheme.colorScheme.outlineVariant
-                                            ),
-                                    )
-                                    Spacer(Modifier.width(10.dp))
                                     Text(
-                                        text = peer.hostName + if (peer.isSelf) " (当前 PC)" else "",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontWeight = if (peer.isSelf) FontWeight.SemiBold else FontWeight.Normal,
+                                        text = "Tailnet 节点 (${ts.peers.count { it.online }}/${ts.peers.size} 在线)",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.primary,
                                         modifier = Modifier.weight(1f),
                                     )
-                                    Text(
-                                        text = "${peer.os} · ${peer.tailscaleIPs.firstOrNull().orEmpty()}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    Icon(
+                                        if (expandPeers) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
+                                }
+                                if (expandPeers) {
+                                    Column(
+                                        modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        ts.peers.forEach { peer ->
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(8.dp)
+                                                        .clip(CircleShape)
+                                                        .background(
+                                                            if (peer.online) MaterialTheme.colorScheme.tertiary
+                                                            else MaterialTheme.colorScheme.outlineVariant
+                                                        ),
+                                                )
+                                                Spacer(Modifier.width(10.dp))
+                                                Text(
+                                                    text = peer.hostName + if (peer.isSelf) " (当前 PC)" else "",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    fontWeight = if (peer.isSelf) FontWeight.SemiBold else FontWeight.Normal,
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                                Text(
+                                                    text = "${peer.os} · ${peer.tailscaleIPs.firstOrNull().orEmpty()}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -462,6 +479,11 @@ fun ControlScreen(
                                 onClick = { onSelectMode(id) },
                                 label = { Text(label) },
                                 shape = CircleShape,
+                                border = null,
+                                colors = FilterChipDefaults.filterChipColors(
+                                    containerColor = AppSurfaces.nestedContainer(),
+                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                ),
                             )
                         }
                     }
@@ -483,403 +505,501 @@ fun ControlScreen(
                                 onClick = { onUpdateToolPermission(id) },
                                 label = { Text(label) },
                                 shape = CircleShape,
+                                border = null,
+                                colors = FilterChipDefaults.filterChipColors(
+                                    containerColor = AppSurfaces.nestedContainer(),
+                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                ),
                             )
                         }
                     }
                 }
             }
 
-            // 3. MCP Servers
-            GoogleSectionCard(
-                title = "MCP 服务器 (${state.mcpServers.size})",
-                trailing = {
-                    TextButton(onClick = { showAddMcpDialog = true }) {
-                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("添加")
-                    }
-                },
-            ) {
+            // 3. MCP Servers (Expressive grouped cards — zero dividers)
+            Column(modifier = Modifier.fillMaxWidth()) {
+                SectionHeader(
+                    title = "MCP 服务器 (${state.mcpServers.size})",
+                    trailing = {
+                        TextButton(onClick = { showAddMcpDialog = true }) {
+                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("添加")
+                        }
+                    },
+                )
                 if (state.mcpServers.isEmpty()) {
-                    Text(
-                        text = "尚未配置 MCP 服务器",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(16.dp),
-                    )
-                } else {
-                    state.mcpServers.forEachIndexed { idx, mcp ->
-                        if (idx > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(mcp.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                                Text(
-                                    text = "${mcp.type} · ${mcp.target}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            Switch(
-                                checked = mcp.enabled,
-                                onCheckedChange = { onToggleMcp(mcp.name, it) },
-                            )
-                            IconButton(onClick = { onRemoveMcp(mcp.name) }) {
-                                Icon(
-                                    Icons.Rounded.DeleteOutline,
-                                    contentDescription = "删除 MCP",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(20.dp),
-                                )
-                            }
-                        }
+                    Surface(
+                        shape = RoundedCornerShape(24.dp),
+                        color = AppSurfaces.cardContainer(),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "尚未配置 MCP 服务器",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(16.dp),
+                        )
                     }
-                }
-            }
-
-            // 4. Plugins
-            GoogleSectionCard(title = "已安装插件 (${state.plugins.size})") {
-                if (state.plugins.isEmpty()) {
-                    Text(
-                        text = "尚未安装 Antigravity 插件",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(16.dp),
-                    )
                 } else {
-                    state.plugins.forEachIndexed { idx, plugin ->
-                        if (idx > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(plugin.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                                    if (plugin.version.isNotBlank()) {
-                                        Spacer(Modifier.width(8.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        state.mcpServers.forEachIndexed { idx, mcp ->
+                            Surface(
+                                shape = expressiveGroupShape(idx, state.mcpServers.size),
+                                color = AppSurfaces.cardContainer(),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(mcp.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                                         Text(
-                                            "v${plugin.version}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.primary,
+                                            text = "${mcp.type} · ${mcp.target}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Switch(
+                                        checked = mcp.enabled,
+                                        onCheckedChange = { onToggleMcp(mcp.name, it) },
+                                    )
+                                    IconButton(onClick = { onRemoveMcp(mcp.name) }) {
+                                        Icon(
+                                            Icons.Rounded.DeleteOutline,
+                                            contentDescription = "删除 MCP",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(20.dp),
                                         )
                                     }
                                 }
-                                if (plugin.components.isNotBlank()) {
-                                    Text(
-                                        plugin.components,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
                             }
-                            Switch(
-                                checked = plugin.enabled,
-                                onCheckedChange = { onTogglePlugin(plugin.name, it) },
-                            )
                         }
                     }
                 }
             }
 
-            // 5. Skills Library
-            GoogleSectionCard(title = "Skills 技能库 (${state.skills.size})") {
-                state.skills.take(12).forEachIndexed { idx, skill ->
-                    if (idx > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onOpenSkill(skill) }
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+            // 4. Plugins (Expressive grouped cards — zero dividers)
+            Column(modifier = Modifier.fillMaxWidth()) {
+                SectionHeader(title = "已安装插件 (${state.plugins.size})")
+                if (state.plugins.isEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(24.dp),
+                        color = AppSurfaces.cardContainer(),
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Icon(
-                            Icons.Rounded.AutoFixHigh,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(20.dp),
+                        Text(
+                            text = "尚未安装 Antigravity 插件",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(16.dp),
                         )
-                        Spacer(Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(skill.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium)
-                            Text(
-                                skill.description,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                    }
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        state.plugins.forEachIndexed { idx, plugin ->
+                            Surface(
+                                shape = expressiveGroupShape(idx, state.plugins.size),
+                                color = AppSurfaces.cardContainer(),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text(plugin.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                            if (plugin.version.isNotBlank()) {
+                                                Spacer(Modifier.width(8.dp))
+                                                Text(
+                                                    "v${plugin.version}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                )
+                                            }
+                                        }
+                                        if (plugin.components.isNotBlank()) {
+                                            Text(
+                                                plugin.components,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                    Switch(
+                                        checked = plugin.enabled,
+                                        onCheckedChange = { onTogglePlugin(plugin.name, it) },
+                                    )
+                                }
+                            }
                         }
-                        Surface(
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        ) {
-                            Text(
-                                text = if (skill.source == "builtin") "内置" else "用户",
-                                style = MaterialTheme.typography.labelSmall,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                            )
+                    }
+                }
+            }
+
+            // 5. Skills Library (Expressive grouped cards — zero dividers)
+            Column(modifier = Modifier.fillMaxWidth()) {
+                SectionHeader(title = "Skills 技能库 (${state.skills.size})")
+                val visibleSkills = state.skills.take(12)
+                if (visibleSkills.isEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(24.dp),
+                        color = AppSurfaces.cardContainer(),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "暂无可用技能",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(16.dp),
+                        )
+                    }
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        visibleSkills.forEachIndexed { idx, skill ->
+                            Surface(
+                                onClick = { onOpenSkill(skill) },
+                                shape = expressiveGroupShape(idx, visibleSkills.size),
+                                color = AppSurfaces.cardContainer(),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 13.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                                        modifier = Modifier.size(34.dp),
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                Icons.Rounded.AutoFixHigh,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                    }
+                                    Spacer(Modifier.width(12.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(skill.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium)
+                                        Text(
+                                            skill.description,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Spacer(Modifier.width(8.dp))
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = AppSurfaces.nestedContainer(),
+                                    ) {
+                                        Text(
+                                            text = if (skill.source == "builtin") "内置" else "用户",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
 
             // 5.5 Chat Experience, Dynamic Island (ColorOS 流体云) & Background Connection
-            GoogleSectionCard(title = "连接保活与系统灵动岛") {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("后台保持实时连接", style = MaterialTheme.typography.titleSmall)
-                            Text(
-                                "开启后退到后台也保持 WebSocket 在线并实时同步会话；关闭则省电待机，回到前台秒连并自动刷新",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        Spacer(Modifier.width(12.dp))
-                        Switch(
-                            checked = state.prefs.keepConnectedInBackground,
-                            onCheckedChange = onSetKeepConnectedInBackground,
-                        )
-                    }
-
-                    if (state.prefs.keepConnectedInBackground && !state.islandDiagnostics.isIgnoringBatteryOpt) {
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Icon(
-                                    Icons.Rounded.BatterySaver,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    text = "建议关闭电池优化，防止 ColorOS 冻结后台实时连接",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                TextButton(
-                                    onClick = { ActiveSessionIslandService.openBatteryOptimizationSettings(context) },
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                ) {
-                                    Text("去设置", style = MaterialTheme.typography.labelMedium)
-                                }
-                            }
-                        }
-                    }
-
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("灵动岛 / 实时活动", style = MaterialTheme.typography.titleSmall)
-                            Text(
-                                "优先使用系统原生灵动岛（Android 16 实时活动 / ColorOS 流体云等），设备不支持或未授权时自动降级为应用内软件灵动岛",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        Spacer(Modifier.width(12.dp))
-                        Switch(
-                            checked = state.prefs.dynamicIslandEnabled,
-                            onCheckedChange = onSetDynamicIslandEnabled,
-                        )
-                    }
-
-                    // System Dynamic Island vs Software Fallback diagnostic card
-                    val diag = state.islandDiagnostics
-                    val usingSystemIsland = state.shouldUseSystemIsland
+            Column(modifier = Modifier.fillMaxWidth()) {
+                SectionHeader(title = "连接保活与系统灵动岛")
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    // Item 1: Background Keep-Alive
                     Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.6f),
+                        shape = expressiveGroupShape(0, 3),
+                        color = AppSurfaces.cardContainer(),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(
-                            modifier = Modifier.padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.Top,
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Icon(
-                                    if (diag.isSystemIslandReady) Icons.Rounded.Verified else Icons.Rounded.AutoAwesome,
-                                    contentDescription = null,
-                                    tint = if (diag.isSystemIslandReady) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier
-                                        .padding(top = 2.dp)
-                                        .size(17.dp),
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Column(
-                                    modifier = Modifier.weight(1f),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    FlowRow(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                                        itemVerticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Text(
-                                            text = diag.romLabel.ifBlank { "Android ${Build.VERSION.RELEASE}" },
-                                            style = MaterialTheme.typography.labelLarge,
-                                            fontWeight = FontWeight.SemiBold,
-                                        )
-                                        Surface(
-                                            shape = CircleShape,
-                                            color = if (usingSystemIsland) {
-                                                MaterialTheme.colorScheme.tertiaryContainer
-                                            } else {
-                                                MaterialTheme.colorScheme.secondaryContainer
-                                            },
-                                        ) {
-                                            Text(
-                                                text = when {
-                                                    !state.prefs.dynamicIslandEnabled -> "已关闭"
-                                                    usingSystemIsland -> "系统灵动岛"
-                                                    else -> "软件灵动岛"
-                                                },
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = if (usingSystemIsland) {
-                                                    MaterialTheme.colorScheme.onTertiaryContainer
-                                                } else {
-                                                    MaterialTheme.colorScheme.onSecondaryContainer
-                                                },
-                                                maxLines = 1,
-                                                softWrap = false,
-                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                                            )
-                                        }
-                                    }
-                                    val statusDesc = when {
-                                        diag.isSystemIslandReady ->
-                                            "已启用系统原生实时活动 / 流体云，应用内软件灵动岛已自动关闭"
-                                        diag.supportsNativeLiveUpdates && !diag.notificationsEnabled ->
-                                            "系统支持原生灵动岛，但尚未授予通知权限；当前已自动降级为软件灵动岛"
-                                        diag.supportsNativeLiveUpdates && (!diag.canPostPromoted || !diag.islandChannelEnabled) ->
-                                            "系统支持原生灵动岛，需在系统「实时活动 / 流体云」中开启权限；授权前已自动采用软件灵动岛"
-                                        diag.isColorOs ->
-                                            "当前为 Android ${Build.VERSION.RELEASE}，系统未开放原生灵动岛 API，已自动采用软件灵动岛实现（升级 ColorOS 16 可自动切换系统流体云）"
-                                        else ->
-                                            "当前系统（Android ${Build.VERSION.RELEASE}）不支持系统灵动岛 API，已自动采用软件灵动岛实现"
-                                    }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("后台保持实时连接", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                    Spacer(Modifier.height(2.dp))
                                     Text(
-                                        text = statusDesc,
-                                        style = MaterialTheme.typography.labelSmall,
+                                        "开启后退到后台也保持 WebSocket 在线并实时同步会话；关闭则省电待机，回到前台秒连并自动刷新",
+                                        style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
+                                Spacer(Modifier.width(12.dp))
+                                Switch(
+                                    checked = state.prefs.keepConnectedInBackground,
+                                    onCheckedChange = onSetKeepConnectedInBackground,
+                                )
                             }
-                            AdaptiveActionRow(modifier = Modifier.fillMaxWidth()) {
-                                if (diag.supportsNativeLiveUpdates) {
-                                    FilledTonalButton(
-                                        onClick = { ActiveSessionIslandService.openSystemIslandSettings(context) },
-                                        shape = CircleShape,
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                        modifier = Modifier.heightIn(min = 36.dp),
-                                    ) {
-                                        Icon(Icons.Rounded.Tune, contentDescription = null, modifier = Modifier.size(14.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text(
-                                            if (diag.isColorOs) "流体云 / 权限设置" else "系统灵动岛权限",
-                                            style = MaterialTheme.typography.labelMedium,
-                                        )
-                                    }
-                                }
-                                OutlinedButton(
-                                    onClick = onTestSystemIsland,
-                                    shape = CircleShape,
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                    modifier = Modifier.heightIn(min = 36.dp),
+
+                            if (state.prefs.keepConnectedInBackground && !state.islandDiagnostics.isIgnoringBatteryOpt) {
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
+                                    modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(14.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text(
-                                        if (diag.isSystemIslandReady) "测试系统灵动岛" else "测试软件灵动岛",
-                                        style = MaterialTheme.typography.labelMedium,
-                                    )
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.BatterySaver,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(
+                                            text = "建议关闭电池优化，防止 ColorOS 冻结后台实时连接",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        TextButton(
+                                            onClick = { ActiveSessionIslandService.openBatteryOptimizationSettings(context) },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                        ) {
+                                            Text("去设置", style = MaterialTheme.typography.labelMedium)
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
 
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-
-                    Row(
+                    // Item 2: Dynamic Island / Live Activity
+                    Surface(
+                        shape = expressiveGroupShape(1, 3),
+                        color = AppSurfaces.cardContainer(),
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("默认折叠工具调用", style = MaterialTheme.typography.titleSmall)
-                            Text(
-                                "开启后连续工具调用自动折叠为精简摘要，关闭则默认展开全部工具详情",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("灵动岛 / 实时活动", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(
+                                        "优先使用系统原生灵动岛（Android 16 实时活动 / ColorOS 流体云等），设备不支持或未授权时自动降级为应用内软件灵动岛",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Spacer(Modifier.width(12.dp))
+                                Switch(
+                                    checked = state.prefs.dynamicIslandEnabled,
+                                    onCheckedChange = onSetDynamicIslandEnabled,
+                                )
+                            }
+
+                            // System Dynamic Island vs Software Fallback diagnostic card
+                            val diag = state.islandDiagnostics
+                            val usingSystemIsland = state.shouldUseSystemIsland
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = AppSurfaces.nestedContainer(),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.Top,
+                                    ) {
+                                        Icon(
+                                            if (diag.isSystemIslandReady) Icons.Rounded.Verified else Icons.Rounded.AutoAwesome,
+                                            contentDescription = null,
+                                            tint = if (diag.isSystemIslandReady) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier
+                                                .padding(top = 2.dp)
+                                                .size(17.dp),
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            FlowRow(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                                itemVerticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Text(
+                                                    text = diag.romLabel.ifBlank { "Android ${Build.VERSION.RELEASE}" },
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                )
+                                                Surface(
+                                                    shape = CircleShape,
+                                                    color = if (usingSystemIsland) {
+                                                        MaterialTheme.colorScheme.tertiaryContainer
+                                                    } else {
+                                                        MaterialTheme.colorScheme.secondaryContainer
+                                                    },
+                                                ) {
+                                                    Text(
+                                                        text = when {
+                                                            !state.prefs.dynamicIslandEnabled -> "已关闭"
+                                                            usingSystemIsland -> "系统灵动岛"
+                                                            else -> "软件灵动岛"
+                                                        },
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = if (usingSystemIsland) {
+                                                            MaterialTheme.colorScheme.onTertiaryContainer
+                                                        } else {
+                                                            MaterialTheme.colorScheme.onSecondaryContainer
+                                                        },
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                                    )
+                                                }
+                                            }
+                                            val statusDesc = when {
+                                                diag.isSystemIslandReady ->
+                                                    "已启用系统原生实时活动 / 流体云，应用内软件灵动岛已自动关闭"
+                                                diag.supportsNativeLiveUpdates && !diag.notificationsEnabled ->
+                                                    "系统支持原生灵动岛，但尚未授予通知权限；当前已自动降级为软件灵动岛"
+                                                diag.supportsNativeLiveUpdates && (!diag.canPostPromoted || !diag.islandChannelEnabled) ->
+                                                    "系统支持原生灵动岛，需在系统「实时活动 / 流体云」中开启权限；授权前已自动采用软件灵动岛"
+                                                diag.isColorOs ->
+                                                    "当前为 Android ${Build.VERSION.RELEASE}，系统未开放原生灵动岛 API，已自动采用软件灵动岛实现（升级 ColorOS 16 可自动切换系统流体云）"
+                                                else ->
+                                                    "当前系统（Android ${Build.VERSION.RELEASE}）不支持系统灵动岛 API，已自动采用软件灵动岛实现"
+                                            }
+                                            Text(
+                                                text = statusDesc,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                    AdaptiveActionRow(modifier = Modifier.fillMaxWidth()) {
+                                        if (diag.supportsNativeLiveUpdates) {
+                                            FilledTonalButton(
+                                                onClick = { ActiveSessionIslandService.openSystemIslandSettings(context) },
+                                                shape = CircleShape,
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                                modifier = Modifier.heightIn(min = 36.dp),
+                                            ) {
+                                                Icon(Icons.Rounded.Tune, contentDescription = null, modifier = Modifier.size(14.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text(
+                                                    if (diag.isColorOs) "流体云 / 权限设置" else "系统灵动岛权限",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                )
+                                            }
+                                        }
+                                        FilledTonalButton(
+                                            onClick = onTestSystemIsland,
+                                            shape = CircleShape,
+                                            colors = ButtonDefaults.filledTonalButtonColors(
+                                                containerColor = AppSurfaces.pillContainer(),
+                                                contentColor = MaterialTheme.colorScheme.onSurface,
+                                            ),
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                            modifier = Modifier.heightIn(min = 36.dp),
+                                        ) {
+                                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(14.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text(
+                                                if (diag.isSystemIslandReady) "测试系统灵动岛" else "测试软件灵动岛",
+                                                style = MaterialTheme.typography.labelMedium,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Item 3: Collapse Tool Calls
+                    Surface(
+                        shape = expressiveGroupShape(2, 3),
+                        color = AppSurfaces.cardContainer(),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("默认折叠工具调用", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    "开启后连续工具调用自动折叠为精简摘要，关闭则默认展开全部工具详情",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Switch(
+                                checked = state.prefs.collapseToolCallsByDefault,
+                                onCheckedChange = onSetCollapseToolCalls,
                             )
                         }
-                        Spacer(Modifier.width(12.dp))
-                        Switch(
-                            checked = state.prefs.collapseToolCallsByDefault,
-                            onCheckedChange = onSetCollapseToolCalls,
-                        )
                     }
                 }
             }
 
             // 6. Google Material You Appearance Settings
             GoogleSectionCard(title = "外观与 Material You") {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                        listOf(
-                            ThemeMode.SYSTEM to "跟随系统",
-                            ThemeMode.LIGHT to "浅色",
-                            ThemeMode.DARK to "深色",
-                        ).forEachIndexed { index, (mode, label) ->
-                            SegmentedButton(
-                                selected = state.prefs.themeMode == mode,
-                                onClick = { onSetThemeMode(mode) },
-                                shape = SegmentedButtonDefaults.itemShape(index, 3),
-                                icon = {},
-                            ) { Text(label) }
-                        }
-                    }
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    val themeModes = listOf(ThemeMode.SYSTEM, ThemeMode.LIGHT, ThemeMode.DARK)
+                    TonalSegmentedControl(
+                        options = listOf("跟随系统", "浅色", "深色"),
+                        selectedIndex = themeModes.indexOf(state.prefs.themeMode).coerceAtLeast(0),
+                        onSelect = { idx -> onSetThemeMode(themeModes[idx]) },
+                    )
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("Material You 动态取色", style = MaterialTheme.typography.titleSmall)
+                                Text("Material You 动态取色", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                Spacer(Modifier.height(2.dp))
                                 Text(
                                     "开启后跟随系统壁纸配色，关闭则使用 Google Gemini 默认蓝",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
+                            Spacer(Modifier.width(12.dp))
                             Switch(
                                 checked = state.prefs.dynamicColor,
                                 onCheckedChange = onSetDynamicColor,
@@ -930,31 +1050,53 @@ fun ControlScreen(
                     Text("隧道模式", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         listOf("quick" to "Quick", "token" to "Token", "external" to "外部").forEach { (id, label) ->
-                            FilterChip(selected = mode == id, onClick = { mode = id }, label = { Text(label) })
+                            FilterChip(
+                                selected = mode == id,
+                                onClick = { mode = id },
+                                label = { Text(label) },
+                                shape = CircleShape,
+                                border = null,
+                                colors = FilterChipDefaults.filterChipColors(
+                                    containerColor = AppSurfaces.nestedContainer(),
+                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                ),
+                            )
                         }
                     }
                     Text("传输协议", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         listOf("auto" to "auto", "http2" to "http2", "quic" to "quic").forEach { (id, label) ->
-                            FilterChip(selected = protocol == id, onClick = { protocol = id }, label = { Text(label) })
+                            FilterChip(
+                                selected = protocol == id,
+                                onClick = { protocol = id },
+                                label = { Text(label) },
+                                shape = CircleShape,
+                                border = null,
+                                colors = FilterChipDefaults.filterChipColors(
+                                    containerColor = AppSurfaces.nestedContainer(),
+                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                ),
+                            )
                         }
                     }
                     if (mode == "token") {
-                        OutlinedTextField(
+                        TonalTextField(
                             value = token,
                             onValueChange = { token = it },
                             label = { Text("Tunnel Token（留空保持原 Token）") },
                             visualTransformation = PasswordVisualTransformation(),
                             singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
                         )
                     }
                     if (mode == "token" || mode == "external") {
-                        OutlinedTextField(
+                        TonalTextField(
                             value = customUrl,
                             onValueChange = { customUrl = it },
                             label = { Text("固定公网 URL") },
                             placeholder = { Text("https://agy.yourdomain.com") },
                             singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
                         )
                     }
                 }
@@ -983,24 +1125,36 @@ fun ControlScreen(
             title = { Text("添加 MCP 服务器") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
+                    TonalTextField(
                         value = name,
                         onValueChange = { name = it },
                         label = { Text("名称") },
                         placeholder = { Text("如 github") },
                         singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf("stdio", "http", "sse").forEach { t ->
-                            FilterChip(selected = type == t, onClick = { type = t }, label = { Text(t) })
+                            FilterChip(
+                                selected = type == t,
+                                onClick = { type = t },
+                                label = { Text(t) },
+                                shape = CircleShape,
+                                border = null,
+                                colors = FilterChipDefaults.filterChipColors(
+                                    containerColor = AppSurfaces.nestedContainer(),
+                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                ),
+                            )
                         }
                     }
-                    OutlinedTextField(
+                    TonalTextField(
                         value = target,
                         onValueChange = { target = it },
                         label = { Text(if (type == "stdio") "启动命令" else "服务 URL") },
                         placeholder = { Text(if (type == "stdio") "npx -y @modelcontextprotocol/server-..." else "https://...") },
                         singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
                     )
                 }
             },

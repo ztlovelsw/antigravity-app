@@ -10,7 +10,8 @@
     "start": "node --no-warnings dist/index.js",
     "start:cloudflared": "node --no-warnings dist/index.js --cloudflared",
     "cloudflared:install": "node --no-warnings dist/index.js --install-cloudflared",
-    "run": "tsx src/index.ts"
+    "run": "tsx src/index.ts",
+    "test": "tsx --test test/*.test.ts"
   },
   "dependencies": {
     "cors": "^2.8.5",

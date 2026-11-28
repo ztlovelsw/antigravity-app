@@ -1,8 +1,10 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
 import { promisify } from 'node:util';
@@ -165,25 +167,39 @@ export async function detectCloudflaredBinary(configuredPath?: string): Promise<
   return { installed: false, binaryPath: null, version: null };
 }
 
+const DEFAULT_CLOUDFLARED_VERSION = process.env.AGY_CLOUDFLARED_VERSION?.trim() || '2025.4.0';
+const MAX_CLOUDFLARED_DOWNLOAD_BYTES = 120 * 1024 * 1024;
+const CLOUDFLARED_DOWNLOAD_TIMEOUT_MS = 60_000;
+let installInFlight: Promise<{ binaryPath: string; version: string }> | null = null;
+
+function getReleaseBaseUrl(): string {
+  const ver = process.env.AGY_CLOUDFLARED_VERSION?.trim() || DEFAULT_CLOUDFLARED_VERSION;
+  if (ver.toLowerCase() === 'latest') {
+    return 'https://github.com/cloudflare/cloudflared/releases/latest/download';
+  }
+  return `https://github.com/cloudflare/cloudflared/releases/download/${encodeURIComponent(ver)}`;
+}
+
 function getOfficialDownloadSpec(): { url: string; archiveType: 'raw' | 'tgz' } {
   const platform = process.platform;
   const arch = process.arch;
+  const baseUrl = getReleaseBaseUrl();
 
   if (platform === 'win32') {
     if (arch === 'arm64') {
       return {
-        url: 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-arm64.exe',
+        url: `${baseUrl}/cloudflared-windows-arm64.exe`,
         archiveType: 'raw',
       };
     }
     if (arch === 'ia32') {
       return {
-        url: 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-386.exe',
+        url: `${baseUrl}/cloudflared-windows-386.exe`,
         archiveType: 'raw',
       };
     }
     return {
-      url: 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe',
+      url: `${baseUrl}/cloudflared-windows-amd64.exe`,
       archiveType: 'raw',
     };
   }
@@ -191,7 +207,7 @@ function getOfficialDownloadSpec(): { url: string; archiveType: 'raw' | 'tgz' } 
   if (platform === 'darwin') {
     const darwinArch = arch === 'arm64' ? 'arm64' : 'amd64';
     return {
-      url: `https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-${darwinArch}.tgz`,
+      url: `${baseUrl}/cloudflared-darwin-${darwinArch}.tgz`,
       archiveType: 'tgz',
     };
   }
@@ -200,7 +216,7 @@ function getOfficialDownloadSpec(): { url: string; archiveType: 'raw' | 'tgz' } 
     const linuxArch =
       arch === 'arm64' ? 'arm64' : arch === 'arm' ? 'arm' : arch === 'ia32' ? '386' : 'amd64';
     return {
-      url: `https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${linuxArch}`,
+      url: `${baseUrl}/cloudflared-linux-${linuxArch}`,
       archiveType: 'raw',
     };
   }
@@ -208,65 +224,141 @@ function getOfficialDownloadSpec(): { url: string; archiveType: 'raw' | 'tgz' } 
   throw new Error(`Unsupported platform for automatic cloudflared download: ${platform}/${arch}`);
 }
 
+async function downloadFileWithLimits(url: string, destFile: string): Promise<{ sha256: string; bytes: number }> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), CLOUDFLARED_DOWNLOAD_TIMEOUT_MS);
+  try {
+    const response = await fetch(url, {
+      redirect: 'follow',
+      headers: { 'User-Agent': 'antigravity-pc-bridge' },
+      signal: controller.signal,
+    });
+    if (!response.ok || !response.body) {
+      throw new Error(`Failed to download cloudflared (HTTP ${response.status})`);
+    }
+    const contentLength = Number(response.headers.get('content-length') || 0);
+    if (Number.isFinite(contentLength) && contentLength > MAX_CLOUDFLARED_DOWNLOAD_BYTES) {
+      throw new Error(`Cloudflared download exceeds size limit (${contentLength} bytes)`);
+    }
+
+    const hash = crypto.createHash('sha256');
+    let totalBytes = 0;
+    const limiter = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        totalBytes += chunk.length;
+        if (totalBytes > MAX_CLOUDFLARED_DOWNLOAD_BYTES) {
+          callback(new Error('Cloudflared download exceeded maximum allowed size'));
+          return;
+        }
+        hash.update(chunk);
+        callback(null, chunk);
+      },
+    });
+
+    const writeStream = fs.createWriteStream(destFile, { flags: 'wx' });
+    await pipeline(
+      Readable.fromWeb(response.body as unknown as import('node:stream/web').ReadableStream),
+      limiter,
+      writeStream
+    );
+
+    const expectedSha = process.env.AGY_CLOUDFLARED_SHA256?.trim().toLowerCase();
+    const actualSha = hash.digest('hex');
+    if (expectedSha && expectedSha !== actualSha) {
+      throw new Error(`Cloudflared SHA-256 mismatch (expected ${expectedSha}, got ${actualSha})`);
+    }
+
+    return { sha256: actualSha, bytes: totalBytes };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 export async function installCloudflaredBinary(): Promise<{
   binaryPath: string;
   version: string;
 }> {
-  const spec = getOfficialDownloadSpec();
-  const destPath = getManagedBinaryPath();
-  fs.mkdirSync(LOCAL_BIN_DIR, { recursive: true });
-
-  const response = await fetch(spec.url, {
-    redirect: 'follow',
-    headers: { 'User-Agent': 'antigravity-pc-bridge' },
-  });
-  if (!response.ok || !response.body) {
-    throw new Error(`Failed to download cloudflared (HTTP ${response.status})`);
+  if (installInFlight) {
+    return installInFlight;
   }
 
-  if (spec.archiveType === 'raw') {
-    const tmpPath = `${destPath}.downloading`;
+  const run = (async () => {
+    const spec = getOfficialDownloadSpec();
+    const destPath = getManagedBinaryPath();
+    fs.mkdirSync(LOCAL_BIN_DIR, { recursive: true });
+
+    const stagingDir = fs.mkdtempSync(path.join(LOCAL_BIN_DIR, '.install-'));
     try {
-      const writeStream = fs.createWriteStream(tmpPath);
-      await pipeline(Readable.fromWeb(response.body as unknown as import('node:stream/web').ReadableStream), writeStream);
-      if (process.platform !== 'win32') {
-        fs.chmodSync(tmpPath, 0o755);
+      const stagedBinary = path.join(stagingDir, path.basename(destPath));
+      if (spec.archiveType === 'raw') {
+        await downloadFileWithLimits(spec.url, stagedBinary);
+        if (process.platform !== 'win32') {
+          fs.chmodSync(stagedBinary, 0o755);
+        }
+      } else {
+        const tgzPath = path.join(stagingDir, 'cloudflared.tgz');
+        await downloadFileWithLimits(spec.url, tgzPath);
+        await execFileAsync('tar', ['-xzf', tgzPath, '-C', stagingDir], {
+          timeout: 30000,
+          windowsHide: true,
+        });
+        if (!fs.existsSync(stagedBinary)) {
+          throw new Error('Extracted archive did not contain cloudflared binary');
+        }
+        fs.chmodSync(stagedBinary, 0o755);
       }
-      fs.renameSync(tmpPath, destPath);
-    } catch (err) {
+
+      // Verify staged binary BEFORE replacing any existing working installation
+      const version = await probeCloudflaredBinary(stagedBinary);
+      if (!version) {
+        throw new Error('Downloaded cloudflared binary failed verification (--version)');
+      }
+
+      const backupPath = `${destPath}.prev`;
+      const hadExisting = fs.existsSync(destPath);
+      if (hadExisting) {
+        try {
+          if (fs.existsSync(backupPath)) fs.unlinkSync(backupPath);
+          fs.renameSync(destPath, backupPath);
+        } catch {
+          // On Windows, destination may be locked or replaceable directly
+        }
+      }
+
       try {
-        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-      } catch {
-        // ignore cleanup error
+        fs.renameSync(stagedBinary, destPath);
+        if (fs.existsSync(backupPath)) {
+          try {
+            fs.unlinkSync(backupPath);
+          } catch {
+            // ignore backup cleanup failure
+          }
+        }
+      } catch (err) {
+        if (hadExisting && fs.existsSync(backupPath) && !fs.existsSync(destPath)) {
+          try {
+            fs.renameSync(backupPath, destPath);
+          } catch {
+            // ignore rollback failure
+          }
+        }
+        throw err;
       }
-      throw err;
-    }
-  } else {
-    const tgzPath = `${destPath}.tgz`;
-    try {
-      const writeStream = fs.createWriteStream(tgzPath);
-      await pipeline(Readable.fromWeb(response.body as unknown as import('node:stream/web').ReadableStream), writeStream);
-      await execFileAsync('tar', ['-xzf', tgzPath, '-C', LOCAL_BIN_DIR], {
-        timeout: 30000,
-        windowsHide: true,
-      });
-      if (fs.existsSync(destPath)) {
-        fs.chmodSync(destPath, 0o755);
-      }
+
+      return { binaryPath: destPath, version };
     } finally {
       try {
-        if (fs.existsSync(tgzPath)) fs.unlinkSync(tgzPath);
+        fs.rmSync(stagingDir, { recursive: true, force: true });
       } catch {
         // ignore cleanup error
       }
     }
-  }
+  })().finally(() => {
+    installInFlight = null;
+  });
 
-  const version = await probeCloudflaredBinary(destPath);
-  if (!version) {
-    throw new Error('Downloaded cloudflared binary failed verification (--version)');
-  }
-  return { binaryPath: destPath, version };
+  installInFlight = run;
+  return run;
 }
 
 function defaultConfig(): CloudflaredConfig {

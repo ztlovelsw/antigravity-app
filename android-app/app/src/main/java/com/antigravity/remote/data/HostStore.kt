@@ -38,10 +38,24 @@ class HostStore(private val context: Context) {
         val KEEP_CONNECTED_IN_BACKGROUND = booleanPreferencesKey("keep_connected_in_background")
     }
 
+    private fun decodeHosts(raw: String?): List<HostProfile> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            json.decodeFromString<List<HostProfile>>(raw).map { host ->
+                host.copy(token = TokenVault.decrypt(host.token))
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun encodeHosts(hosts: List<HostProfile>): String {
+        val secured = hosts.map { host ->
+            host.copy(token = TokenVault.encrypt(host.token))
+        }
+        return json.encodeToString(secured)
+    }
+
     val prefsFlow: Flow<StoredPrefs> = context.dataStore.data.map { prefs ->
-        val hosts = prefs[Keys.HOSTS]?.let { raw ->
-            runCatching { json.decodeFromString<List<HostProfile>>(raw) }.getOrDefault(emptyList())
-        } ?: emptyList()
+        val hosts = decodeHosts(prefs[Keys.HOSTS])
         val theme = prefs[Keys.THEME_MODE]?.let {
             runCatching { ThemeMode.valueOf(it) }.getOrDefault(ThemeMode.SYSTEM)
         } ?: ThemeMode.SYSTEM
@@ -56,18 +70,31 @@ class HostStore(private val context: Context) {
         )
     }
 
+    /**
+     * Migrates any legacy plaintext tokens in DataStore to Keystore-encrypted form in-place.
+     */
+    suspend fun migratePlaintextTokensIfNeeded() {
+        context.dataStore.edit { prefs ->
+            val raw = prefs[Keys.HOSTS] ?: return@edit
+            val stored = runCatching { json.decodeFromString<List<HostProfile>>(raw) }.getOrNull() ?: return@edit
+            val hasPlaintext = stored.any { it.token.isNotBlank() && !TokenVault.isEncrypted(it.token) }
+            if (hasPlaintext) {
+                val decrypted = stored.map { it.copy(token = TokenVault.decrypt(it.token)) }
+                prefs[Keys.HOSTS] = encodeHosts(decrypted)
+            }
+        }
+    }
+
     suspend fun saveHost(profile: HostProfile, setActive: Boolean = true) {
         context.dataStore.edit { prefs ->
-            val current = prefs[Keys.HOSTS]?.let {
-                runCatching { json.decodeFromString<List<HostProfile>>(it) }.getOrDefault(emptyList())
-            } ?: emptyList()
+            val current = decodeHosts(prefs[Keys.HOSTS])
             val updated = current.filterNot { existing ->
                 existing.id == profile.id ||
                     (profile.token.isNotBlank() && existing.token == profile.token) ||
                     (profile.host.isNotBlank() && existing.host == profile.host && existing.port == profile.port && existing.useHttps == profile.useHttps) ||
                     (!profile.normalizedTunnelUrl.isNullOrBlank() && existing.normalizedTunnelUrl.equals(profile.normalizedTunnelUrl, ignoreCase = true))
             } + profile
-            prefs[Keys.HOSTS] = json.encodeToString(updated)
+            prefs[Keys.HOSTS] = encodeHosts(updated)
             if (setActive) {
                 prefs[Keys.ACTIVE_HOST_ID] = profile.id
             }
@@ -82,11 +109,9 @@ class HostStore(private val context: Context) {
 
     suspend fun removeHost(hostId: String) {
         context.dataStore.edit { prefs ->
-            val current = prefs[Keys.HOSTS]?.let {
-                runCatching { json.decodeFromString<List<HostProfile>>(it) }.getOrDefault(emptyList())
-            } ?: emptyList()
+            val current = decodeHosts(prefs[Keys.HOSTS])
             val next = current.filterNot { it.id == hostId }
-            prefs[Keys.HOSTS] = json.encodeToString(next)
+            prefs[Keys.HOSTS] = encodeHosts(next)
             if (prefs[Keys.ACTIVE_HOST_ID] == hostId) {
                 val first = next.firstOrNull()?.id
                 if (first != null) prefs[Keys.ACTIVE_HOST_ID] = first else prefs.remove(Keys.ACTIVE_HOST_ID)

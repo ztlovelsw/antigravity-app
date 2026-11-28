@@ -1,5 +1,6 @@
 package com.antigravity.remote.ui.components
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -8,7 +9,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,10 +23,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -35,13 +40,17 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.antigravity.remote.data.WsConnectionState
+import com.antigravity.remote.ui.theme.AppSurfaces
 import com.antigravity.remote.ui.theme.GeminiBlue
 import com.antigravity.remote.ui.theme.GeminiIndigo
 import com.antigravity.remote.ui.theme.GeminiTeal
@@ -109,13 +118,13 @@ fun ConnectionStatusPill(
     val (dotColor, bgColor, textColor, label) = when (state) {
         WsConnectionState.CONNECTED -> Quad(
             MaterialTheme.colorScheme.tertiary,
-            MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f),
+            MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.72f),
             MaterialTheme.colorScheme.onTertiaryContainer,
             if (latencyMs != null) "${latencyMs}ms" else "已连接",
         )
         WsConnectionState.CONNECTING -> Quad(
             GeminiBlue,
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.78f),
             MaterialTheme.colorScheme.onPrimaryContainer,
             "连接中",
         )
@@ -164,45 +173,77 @@ fun ConnectionStatusPill(
 private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
 
 /**
- * Clean Material 3 Expressive grouped card used across Control & Workspace screens.
+ * Clean section header used above borderless cards and expressive grouped stacks.
+ */
+@Composable
+fun SectionHeader(
+    title: String? = null,
+    trailing: (@Composable () -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    if (title == null && trailing == null) return
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(start = 8.dp, end = 4.dp, top = 4.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        if (title != null) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+        trailing?.invoke()
+    }
+}
+
+/**
+ * Material 3 Expressive segmented card shape: separates adjacent items with a crisp
+ * background gap instead of horizontal divider lines.
+ */
+fun expressiveGroupShape(
+    index: Int,
+    count: Int,
+    outerRadius: Dp = 22.dp,
+    innerRadius: Dp = 6.dp,
+): RoundedCornerShape = when {
+    count <= 1 -> RoundedCornerShape(outerRadius)
+    index == 0 -> RoundedCornerShape(
+        topStart = outerRadius,
+        topEnd = outerRadius,
+        bottomStart = innerRadius,
+        bottomEnd = innerRadius,
+    )
+    index == count - 1 -> RoundedCornerShape(
+        topStart = innerRadius,
+        topEnd = innerRadius,
+        bottomStart = outerRadius,
+        bottomEnd = outerRadius,
+    )
+    else -> RoundedCornerShape(innerRadius)
+}
+
+/**
+ * Clean, borderless Material 3 Expressive card using tonal surface layering instead of lines.
  */
 @Composable
 fun GoogleSectionCard(
     modifier: Modifier = Modifier,
     title: String? = null,
     trailing: (@Composable () -> Unit)? = null,
+    containerColor: Color = AppSurfaces.cardContainer(),
     content: @Composable ColumnScope.() -> Unit,
 ) {
     Column(modifier = modifier.fillMaxWidth()) {
-        if (title != null || trailing != null) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 6.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                if (title != null) {
-                    Text(
-                        text = title,
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-                trailing?.invoke()
-            }
-        }
+        SectionHeader(title = title, trailing = trailing)
         Surface(
             shape = RoundedCornerShape(24.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-            modifier = Modifier
-                .fillMaxWidth()
-                .border(
-                    width = 0.75.dp,
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
-                    shape = RoundedCornerShape(24.dp),
-                ),
+            color = containerColor,
+            modifier = Modifier.fillMaxWidth(),
         ) {
             Column(
                 modifier = Modifier.fillMaxWidth(),
@@ -210,6 +251,120 @@ fun GoogleSectionCard(
             )
         }
     }
+}
+
+/**
+ * Borderless tonal segmented pill selector replacing bordered M3 SegmentedButtons.
+ * Uses pure surface contrast and smooth color transitions with zero dividing lines.
+ */
+@Composable
+fun TonalSegmentedControl(
+    options: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    enabledFlags: List<Boolean>? = null,
+    trackColor: Color = AppSurfaces.nestedContainer(),
+    selectedColor: Color = MaterialTheme.colorScheme.primaryContainer,
+    selectedTextColor: Color = MaterialTheme.colorScheme.onPrimaryContainer,
+) {
+    Surface(
+        shape = CircleShape,
+        color = trackColor,
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            options.forEachIndexed { index, label ->
+                val selected = index == selectedIndex
+                val enabled = enabledFlags?.getOrNull(index) ?: true
+                val bgColor by animateColorAsState(
+                    targetValue = if (selected) selectedColor else Color.Transparent,
+                    animationSpec = tween(200),
+                    label = "segBg$index",
+                )
+                val fgColor by animateColorAsState(
+                    targetValue = when {
+                        !enabled -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                        selected -> selectedTextColor
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    animationSpec = tween(200),
+                    label = "segFg$index",
+                )
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(CircleShape)
+                        .background(bgColor)
+                        .clickable(enabled = enabled) { onSelect(index) }
+                        .padding(horizontal = 10.dp, vertical = 9.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        color = fgColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Borderless filled text field with soft tonal background and zero outline strokes.
+ */
+@Composable
+fun TonalTextField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    label: (@Composable () -> Unit)? = null,
+    placeholder: (@Composable () -> Unit)? = null,
+    leadingIcon: (@Composable () -> Unit)? = null,
+    trailingIcon: (@Composable () -> Unit)? = null,
+    singleLine: Boolean = true,
+    shape: Shape = RoundedCornerShape(18.dp),
+    containerColor: Color = AppSurfaces.nestedContainer(),
+    textStyle: TextStyle = MaterialTheme.typography.bodyMedium,
+    visualTransformation: VisualTransformation = VisualTransformation.None,
+    keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+    keyboardActions: KeyboardActions = KeyboardActions.Default,
+) {
+    TextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = label,
+        placeholder = placeholder,
+        leadingIcon = leadingIcon,
+        trailingIcon = trailingIcon,
+        singleLine = singleLine,
+        shape = shape,
+        textStyle = textStyle,
+        visualTransformation = visualTransformation,
+        keyboardOptions = keyboardOptions,
+        keyboardActions = keyboardActions,
+        colors = TextFieldDefaults.colors(
+            focusedContainerColor = containerColor,
+            unfocusedContainerColor = containerColor,
+            disabledContainerColor = containerColor.copy(alpha = 0.6f),
+            focusedIndicatorColor = Color.Transparent,
+            unfocusedIndicatorColor = Color.Transparent,
+            disabledIndicatorColor = Color.Transparent,
+            errorIndicatorColor = Color.Transparent,
+        ),
+        modifier = modifier,
+    )
 }
 
 @Composable

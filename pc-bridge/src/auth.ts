@@ -4,9 +4,39 @@ import os from 'node:os';
 import path from 'node:path';
 import type { Request, Response, NextFunction } from 'express';
 
-export interface AuthState {
-  token: string;
+export type PermissionScope = 'chat' | 'files' | 'config' | 'terminal';
+
+export const DEFAULT_DEVICE_SCOPES: PermissionScope[] = ['chat', 'files', 'config', 'terminal'];
+
+export interface DeviceCredentialRecord {
+  id: string;
+  name: string;
+  tokenHash: string;
+  scopes: PermissionScope[];
   createdAt: string;
+  lastUsedAt?: string;
+  revoked?: boolean;
+}
+
+export interface DeviceCredentialSummary {
+  id: string;
+  name: string;
+  scopes: PermissionScope[];
+  createdAt: string;
+  lastUsedAt?: string;
+}
+
+export interface AuthenticatedPrincipal {
+  deviceId: string;
+  deviceName: string;
+  scopes: PermissionScope[];
+  isLegacy: boolean;
+}
+
+export interface AuthState {
+  token?: string;
+  createdAt: string;
+  devices?: DeviceCredentialRecord[];
 }
 
 export interface PairingCode {
@@ -23,56 +53,144 @@ interface PairingAttemptRecord {
   failures: number;
   windowStartedAt: number;
   lockedUntil: number;
+  lastSeenAt: number;
 }
 
-const STATE_DIR = path.join(os.homedir(), '.antigravity-remote');
-const AUTH_FILE = path.join(STATE_DIR, 'bridge-auth.json');
+export interface AuthenticatedRequest extends Request {
+  principal?: AuthenticatedPrincipal;
+}
+
+const DEFAULT_STATE_DIR = path.join(os.homedir(), '.antigravity-remote');
 const PAIR_WINDOW_MS = 5 * 60 * 1000;
 const PAIR_MAX_ATTEMPTS = 5;
 const PAIR_LOCK_SHORT_MS = 60 * 1000;
 const PAIR_LOCK_LONG_MS = 5 * 60 * 1000;
+const MAX_RATE_LIMIT_ENTRIES = 1024;
+const SIX_ASCII_DIGITS_RE = /^\d{6}$/;
+
+function sha256Hex(raw: string): string {
+  return crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
+}
+
+function timingSafeStringEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
 
 export class AuthManager {
-  private token: string;
+  private readonly stateDir: string;
+  private readonly authFile: string;
+  private legacyToken: string | null = null;
+  private devices: DeviceCredentialRecord[] = [];
+  private createdAt: string = new Date().toISOString();
   private pairing: PairingCode;
   private pairingAttempts = new Map<string, PairingAttemptRecord>();
   private consecutiveGlobalFailures = 0;
 
-  constructor() {
-    fs.mkdirSync(STATE_DIR, { recursive: true });
-    this.token = this.loadOrCreateToken();
+  constructor(options: { stateDir?: string; legacyEnvToken?: string } = {}) {
+    this.stateDir = options.stateDir ?? DEFAULT_STATE_DIR;
+    this.authFile = path.join(this.stateDir, 'bridge-auth.json');
+    fs.mkdirSync(this.stateDir, { recursive: true });
+    this.loadState(options.legacyEnvToken ?? process.env.AGY_BRIDGE_TOKEN);
     this.pairing = this.generatePairingCode();
   }
 
-  private loadOrCreateToken(): string {
-    if (process.env.AGY_BRIDGE_TOKEN && process.env.AGY_BRIDGE_TOKEN.trim().length >= 16) {
-      return process.env.AGY_BRIDGE_TOKEN.trim();
+  private loadState(envToken: string | undefined): void {
+    const cleanEnv = envToken?.trim();
+    if (cleanEnv && cleanEnv.length >= 16) {
+      this.legacyToken = cleanEnv;
     }
+
     try {
-      if (fs.existsSync(AUTH_FILE)) {
-        const parsed = JSON.parse(fs.readFileSync(AUTH_FILE, 'utf8')) as AuthState;
-        if (parsed.token && parsed.token.length >= 24) {
-          return parsed.token;
+      if (fs.existsSync(this.authFile)) {
+        const parsed = JSON.parse(fs.readFileSync(this.authFile, 'utf8')) as AuthState;
+        if (typeof parsed.createdAt === 'string' && parsed.createdAt) {
+          this.createdAt = parsed.createdAt;
+        }
+        if (!this.legacyToken && typeof parsed.token === 'string' && parsed.token.length >= 24) {
+          this.legacyToken = parsed.token;
+        }
+        if (Array.isArray(parsed.devices)) {
+          this.devices = parsed.devices.filter(
+            (d): d is DeviceCredentialRecord =>
+              Boolean(d) &&
+              typeof d.id === 'string' &&
+              typeof d.tokenHash === 'string' &&
+              d.tokenHash.length === 64
+          );
         }
       }
     } catch {
-      // recreate below
+      this.devices = [];
     }
-    const token = crypto.randomBytes(24).toString('base64url');
-    const state: AuthState = { token, createdAt: new Date().toISOString() };
-    fs.writeFileSync(AUTH_FILE, JSON.stringify(state, null, 2), { mode: 0o600 });
-    return token;
+
+    this.persist();
   }
 
-  public getToken(): string {
-    return this.token;
+  private persist(): void {
+    const state: AuthState = {
+      ...(this.legacyToken ? { token: this.legacyToken } : {}),
+      createdAt: this.createdAt,
+      devices: this.devices,
+    };
+    fs.mkdirSync(this.stateDir, { recursive: true });
+    fs.writeFileSync(this.authFile, JSON.stringify(state, null, 2) + '\n', {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
   }
 
-  public rotateToken(): string {
-    this.token = crypto.randomBytes(24).toString('base64url');
-    const state: AuthState = { token: this.token, createdAt: new Date().toISOString() };
-    fs.writeFileSync(AUTH_FILE, JSON.stringify(state, null, 2), { mode: 0o600 });
-    return this.token;
+  /**
+   * Issues a unique, individually revocable credential for a paired device.
+   */
+  public issueDeviceToken(
+    deviceName = 'Android Device',
+    scopes: PermissionScope[] = [...DEFAULT_DEVICE_SCOPES]
+  ): { deviceId: string; token: string; scopes: PermissionScope[] } {
+    const deviceId = `dev-${crypto.randomBytes(6).toString('hex')}`;
+    const token = `agy_${crypto.randomBytes(24).toString('base64url')}`;
+    const safeName = deviceName.trim().slice(0, 64) || 'Android Device';
+    const record: DeviceCredentialRecord = {
+      id: deviceId,
+      name: safeName,
+      tokenHash: sha256Hex(token),
+      scopes: Array.from(new Set(scopes)),
+      createdAt: new Date().toISOString(),
+    };
+    this.devices.push(record);
+    this.persist();
+    return { deviceId, token, scopes: record.scopes };
+  }
+
+  public listDevices(): DeviceCredentialSummary[] {
+    return this.devices
+      .filter((d) => !d.revoked)
+      .map((d) => ({
+        id: d.id,
+        name: d.name,
+        scopes: [...d.scopes],
+        createdAt: d.createdAt,
+        lastUsedAt: d.lastUsedAt,
+      }));
+  }
+
+  public revokeDevice(deviceId: string): boolean {
+    const target = this.devices.find((d) => d.id === deviceId && !d.revoked);
+    if (!target) return false;
+    target.revoked = true;
+    this.persist();
+    return true;
+  }
+
+  public revokeLegacyToken(): void {
+    this.legacyToken = null;
+    this.persist();
+  }
+
+  public hasLegacyToken(): boolean {
+    return Boolean(this.legacyToken);
   }
 
   public generatePairingCode(ttlMs = 10 * 60 * 1000): PairingCode {
@@ -93,8 +211,26 @@ export class AuthManager {
     return this.pairing;
   }
 
+  private pruneRateLimitEntries(now: number): void {
+    for (const [key, rec] of this.pairingAttempts.entries()) {
+      const expiredLock = rec.lockedUntil <= now;
+      const expiredWindow = now - rec.windowStartedAt > PAIR_WINDOW_MS;
+      if (expiredLock && expiredWindow) {
+        this.pairingAttempts.delete(key);
+      }
+    }
+    if (this.pairingAttempts.size > MAX_RATE_LIMIT_ENTRIES) {
+      const overflow = this.pairingAttempts.size - MAX_RATE_LIMIT_ENTRIES;
+      const keys = Array.from(this.pairingAttempts.keys());
+      for (let i = 0; i < overflow; i += 1) {
+        this.pairingAttempts.delete(keys[i]);
+      }
+    }
+  }
+
   public checkPairingRateLimit(clientKey: string): PairingRateLimitStatus {
     const now = Date.now();
+    this.pruneRateLimitEntries(now);
     const rec = this.pairingAttempts.get(clientKey);
     if (!rec) return { allowed: true, retryAfterSec: 0 };
     if (rec.lockedUntil > now) {
@@ -111,22 +247,25 @@ export class AuthManager {
 
   public recordPairingFailure(clientKey: string): void {
     const now = Date.now();
+    this.pruneRateLimitEntries(now);
     const prev = this.pairingAttempts.get(clientKey);
     const rec: PairingAttemptRecord =
       prev && now - prev.windowStartedAt <= PAIR_WINDOW_MS
-        ? { ...prev, failures: prev.failures + 1 }
-        : { failures: 1, windowStartedAt: now, lockedUntil: 0 };
+        ? { ...prev, failures: prev.failures + 1, lastSeenAt: now }
+        : { failures: 1, windowStartedAt: now, lockedUntil: 0, lastSeenAt: now };
 
     if (rec.failures >= PAIR_MAX_ATTEMPTS * 2) {
       rec.lockedUntil = now + PAIR_LOCK_LONG_MS;
     } else if (rec.failures >= PAIR_MAX_ATTEMPTS) {
       rec.lockedUntil = now + PAIR_LOCK_SHORT_MS;
     }
+    // Re-insert to maintain LRU insertion order
+    this.pairingAttempts.delete(clientKey);
     this.pairingAttempts.set(clientKey, rec);
+    this.pruneRateLimitEntries(now);
 
     this.consecutiveGlobalFailures += 1;
     if (this.consecutiveGlobalFailures >= 10) {
-      // Rotate pairing code after sustained brute-force attempts
       this.generatePairingCode();
     }
   }
@@ -136,35 +275,105 @@ export class AuthManager {
     this.consecutiveGlobalFailures = 0;
   }
 
+  public getRateLimitEntryCount(): number {
+    return this.pairingAttempts.size;
+  }
+
+  /**
+   * Validates a 6-digit ASCII numeric pairing code in constant time.
+   */
   public verifyPairingCode(code: string): boolean {
-    const clean = code.replace(/\s|-/g, '');
+    if (typeof code !== 'string') return false;
+    const clean = code.replace(/[\s-]+/g, '');
     if (Date.now() > this.pairing.expiresAt) return false;
-    if (clean.length !== 6) return false;
-    return crypto.timingSafeEqual(
-      Buffer.from(clean, 'utf8'),
-      Buffer.from(this.pairing.code, 'utf8')
-    );
+    if (!SIX_ASCII_DIGITS_RE.test(clean)) return false;
+    return timingSafeStringEqual(clean, this.pairing.code);
+  }
+
+  /**
+   * Verifies a one-time pairing code and immediately rotates it on success.
+   */
+  public consumePairingCode(code: string): boolean {
+    const ok = this.verifyPairingCode(code);
+    if (ok) {
+      this.generatePairingCode();
+    }
+    return ok;
+  }
+
+  public authenticateToken(candidate: string | undefined): AuthenticatedPrincipal | null {
+    if (!candidate || typeof candidate !== 'string') return null;
+    const trimmed = candidate.trim();
+    if (!trimmed) return null;
+
+    const candidateHash = sha256Hex(trimmed);
+    for (const dev of this.devices) {
+      if (dev.revoked) continue;
+      if (timingSafeStringEqual(candidateHash, dev.tokenHash)) {
+        const nowIso = new Date().toISOString();
+        if (!dev.lastUsedAt || Date.now() - Date.parse(dev.lastUsedAt) > 60_000) {
+          dev.lastUsedAt = nowIso;
+          try {
+            this.persist();
+          } catch {
+            // ignore non-fatal lastUsedAt write failure
+          }
+        }
+        return {
+          deviceId: dev.id,
+          deviceName: dev.name,
+          scopes: [...dev.scopes],
+          isLegacy: false,
+        };
+      }
+    }
+
+    if (this.legacyToken && timingSafeStringEqual(trimmed, this.legacyToken)) {
+      return {
+        deviceId: 'legacy-shared',
+        deviceName: 'Legacy Shared Token',
+        scopes: [...DEFAULT_DEVICE_SCOPES],
+        isLegacy: true,
+      };
+    }
+
+    return null;
   }
 
   public verifyToken(candidate: string | undefined): boolean {
-    if (!candidate) return false;
-    const a = Buffer.from(candidate, 'utf8');
-    const b = Buffer.from(this.token, 'utf8');
-    if (a.length !== b.length) return false;
-    return crypto.timingSafeEqual(a, b);
+    return this.authenticateToken(candidate) !== null;
+  }
+
+  public hasScope(principal: AuthenticatedPrincipal | undefined, scope: PermissionScope): boolean {
+    return Boolean(principal && principal.scopes.includes(scope));
   }
 
   public middleware = (req: Request, res: Response, next: NextFunction): void => {
     const authHeader = req.headers.authorization;
     const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
-    const queryToken = typeof req.query.token === 'string' ? req.query.token : undefined;
-    if (this.verifyToken(bearer || queryToken)) {
+    const principal = this.authenticateToken(bearer);
+    if (principal) {
+      (req as AuthenticatedRequest).principal = principal;
       next();
       return;
     }
     res.status(401).json({
       error: 'Unauthorized',
-      message: 'Valid Bearer token required. Pair via QR code or 6-digit pairing code.',
+      message: 'Valid Authorization: Bearer token required. Pair via QR code or 6-digit pairing code.',
     });
   };
+
+  public requireScope(scope: PermissionScope) {
+    return (req: Request, res: Response, next: NextFunction): void => {
+      const principal = (req as AuthenticatedRequest).principal;
+      if (!this.hasScope(principal, scope)) {
+        res.status(403).json({
+          error: 'Forbidden',
+          message: `Current device credential lacks required scope: ${scope}`,
+        });
+        return;
+      }
+      next();
+    };
+  }
 }

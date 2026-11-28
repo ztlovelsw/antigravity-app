@@ -29,6 +29,19 @@ fun normalizeTunnelBaseUrl(raw: String?): String? {
     }
 }
 
+fun isTailscaleOrLoopbackHost(rawHost: String): Boolean {
+    val host = rawHost.trim().lowercase().removeSurrounding("[", "]")
+    if (host == "localhost" || host == "127.0.0.1" || host == "::1") return true
+    val parts = host.split('.')
+    if (parts.size == 4) {
+        val nums = parts.map { it.toIntOrNull() ?: return false }
+        if (nums.any { it !in 0..255 }) return false
+        // Tailscale CGNAT 100.64.0.0/10
+        if (nums[0] == 100 && nums[1] in 64..127) return true
+    }
+    return false
+}
+
 fun toWsUrl(baseUrl: String): String {
     val clean = baseUrl.trim().trimEnd('/')
     if (clean.isBlank()) return ""
@@ -156,6 +169,7 @@ data class QrPairPayload(
     val host: String = "",
     val port: Int = 18765,
     val token: String = "",
+    val pairingCode: String? = null,
     val name: String = "Antigravity PC",
     val useHttps: Boolean = false,
     val tunnelUrl: String? = null,
@@ -163,18 +177,54 @@ data class QrPairPayload(
 )
 
 @Serializable
-data class PairExchangeRequest(val code: String)
+data class PairExchangeRequest(
+    val code: String,
+    val deviceName: String = "Android Device",
+)
 
 @Serializable
 data class PairExchangeResponse(
     val ok: Boolean = false,
     val token: String = "",
+    val deviceId: String? = null,
     val hostName: String = "",
     val tailscaleIp: String? = null,
     val port: Int = 18765,
     val cloudflaredUrl: String? = null,
     val cloudflaredAvailable: Boolean = false,
     val error: String? = null,
+)
+
+@Serializable
+data class PingResponse(
+    val ok: Boolean = false,
+    val hostName: String = "",
+    val tailscaleIp: String? = null,
+    val cloudflaredUrl: String? = null,
+    val activeRunsCount: Int = 0,
+)
+
+@Serializable
+data class RunStatusResponse(
+    val runId: String = "",
+    val status: String = "",
+    val conversationId: String? = null,
+    val workspace: String? = null,
+    val startedAt: String = "",
+    val finishedAt: String? = null,
+    val phase: String? = null,
+    val lastTool: String? = null,
+    val accumulatedText: String? = null,
+    val accumulatedThought: String? = null,
+    val error: String? = null,
+    val lastSeq: Int = 0,
+)
+
+@Serializable
+data class WorkspaceDescriptor(
+    val id: String = "",
+    val name: String = "",
+    val path: String = "",
 )
 
 @Serializable
@@ -318,6 +368,7 @@ data class UploadedAttachment(
     val fullPath: String = "",
     val relativePath: String = "",
     val isImage: Boolean = false,
+    val workspaceId: String? = null,
 )
 
 @Serializable
@@ -354,6 +405,7 @@ data class BridgeStatusResponse(
     val cloudflared: CloudflaredInfo = CloudflaredInfo(),
     val settings: AgySettings = AgySettings(),
     val workspaces: List<String> = emptyList(),
+    val workspaceEntries: List<WorkspaceDescriptor> = emptyList(),
     val activeRuns: List<ActiveRunInfo> = emptyList(),
     val modelCount: Int = 0,
     val quota: QuotaSummary? = null,
@@ -592,6 +644,8 @@ data class GitOverview(
     val branch: String = "",
     val changes: List<GitChange> = emptyList(),
     val diff: String = "",
+    val diffTruncated: Boolean = false,
+    val diffError: String? = null,
 )
 
 @Serializable
@@ -615,6 +669,9 @@ data class StreamUsage(
 data class StreamEvent(
     val type: String = "",
     val runId: String = "",
+    val seq: Int? = null,
+    val accepted: Boolean? = null,
+    val deduplicated: Boolean? = null,
     val conversationId: String? = null,
     val stepIndex: Int? = null,
     val stepType: String? = null,
