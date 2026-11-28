@@ -5,6 +5,10 @@
 # Node / PC Bridge
 pc-bridge/node_modules/
 pc-bridge/dist/
+pc-bridge/desktop/bin/
+pc-bridge/desktop/obj/
+pc-bridge/desktop/publish/
+AntigravityBridge.exe
 npm-debug.log*
 
 # Android / Gradle / Kotlin caches & build outputs

@@ -22,14 +22,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Forum
-import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.Hub
-import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -47,9 +47,11 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.antigravity.remote.data.ConversationSummary
+import com.antigravity.remote.data.FileEntry
 import com.antigravity.remote.data.TransportChannel
 import com.antigravity.remote.ui.MainTab
 import com.antigravity.remote.ui.MainViewModel
+import com.antigravity.remote.ui.SettingsSubPage
 import com.antigravity.remote.ui.components.AntigravitySparkle
 import com.antigravity.remote.ui.components.ConnectionStatusPill
 import com.antigravity.remote.ui.components.DynamicIslandOverlay
@@ -59,8 +61,8 @@ import com.antigravity.remote.ui.components.collectActiveIslandSessions
 import com.antigravity.remote.ui.components.shortWorkspaceName
 import com.antigravity.remote.ui.screens.ChatScreen
 import com.antigravity.remote.ui.screens.ConnectScreen
-import com.antigravity.remote.ui.screens.ControlScreen
 import com.antigravity.remote.ui.screens.SessionsScreen
+import com.antigravity.remote.ui.screens.SettingsScreen
 import com.antigravity.remote.ui.screens.WorkspaceScreen
 import com.antigravity.remote.ui.theme.AntigravityTheme
 import com.antigravity.remote.ui.theme.AppSurfaces
@@ -79,7 +81,10 @@ class MainActivity : ComponentActivity() {
                 val observer = LifecycleEventObserver { _, event ->
                     when (event) {
                         Lifecycle.Event.ON_START -> vm.onAppForegrounded()
-                        Lifecycle.Event.ON_RESUME -> vm.refreshIslandDiagnostics()
+                        Lifecycle.Event.ON_RESUME -> {
+                            vm.refreshIslandDiagnostics()
+                            vm.refreshInstallPermissionState()
+                        }
                         Lifecycle.Event.ON_STOP -> vm.onAppBackgrounded()
                         else -> Unit
                     }
@@ -175,7 +180,7 @@ private fun MainShell(
             NavDestination(MainTab.CHAT, "对话", Icons.Rounded.AutoAwesome, Icons.Outlined.AutoAwesome),
             NavDestination(MainTab.SESSIONS, "会话", Icons.Rounded.Forum, Icons.Outlined.Forum),
             NavDestination(MainTab.WORKSPACE, "工作区", Icons.Rounded.FolderOpen, Icons.Outlined.FolderOpen),
-            NavDestination(MainTab.CONTROL, "控制台", Icons.Rounded.Tune, Icons.Outlined.Tune),
+            NavDestination(MainTab.SETTINGS, "设置", Icons.Rounded.Settings, Icons.Outlined.Settings),
         )
     }
 
@@ -183,6 +188,32 @@ private fun MainShell(
         contract = ActivityResultContracts.RequestPermission(),
     ) {
         vm.refreshIslandDiagnostics()
+    }
+
+    var pendingLegacyDownload by remember { mutableStateOf<FileEntry?>(null) }
+    var hasRequestedLegacyStoragePerm by remember { mutableStateOf(false) }
+    val legacyStoragePermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) {
+        pendingLegacyDownload?.let { vm.downloadWorkspaceFile(it) }
+        pendingLegacyDownload = null
+    }
+    val startWorkspaceDownload: (FileEntry) -> Unit = { entry ->
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q && !hasRequestedLegacyStoragePerm) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                hasRequestedLegacyStoragePerm = true
+                pendingLegacyDownload = entry
+                legacyStoragePermLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            } else {
+                vm.downloadWorkspaceFile(entry)
+            }
+        } else {
+            vm.downloadWorkspaceFile(entry)
+        }
     }
 
     var hasRequestedNotifPerm by remember { mutableStateOf(false) }
@@ -211,7 +242,7 @@ private fun MainShell(
 
     ModalNavigationDrawer(
         drawerState = drawerState,
-        gesturesEnabled = true,
+        gesturesEnabled = state.selectedTab != MainTab.SETTINGS || state.settingsSubPage == SettingsSubPage.MAIN,
         drawerContent = {
             MainNavigationDrawerSheet(
                 state = state,
@@ -284,8 +315,19 @@ private fun MainShell(
                             onSelectWorkspace = vm::selectWorkspace,
                             onNewWorkspace = { vm.openCreateWorkspacePicker() },
                             onNavigateFiles = vm::refreshWorkspaceFiles,
-                            onOpenFile = vm::openWorkspaceFile,
+                            onSearchFilesChange = vm::updateFileSearchQuery,
+                            onToggleShowIgnoredFiles = vm::toggleShowIgnoredFiles,
+                            onOpenFile = { entry -> vm.openWorkspaceFile(entry) },
+                            onOpenFileByPath = vm::openWorkspaceFileByPath,
                             onCloseFile = vm::closeWorkspaceFile,
+                            onDownloadFile = startWorkspaceDownload,
+                            onCancelDownload = vm::cancelFileDownload,
+                            onDismissDownloadBanner = vm::dismissDownloadBanner,
+                            onLoadFullTextPreview = vm::loadFullTextPreview,
+                            onForceLoadLargePreview = vm::forceLoadLargePreview,
+                            onRetryPreview = vm::retryWorkspaceFilePreview,
+                            onOpenLocalFile = vm::openLocalFileUri,
+                            onShareLocalFile = vm::shareLocalFileUri,
                             onMentionInChat = { ref ->
                                 vm.appendToComposer(ref)
                                 vm.selectTab(MainTab.CHAT)
@@ -293,9 +335,11 @@ private fun MainShell(
                             onRefreshGit = vm::refreshGitOverview,
                             onRunCommand = vm::runTerminalCommand,
                         )
-                        MainTab.CONTROL -> ControlScreen(
+                        MainTab.SETTINGS -> SettingsScreen(
                             state = state,
                             onOpenDrawer = openDrawer,
+                            onOpenSubPage = vm::openSettingsSubPage,
+                            onCloseSubPage = vm::closeSettingsSubPage,
                             onRefresh = { vm.syncAllData(syncCurrentChat = true, showNotice = true) },
                             onRefreshQuota = { vm.refreshQuota(userInitiated = true) },
                             onOpenHostManager = vm::openConnectScreen,
@@ -312,6 +356,7 @@ private fun MainShell(
                             onOpenSkill = vm::openSkill,
                             onCloseSkill = vm::closeSkill,
                             onInvokeSkillInChat = { cmd ->
+                                vm.closeSettingsSubPage()
                                 vm.appendToComposer(cmd)
                                 vm.selectTab(MainTab.CHAT)
                             },
@@ -321,6 +366,11 @@ private fun MainShell(
                             onSetDynamicIslandEnabled = vm::setDynamicIslandEnabled,
                             onSetKeepConnectedInBackground = vm::setKeepConnectedInBackground,
                             onTestSystemIsland = vm::testSystemIsland,
+                            onCheckAppUpdate = { vm.checkAppUpdate(userInitiated = true) },
+                            onDownloadAndInstallUpdate = vm::downloadAndInstallUpdate,
+                            onCancelAppUpdateDownload = vm::cancelAppUpdateDownload,
+                            onInstallDownloadedUpdate = vm::installDownloadedUpdate,
+                            onOpenInstallPermission = vm::openInstallPermissionSettings,
                         )
                     }
                 }
@@ -459,6 +509,20 @@ private fun MainNavigationDrawerSheet(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.widthIn(max = 92.dp),
                                 )
+                            }
+                            MainTab.SETTINGS -> if (state.appUpdate.hasUpdate) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.primary,
+                                ) {
+                                    Text(
+                                        text = "更新",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onPrimary,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                    )
+                                }
                             }
                             else -> Unit
                         }

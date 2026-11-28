@@ -22,11 +22,12 @@
 
 ```text
 D:\Desktop\antigravity-app\
-├── start-bridge.bat        # Windows 双击启动脚本
+├── AntigravityBridge.exe   # Windows 桌面可视化控制台（推荐双击启动）
+├── start-bridge.bat        # Windows 命令行双击启动脚本
 ├── start-bridge.ps1        # PowerShell 启动脚本
 ├── start-cloudflared.bat   # 一键启用 Cloudflared 隧道启动脚本
 ├── start-cloudflared.ps1   # PowerShell 启用 Cloudflared 隧道启动脚本
-├── pc-bridge\              # Node.js + TypeScript Bridge 服务
+├── pc-bridge\              # Node.js + TypeScript Bridge 服务与 desktop\ 桌面端源码
 └── android-app\            # 原生 Android (Kotlin + Jetpack Compose Material 3) 工程
 ```
 
@@ -36,11 +37,18 @@ D:\Desktop\antigravity-app\
 
 ### 1. 在电脑端启动 Bridge
 
-- **方式 A（仅 Tailscale / 本机启动，可在 `/pair` 页面随时开启 Cloudflared）**：
+- **方式 A（推荐 · 桌面可视化控制台 EXE）**：
+  直接双击运行根目录的 `AntigravityBridge.exe`，内置无黑窗后台托管、系统托盘驻留、配对二维码与 6 位配对码、Cloudflared 隧道一键启停/安装、Tailscale 节点查看、安全策略开关、已配对设备管理、实时日志与深浅主题切换。
+  如需重新构建 EXE：
+  ```powershell
+  cd pc-bridge
+  npm run build:exe
+  ```
+- **方式 B（命令行仅 Tailscale / 本机启动，可在 `/pair` 页面随时开启 Cloudflared）**：
   ```bat
   start-bridge.bat
   ```
-- **方式 B（启动时直接开启 Cloudflared 隧道）**：
+- **方式 C（命令行启动时直接开启 Cloudflared 隧道）**：
   ```bat
   start-cloudflared.bat
   ```

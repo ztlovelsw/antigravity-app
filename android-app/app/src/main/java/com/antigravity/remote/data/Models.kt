@@ -576,6 +576,9 @@ data class FileEntry(
     val isDirectory: Boolean = false,
     val size: Long = 0,
     val modifiedAt: String = "",
+    val mimeType: String = "",
+    val extension: String = "",
+    val category: String = "",
 )
 
 @Serializable
@@ -586,12 +589,106 @@ data class WorkspaceFilesResponse(
 )
 
 @Serializable
+data class FileInfoResponse(
+    val name: String = "",
+    val path: String = "",
+    val size: Long = 0,
+    val modifiedAt: String = "",
+    val mimeType: String = "",
+    val extension: String = "",
+    val category: String = "",
+    val isBinary: Boolean = false,
+)
+
+@Serializable
 data class FileContentResponse(
+    val name: String = "",
     val path: String = "",
     val content: String = "",
     val truncated: Boolean = false,
     val size: Long = 0,
+    val modifiedAt: String = "",
+    val mimeType: String = "",
+    val extension: String = "",
+    val category: String = "",
+    val isBinary: Boolean = false,
 )
+
+enum class FileDownloadStatus { DOWNLOADING, COMPLETED, FAILED, CANCELLED }
+
+data class FileDownloadItem(
+    val id: String,
+    val workspace: String,
+    val relativePath: String,
+    val fileName: String,
+    val mimeType: String,
+    val totalBytes: Long = 0L,
+    val downloadedBytes: Long = 0L,
+    val status: FileDownloadStatus = FileDownloadStatus.DOWNLOADING,
+    val savedUriString: String? = null,
+    val savedDisplayPath: String? = null,
+    val error: String? = null,
+) {
+    val progress: Float
+        get() = if (totalBytes > 0L) (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+}
+
+data class WorkspaceFilePreview(
+    val workspace: String,
+    val entry: FileEntry,
+    val info: FileInfoResponse? = null,
+    val textContent: String? = null,
+    val truncated: Boolean = false,
+    val localFilePath: String? = null,
+    val hexPreviewBytes: ByteArray? = null,
+    val isLoading: Boolean = true,
+    val downloadProgress: Float = 0f,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = entry.size,
+    val needsManualLoad: Boolean = false,
+    val error: String? = null,
+) {
+    val displayName: String get() = info?.name?.ifBlank { entry.name } ?: entry.name
+    val resolvedMimeType: String get() = info?.mimeType?.ifBlank { entry.mimeType } ?: entry.mimeType
+    val resolvedCategory: String get() = info?.category?.ifBlank { entry.category } ?: entry.category
+    val resolvedSize: Long get() = info?.size ?: entry.size
+    val resolvedModifiedAt: String get() = info?.modifiedAt?.ifBlank { entry.modifiedAt } ?: entry.modifiedAt
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is WorkspaceFilePreview) return false
+        return workspace == other.workspace &&
+            entry == other.entry &&
+            info == other.info &&
+            textContent == other.textContent &&
+            truncated == other.truncated &&
+            localFilePath == other.localFilePath &&
+            hexPreviewBytes.contentEquals(other.hexPreviewBytes) &&
+            isLoading == other.isLoading &&
+            downloadProgress == other.downloadProgress &&
+            downloadedBytes == other.downloadedBytes &&
+            totalBytes == other.totalBytes &&
+            needsManualLoad == other.needsManualLoad &&
+            error == other.error
+    }
+
+    override fun hashCode(): Int {
+        var result = workspace.hashCode()
+        result = 31 * result + entry.hashCode()
+        result = 31 * result + (info?.hashCode() ?: 0)
+        result = 31 * result + (textContent?.hashCode() ?: 0)
+        result = 31 * result + truncated.hashCode()
+        result = 31 * result + (localFilePath?.hashCode() ?: 0)
+        result = 31 * result + (hexPreviewBytes?.contentHashCode() ?: 0)
+        result = 31 * result + isLoading.hashCode()
+        result = 31 * result + downloadProgress.hashCode()
+        result = 31 * result + downloadedBytes.hashCode()
+        result = 31 * result + totalBytes.hashCode()
+        result = 31 * result + needsManualLoad.hashCode()
+        result = 31 * result + (error?.hashCode() ?: 0)
+        return result
+    }
+}
 
 @Serializable
 data class HostDirectoryEntry(

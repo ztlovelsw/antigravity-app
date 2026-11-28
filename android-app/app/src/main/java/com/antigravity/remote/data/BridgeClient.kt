@@ -102,6 +102,13 @@ class BridgeClient {
         .callTimeout(120, TimeUnit.SECONDS)
         .build()
 
+    private val downloadHttpClient = httpClient.newBuilder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .callTimeout(0, TimeUnit.SECONDS)
+        .build()
+
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val connectionGeneration = AtomicLong(0L)
 
@@ -716,11 +723,131 @@ class BridgeClient {
         if (toolPermission != null) put("toolPermission", toolPermission)
     })
 
-    suspend fun fetchWorkspaceFiles(workspace: String, relPath: String = "", query: String = ""): Result<WorkspaceFilesResponse> =
-        getApi("/api/workspace/files", query = mapOf("workspace" to workspace, "path" to relPath, "q" to query))
+    suspend fun fetchWorkspaceFiles(
+        workspace: String,
+        relPath: String = "",
+        query: String = "",
+        showAll: Boolean = false,
+    ): Result<WorkspaceFilesResponse> =
+        getApi(
+            "/api/workspace/files",
+            query = buildMap {
+                put("workspace", workspace)
+                put("path", relPath)
+                put("q", query)
+                if (showAll) put("showAll", "1")
+            },
+        )
 
-    suspend fun fetchWorkspaceFileContent(workspace: String, relPath: String): Result<FileContentResponse> =
-        getApi("/api/workspace/file", query = mapOf("workspace" to workspace, "path" to relPath))
+    suspend fun fetchWorkspaceFileContent(
+        workspace: String,
+        relPath: String,
+        maxBytes: Int? = null,
+    ): Result<FileContentResponse> =
+        getApi(
+            "/api/workspace/file",
+            query = buildMap {
+                put("workspace", workspace)
+                put("path", relPath)
+                if (maxBytes != null && maxBytes > 0) put("maxBytes", maxBytes.toString())
+            },
+        )
+
+    suspend fun fetchWorkspaceFileInfo(workspace: String, relPath: String): Result<FileInfoResponse> =
+        getApi("/api/workspace/file/info", query = mapOf("workspace" to workspace, "path" to relPath))
+
+    data class StreamDownloadResult(
+        val bytesWritten: Long,
+        val totalBytes: Long,
+        val mimeType: String,
+    )
+
+    fun buildRawFileRequestInfo(
+        workspace: String,
+        relPath: String,
+        download: Boolean = false,
+    ): Pair<String, Map<String, String>>? {
+        val profile = currentProfile ?: return null
+        val base = runCatching { effectiveBaseUrl().trimEnd('/') }.getOrNull() ?: return null
+        val urlBuilder = "$base/api/workspace/file/raw".toHttpUrlOrNull()?.newBuilder() ?: return null
+        urlBuilder.addQueryParameter("workspace", workspace)
+        urlBuilder.addQueryParameter("path", relPath)
+        if (download) urlBuilder.addQueryParameter("download", "1")
+        return urlBuilder.build().toString() to mapOf("Authorization" to "Bearer ${profile.token}")
+    }
+
+    suspend fun downloadWorkspaceFileToStream(
+        workspace: String,
+        relPath: String,
+        outputStream: java.io.OutputStream,
+        asDownload: Boolean = false,
+        rangeHeader: String? = null,
+        onProgress: ((downloadedBytes: Long, totalBytes: Long) -> Unit)? = null,
+    ): Result<StreamDownloadResult> = withContext(Dispatchers.IO) {
+        val profile = currentProfile
+            ?: return@withContext Result.failure(IOException("Not connected to any PC host"))
+        val base = runCatching { effectiveBaseUrl().trimEnd('/') }
+            .getOrElse { return@withContext Result.failure(it) }
+        val urlBuilder = "$base/api/workspace/file/raw".toHttpUrlOrNull()?.newBuilder()
+            ?: return@withContext Result.failure(IOException("Invalid URL: $base/api/workspace/file/raw"))
+        urlBuilder.addQueryParameter("workspace", workspace)
+        urlBuilder.addQueryParameter("path", relPath)
+        if (asDownload) urlBuilder.addQueryParameter("download", "1")
+
+        val reqBuilder = Request.Builder()
+            .url(urlBuilder.build())
+            .header("Authorization", "Bearer ${profile.token}")
+            .cacheControl(CacheControl.FORCE_NETWORK)
+            .get()
+        if (!rangeHeader.isNullOrBlank()) {
+            reqBuilder.header("Range", rangeHeader)
+        }
+
+        try {
+            val result = downloadHttpClient.newCall(reqBuilder.build()).awaitResponse().use { res ->
+                if (!res.isSuccessful) {
+                    val raw = res.body?.string().orEmpty()
+                    throw IOException(extractErrorMessage(res.code, raw))
+                }
+                val body = res.body ?: throw IOException("Empty response body")
+                val totalBytes = body.contentLength().coerceAtLeast(0L)
+                val contentType = res.header("Content-Type")
+                    ?.substringBefore(';')
+                    ?.trim()
+                    ?.ifBlank { "application/octet-stream" }
+                    ?: "application/octet-stream"
+
+                val buffer = ByteArray(16 * 1024)
+                var downloaded = 0L
+                var lastProgressAt = 0L
+                body.byteStream().use { input ->
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        outputStream.write(buffer, 0, read)
+                        downloaded += read
+                        val now = System.currentTimeMillis()
+                        if (onProgress != null && (now - lastProgressAt >= 80L || downloaded == totalBytes)) {
+                            lastProgressAt = now
+                            onProgress(downloaded, totalBytes)
+                        }
+                    }
+                }
+                outputStream.flush()
+                onProgress?.invoke(downloaded, if (totalBytes > 0L) totalBytes else downloaded)
+                StreamDownloadResult(
+                    bytesWritten = downloaded,
+                    totalBytes = if (totalBytes > 0L) totalBytes else downloaded,
+                    mimeType = contentType,
+                )
+            }
+            Result.success(result)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
 
     suspend fun fetchGitOverview(workspace: String): Result<GitOverview> =
         getApi("/api/workspace/git", query = mapOf("workspace" to workspace))

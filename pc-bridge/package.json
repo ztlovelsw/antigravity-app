@@ -7,6 +7,7 @@
     "dev": "tsx watch src/index.ts",
     "dev:cloudflared": "tsx watch src/index.ts --cloudflared",
     "build": "tsc",
+    "build:exe": "pwsh -NoProfile -ExecutionPolicy Bypass -File desktop/build-exe.ps1",
     "start": "node --no-warnings dist/index.js",
     "start:cloudflared": "node --no-warnings dist/index.js --cloudflared",
     "cloudflared:install": "node --no-warnings dist/index.js --install-cloudflared",

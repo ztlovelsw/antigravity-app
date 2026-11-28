@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import express, { type NextFunction, type Request, type Response } from 'express';
@@ -42,6 +43,7 @@ import {
   getQuotaSummaryLive,
   invalidateQuotaCache,
 } from './telemetry.js';
+import { buildContentDisposition, parseByteRange } from './file-types.js';
 import {
   attachmentStore,
   browseHostDirectories,
@@ -49,6 +51,7 @@ import {
   getGitOverview,
   getTrustedWorkspaceDescriptors,
   getTrustedWorkspaces,
+  inspectWorkspaceFile,
   listWorkspaceFiles,
   readWorkspaceFile,
   resolveTrustedWorkspace,
@@ -149,6 +152,11 @@ Options:
 const cli = parseCliArgs(process.argv.slice(2));
 const PORT = cli.port ?? Number(process.env.AGY_BRIDGE_PORT || 18765);
 const PAIR_CSRF_TOKEN = crypto.randomBytes(24).toString('base64url');
+const DESKTOP_HOST_TOKEN = (process.env.AGY_BRIDGE_DESKTOP_TOKEN || '').trim();
+const BRIDGE_STARTED_AT_MS = Date.now();
+const activeWsServers: WebSocketServer[] = [];
+let activeBoundAddresses: string[] = [];
+let requestGracefulShutdown: (() => void) | null = null;
 const auth = new AuthManager();
 const security = new SecurityPolicyManager({ cliOverrides: cli.security });
 const runner = new AgyRunner();
@@ -237,18 +245,33 @@ function requireDirectLocal(req: Request, res: Response, next: NextFunction): vo
     return;
   }
 
-  // State-changing dashboard operations require both same-origin and per-process CSRF token
+  const desktopTokenHeader =
+    typeof req.headers['x-bridge-desktop-token'] === 'string' ? req.headers['x-bridge-desktop-token'] : '';
+  const desktopTokenMatch =
+    DESKTOP_HOST_TOKEN.length >= 16 &&
+    desktopTokenHeader.length === DESKTOP_HOST_TOKEN.length &&
+    crypto.timingSafeEqual(Buffer.from(desktopTokenHeader, 'utf8'), Buffer.from(DESKTOP_HOST_TOKEN, 'utf8'));
+
+  if (desktopTokenHeader && !desktopTokenMatch) {
+    res.status(403).json({ error: 'Invalid desktop host token.' });
+    return;
+  }
+
+  // State-changing dashboard operations require either a trusted per-launch desktop host token
+  // or both same-origin and per-process CSRF token (for local browser /pair).
   if (req.method !== 'GET' && req.method !== 'HEAD') {
-    const referer = typeof req.headers.referer === 'string' ? req.headers.referer : undefined;
-    const validSource =
-      isSameOriginHeader(origin, req.headers.host) || isSameOriginHeader(referer, req.headers.host);
-    const csrf = typeof req.headers['x-pair-csrf'] === 'string' ? req.headers['x-pair-csrf'] : '';
-    const csrfMatch =
-      csrf.length === PAIR_CSRF_TOKEN.length &&
-      crypto.timingSafeEqual(Buffer.from(csrf, 'utf8'), Buffer.from(PAIR_CSRF_TOKEN, 'utf8'));
-    if (!validSource || !csrfMatch) {
-      res.status(403).json({ error: 'Invalid CSRF token or request origin.' });
-      return;
+    if (!desktopTokenMatch) {
+      const referer = typeof req.headers.referer === 'string' ? req.headers.referer : undefined;
+      const validSource =
+        isSameOriginHeader(origin, req.headers.host) || isSameOriginHeader(referer, req.headers.host);
+      const csrf = typeof req.headers['x-pair-csrf'] === 'string' ? req.headers['x-pair-csrf'] : '';
+      const csrfMatch =
+        csrf.length === PAIR_CSRF_TOKEN.length &&
+        crypto.timingSafeEqual(Buffer.from(csrf, 'utf8'), Buffer.from(PAIR_CSRF_TOKEN, 'utf8'));
+      if (!validSource || !csrfMatch) {
+        res.status(403).json({ error: 'Invalid CSRF token or request origin.' });
+        return;
+      }
     }
   }
 
@@ -436,16 +459,34 @@ async function buildPairDashboardState(qrChoiceRaw?: string) {
   const qrPayload = buildPairingQrPayload(ts, cf, qrChoice);
   const qrDataUrl = await QRCode.toDataURL(JSON.stringify(qrPayload), { width: 260, margin: 2 });
 
+  let connectedClientsCount = 0;
+  for (const wss of activeWsServers) {
+    for (const client of wss.clients) {
+      if (client.readyState === WebSocket.OPEN) {
+        connectedClientsCount += 1;
+      }
+    }
+  }
+
   return {
     hostName: ts.selfHostName || os.hostname(),
     port: PORT,
+    pid: process.pid,
+    desktopManaged: DESKTOP_HOST_TOKEN.length >= 16,
+    startedAt: new Date(BRIDGE_STARTED_AT_MS).toISOString(),
+    uptimeSec: Math.max(0, Math.floor((Date.now() - BRIDGE_STARTED_AT_MS) / 1000)),
+    activeRunsCount: runner.getActiveRuns().length,
+    connectedClientsCount,
+    boundAddresses: [...activeBoundAddresses],
     tailscale: ts,
     cloudflared: cf,
     security: security.getPolicy(),
     devices: auth.listDevices(),
     hasLegacyToken: auth.hasLegacyToken(),
+    auditLogs: security.getRecentAuditEntries(30),
     pairing: {
       code: pairing.code,
+      expiresAt: pairing.expiresAt,
       expiresInMinutes: Math.max(1, Math.round((pairing.expiresAt - Date.now()) / 60000)),
     },
     qrChannel: qrChoice,
@@ -533,6 +574,13 @@ app.post('/pair/api/cloudflared/install', requireDirectLocal, async (_req, res) 
   } catch (err: unknown) {
     res.status(500).json({ error: String((err as Error).message || err) });
   }
+});
+
+app.post('/pair/api/shutdown', requireDirectLocal, (_req, res) => {
+  res.json({ ok: true, shuttingDown: true });
+  setTimeout(() => {
+    requestGracefulShutdown?.();
+  }, 50);
 });
 
 app.get('/pair', requireDirectLocal, async (req, res) => {
@@ -1412,7 +1460,10 @@ app.get('/api/workspace/files', auth.requireScope('files'), (req, res) => {
     const ws = resolveTrustedWorkspace(wsArg);
     const relPath = typeof req.query.path === 'string' ? req.query.path : '';
     const q = typeof req.query.q === 'string' ? req.query.q : '';
-    const entries = q ? searchWorkspaceFiles(ws.path, q) : listWorkspaceFiles(ws.path, relPath);
+    const includeIgnored = req.query.showAll === '1' || req.query.showAll === 'true';
+    const entries = q
+      ? searchWorkspaceFiles(ws.path, q, 60, { includeIgnored })
+      : listWorkspaceFiles(ws.path, relPath, { includeIgnored });
     res.json({ workspace: ws.path, workspaceId: ws.id, path: relPath, entries });
   } catch (err: unknown) {
     res.status(400).json({ error: String((err as Error).message || err) });
@@ -1427,7 +1478,100 @@ app.get('/api/workspace/file', auth.requireScope('files'), (req, res) => {
       undefined;
     const ws = resolveTrustedWorkspace(wsArg);
     const relPath = String(req.query.path || '');
-    res.json(readWorkspaceFile(ws.path, relPath));
+    const rawMax = typeof req.query.maxBytes === 'string' ? Number(req.query.maxBytes) : undefined;
+    const maxBytes = Number.isFinite(rawMax) && rawMax! > 0 ? rawMax : undefined;
+    res.json(readWorkspaceFile(ws.path, relPath, { maxBytes }));
+  } catch (err: unknown) {
+    res.status(400).json({ error: String((err as Error).message || err) });
+  }
+});
+
+app.get('/api/workspace/file/info', auth.requireScope('files'), (req, res) => {
+  try {
+    const wsArg =
+      (typeof req.query.workspaceId === 'string' && req.query.workspaceId) ||
+      (typeof req.query.workspace === 'string' && req.query.workspace) ||
+      undefined;
+    const ws = resolveTrustedWorkspace(wsArg);
+    const relPath = String(req.query.path || '');
+    const meta = inspectWorkspaceFile(ws.path, relPath);
+    res.json({
+      name: meta.name,
+      path: meta.path,
+      size: meta.size,
+      modifiedAt: meta.modifiedAt,
+      mimeType: meta.mimeType,
+      extension: meta.extension,
+      category: meta.category,
+      isBinary: meta.isBinary,
+    });
+  } catch (err: unknown) {
+    res.status(400).json({ error: String((err as Error).message || err) });
+  }
+});
+
+app.get('/api/workspace/file/raw', auth.requireScope('files'), (req, res) => {
+  try {
+    const wsArg =
+      (typeof req.query.workspaceId === 'string' && req.query.workspaceId) ||
+      (typeof req.query.workspace === 'string' && req.query.workspace) ||
+      undefined;
+    const ws = resolveTrustedWorkspace(wsArg);
+    const relPath = String(req.query.path || '');
+    const meta = inspectWorkspaceFile(ws.path, relPath);
+    const isDownload = req.query.download === '1' || req.query.download === 'true';
+
+    res.setHeader('Content-Type', meta.mimeType);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Last-Modified', new Date(meta.modifiedAt).toUTCString());
+    res.setHeader('Content-Disposition', buildContentDisposition(meta.name, isDownload ? 'attachment' : 'inline'));
+
+    const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
+    const parsedRange = parseByteRange(rangeHeader, meta.size);
+
+    if (parsedRange.kind === 'invalid') {
+      res.setHeader('Content-Range', `bytes */${meta.size}`);
+      res.status(416).end();
+      return;
+    }
+
+    if (meta.size === 0) {
+      res.setHeader('Content-Length', '0');
+      res.status(200).end();
+      return;
+    }
+
+    let start = 0;
+    let end = meta.size - 1;
+    if (parsedRange.kind === 'valid') {
+      start = parsedRange.start;
+      end = parsedRange.end;
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${meta.size}`);
+      res.setHeader('Content-Length', String(end - start + 1));
+    } else {
+      res.status(200);
+      res.setHeader('Content-Length', String(meta.size));
+    }
+
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+
+    const stream = fs.createReadStream(meta.fullPath, { start, end });
+    res.on('close', () => {
+      if (!stream.destroyed) stream.destroy();
+    });
+    stream.on('error', (streamErr) => {
+      if (!res.headersSent) {
+        res.status(500).json({ error: String(streamErr.message || streamErr) });
+      } else {
+        res.end();
+      }
+    });
+    stream.pipe(res);
   } catch (err: unknown) {
     res.status(400).json({ error: String((err as Error).message || err) });
   }
@@ -1683,6 +1827,8 @@ async function start() {
 
   const servers: http.Server[] = [];
   const wsServers: WebSocketServer[] = [];
+  activeWsServers.length = 0;
+  activeBoundAddresses = [];
   for (const host of bindHosts) {
     const server = http.createServer(app);
     const wss = attachWebSocket(server);
@@ -1692,6 +1838,8 @@ async function start() {
     });
     servers.push(server);
     wsServers.push(wss);
+    activeWsServers.push(wss);
+    activeBoundAddresses.push(`${host}:${PORT}`);
   }
 
   let startupBannerPrinted = false;
@@ -1801,6 +1949,7 @@ async function start() {
     }
   };
 
+  requestGracefulShutdown = () => void shutdown();
   process.once('SIGINT', () => void shutdown());
   process.once('SIGTERM', () => void shutdown());
 }

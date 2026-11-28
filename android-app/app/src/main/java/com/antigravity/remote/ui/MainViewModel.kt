@@ -12,24 +12,35 @@ import com.antigravity.remote.ui.components.ActiveIslandSession
 import com.antigravity.remote.ui.components.IslandNotice
 import com.antigravity.remote.ui.components.IslandNoticeTone
 import com.antigravity.remote.ui.components.collectActiveIslandSessions
+import com.antigravity.remote.ui.components.formatReadableFileSize
+import com.antigravity.remote.ui.components.inferFileCategory
 import com.antigravity.remote.ui.components.selectPrimaryQuotaBucket
 import com.antigravity.remote.ui.components.shortWorkspaceName
 import com.antigravity.remote.ui.theme.ThemeMode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.util.UUID
 import kotlin.random.Random
 
-enum class MainTab { CHAT, SESSIONS, WORKSPACE, CONTROL }
+enum class MainTab { CHAT, SESSIONS, WORKSPACE, SETTINGS }
+
+enum class SettingsSubPage { MAIN, MCP, PLUGINS, SKILLS, ABOUT }
 
 data class MainUiState(
     val prefs: StoredPrefs = StoredPrefs(),
     val showConnectScreen: Boolean = true,
     val selectedTab: MainTab = MainTab.CHAT,
+    val settingsSubPage: SettingsSubPage = SettingsSubPage.MAIN,
     val wsState: WsConnectionState = WsConnectionState.DISCONNECTED,
     val activeChannel: TransportChannel? = null,
     val isUpdatingTunnel: Boolean = false,
@@ -73,19 +84,28 @@ data class MainUiState(
     val isLoadingConversations: Boolean = false,
     val sessionSearchQuery: String = "",
 
-    // Discovery / Control state
+    // Discovery / Settings state
     val models: List<ModelItem> = emptyList(),
     val slashCommands: List<SlashCommandItem> = emptyList(),
     val skills: List<SkillItem> = emptyList(),
+    val viewingSkillItem: SkillItem? = null,
     val viewingSkill: SkillContentResponse? = null,
+    val isLoadingSkillContent: Boolean = false,
     val mcpServers: List<McpServerItem> = emptyList(),
     val plugins: List<PluginItem> = emptyList(),
 
+    // App online update state
+    val appUpdate: AppUpdateState = AppUpdateState(),
+
     // Workspace state
     val currentFilePath: String = "",
+    val fileSearchQuery: String = "",
+    val showIgnoredFiles: Boolean = false,
     val fileEntries: List<FileEntry> = emptyList(),
     val isLoadingFiles: Boolean = false,
-    val viewingFile: FileContentResponse? = null,
+    val filePreview: WorkspaceFilePreview? = null,
+    val fileDownloads: Map<String, FileDownloadItem> = emptyMap(),
+    val latestDownloadBanner: FileDownloadItem? = null,
     val gitOverview: GitOverview? = null,
     val isLoadingGit: Boolean = false,
     val terminalOutput: TerminalOutputResponse? = null,
@@ -125,6 +145,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var syncJob: Job? = null
     private var lightSyncJob: Job? = null
     private var conversationSearchJob: Job? = null
+    private var fileSearchJob: Job? = null
+    private var workspaceFilesJob: Job? = null
+    private var filePreviewJob: Job? = null
+    private val fileDownloadJobs = mutableMapOf<String, Job>()
+    private var appUpdateCheckJob: Job? = null
+    private var appUpdateDownloadJob: Job? = null
     private var idleRecheckJob: Job? = null
     private var deltaFlushJob: Job? = null
     private var ackWatchdogJob: Job? = null
@@ -600,18 +626,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectTab(tab: MainTab) {
-        _uiState.update { it.copy(selectedTab = tab) }
+        _uiState.update {
+            it.copy(
+                selectedTab = tab,
+                settingsSubPage = if (tab == MainTab.SETTINGS) SettingsSubPage.MAIN else it.settingsSubPage,
+            )
+        }
         when (tab) {
             MainTab.SESSIONS -> refreshConversations()
             MainTab.WORKSPACE -> {
                 refreshWorkspaceFiles(_uiState.value.currentFilePath)
                 refreshGitOverview()
             }
-            MainTab.CONTROL -> {
+            MainTab.SETTINGS -> {
                 refreshIslandDiagnostics()
                 refreshControlHub()
             }
             MainTab.CHAT -> Unit
+        }
+    }
+
+    fun openSettingsSubPage(page: SettingsSubPage) {
+        _uiState.update { it.copy(settingsSubPage = page) }
+        when (page) {
+            SettingsSubPage.MCP, SettingsSubPage.PLUGINS, SettingsSubPage.SKILLS -> refreshControlHub()
+            SettingsSubPage.ABOUT -> {
+                if (_uiState.value.appUpdate.status == AppUpdateStatus.IDLE) {
+                    checkAppUpdate(userInitiated = false)
+                }
+            }
+            SettingsSubPage.MAIN -> Unit
+        }
+    }
+
+    fun closeSettingsSubPage() {
+        _uiState.update {
+            it.copy(
+                settingsSubPage = SettingsSubPage.MAIN,
+                viewingSkill = null,
+                viewingSkillItem = null,
+                isLoadingSkillContent = false,
+            )
         }
     }
 
@@ -2268,8 +2323,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // ---------- Workspace & Git & Terminal ----------
 
     fun selectWorkspace(workspace: String) {
-        _uiState.update { it.copy(selectedWorkspace = workspace, currentFilePath = "") }
-        refreshWorkspaceFiles("")
+        fileSearchJob?.cancel()
+        workspaceFilesJob?.cancel()
+        filePreviewJob?.cancel()
+        filePreviewJob = null
+        _uiState.update {
+            it.copy(
+                selectedWorkspace = workspace,
+                currentFilePath = "",
+                fileSearchQuery = "",
+                fileEntries = emptyList(),
+                filePreview = null,
+            )
+        }
+        refreshWorkspaceFiles("", queryOverride = "")
         refreshGitOverview()
         showIslandNotice(
             title = "已切换工作区",
@@ -2391,6 +2458,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(isTrustingWorkspace = true) }
             client.trustWorkspace(targetPath).fold(
                 onSuccess = { res ->
+                    fileSearchJob?.cancel()
+                    workspaceFilesJob?.cancel()
+                    filePreviewJob?.cancel()
+                    filePreviewJob = null
                     _uiState.update { cur ->
                         val updatedStatus = cur.status?.copy(
                             workspaces = res.workspaces,
@@ -2400,6 +2471,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             status = updatedStatus,
                             selectedWorkspace = res.workspace,
                             currentFilePath = "",
+                            fileSearchQuery = "",
+                            fileEntries = emptyList(),
+                            filePreview = null,
                             showDirectoryPicker = false,
                             pendingTrustWorkspacePath = null,
                             pendingTrustAlreadyTrusted = false,
@@ -2407,7 +2481,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             hostDirError = null,
                         )
                     }
-                    refreshWorkspaceFiles("")
+                    refreshWorkspaceFiles("", queryOverride = "")
                     refreshGitOverview()
                     val name = shortWorkspaceName(res.workspace)
                     showIslandNotice(
@@ -2431,12 +2505,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun refreshWorkspaceFiles(relPath: String = _uiState.value.currentFilePath) {
+    private fun downloadKey(workspace: String, relativePath: String): String = "$workspace|$relativePath"
+
+    fun refreshWorkspaceFiles(
+        relPath: String = _uiState.value.currentFilePath,
+        queryOverride: String? = null,
+        showAllOverride: Boolean? = null,
+    ) {
         val ws = _uiState.value.selectedWorkspace
         if (ws.isBlank()) return
-        viewModelScope.launch {
-            _uiState.update { it.copy(isLoadingFiles = true, currentFilePath = relPath) }
-            client.fetchWorkspaceFiles(ws, relPath).fold(
+        val effectiveQuery = queryOverride ?: _uiState.value.fileSearchQuery
+        val effectiveShowAll = showAllOverride ?: _uiState.value.showIgnoredFiles
+        workspaceFilesJob?.cancel()
+        workspaceFilesJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isLoadingFiles = true,
+                    currentFilePath = relPath,
+                    fileSearchQuery = effectiveQuery,
+                    showIgnoredFiles = effectiveShowAll,
+                )
+            }
+            client.fetchWorkspaceFiles(ws, relPath, effectiveQuery, effectiveShowAll).fold(
                 onSuccess = { res ->
                     _uiState.update { it.copy(fileEntries = res.entries, isLoadingFiles = false) }
                 },
@@ -2447,29 +2537,487 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun openWorkspaceFile(entry: FileEntry) {
+    fun updateFileSearchQuery(query: String) {
+        _uiState.update { it.copy(fileSearchQuery = query) }
+        fileSearchJob?.cancel()
+        fileSearchJob = viewModelScope.launch {
+            delay(240L)
+            refreshWorkspaceFiles(
+                relPath = _uiState.value.currentFilePath,
+                queryOverride = query,
+            )
+        }
+    }
+
+    fun toggleShowIgnoredFiles() {
+        val next = !_uiState.value.showIgnoredFiles
+        refreshWorkspaceFiles(
+            relPath = _uiState.value.currentFilePath,
+            showAllOverride = next,
+        )
+    }
+
+    fun openWorkspaceFileByPath(relativePath: String) {
+        val clean = relativePath.trim().replace('\\', '/')
+        if (clean.isBlank()) return
+        val name = clean.substringAfterLast('/')
+        openWorkspaceFile(
+            FileEntry(
+                name = name,
+                relativePath = clean,
+                isDirectory = false,
+            ),
+        )
+    }
+
+    fun openWorkspaceFile(entry: FileEntry, forceLoadLarge: Boolean = false) {
         if (entry.isDirectory) {
-            refreshWorkspaceFiles(entry.relativePath)
+            fileSearchJob?.cancel()
+            _uiState.update { it.copy(fileSearchQuery = "") }
+            refreshWorkspaceFiles(entry.relativePath, queryOverride = "")
             return
         }
         val ws = _uiState.value.selectedWorkspace
-        viewModelScope.launch {
-            client.fetchWorkspaceFileContent(ws, entry.relativePath).fold(
-                onSuccess = { res -> _uiState.update { it.copy(viewingFile = res) } },
-                onFailure = {
-                    showIslandNotice(
-                        title = "无法打开文件",
-                        subtitle = it.message.orEmpty(),
-                        chipText = "失败",
-                        tone = IslandNoticeTone.ERROR,
+        if (ws.isBlank()) return
+
+        filePreviewJob?.cancel()
+        _uiState.update {
+            it.copy(
+                filePreview = WorkspaceFilePreview(
+                    workspace = ws,
+                    entry = entry,
+                    isLoading = true,
+                    totalBytes = entry.size,
+                ),
+            )
+        }
+
+        filePreviewJob = viewModelScope.launch {
+            val infoRes = client.fetchWorkspaceFileInfo(ws, entry.relativePath)
+            val info = infoRes.getOrElse {
+                // Fallback for older PC bridge that only implements /api/workspace/file
+                val fallback = client.fetchWorkspaceFileContent(ws, entry.relativePath)
+                fallback.fold(
+                    onSuccess = { res ->
+                        _uiState.update { cur ->
+                            cur.copy(
+                                filePreview = cur.filePreview?.copy(
+                                    textContent = res.content,
+                                    truncated = res.truncated,
+                                    isLoading = false,
+                                    totalBytes = res.size,
+                                    error = null,
+                                ),
+                            )
+                        }
+                    },
+                    onFailure = { err ->
+                        _uiState.update { cur ->
+                            cur.copy(
+                                filePreview = cur.filePreview?.copy(
+                                    isLoading = false,
+                                    error = err.message ?: "无法读取文件信息",
+                                ),
+                            )
+                        }
+                    },
+                )
+                return@launch
+            }
+
+            val category = inferFileCategory(info.name, info.category, info.mimeType)
+            _uiState.update { cur ->
+                cur.copy(
+                    filePreview = cur.filePreview?.copy(
+                        info = info,
+                        totalBytes = info.size,
+                    ),
+                )
+            }
+
+            val isTextLike = !info.isBinary && category in setOf("code", "text", "markdown", "json", "csv", "html", "svg")
+            if (isTextLike) {
+                client.fetchWorkspaceFileContent(ws, entry.relativePath).fold(
+                    onSuccess = { res ->
+                        _uiState.update { cur ->
+                            cur.copy(
+                                filePreview = cur.filePreview?.copy(
+                                    info = info,
+                                    textContent = res.content,
+                                    truncated = res.truncated,
+                                    isLoading = false,
+                                    error = null,
+                                ),
+                            )
+                        }
+                    },
+                    onFailure = { err ->
+                        _uiState.update { cur ->
+                            cur.copy(
+                                filePreview = cur.filePreview?.copy(
+                                    isLoading = false,
+                                    error = err.message ?: "无法读取文本内容",
+                                ),
+                            )
+                        }
+                    },
+                )
+                return@launch
+            }
+
+            val isRichBinary = category in setOf("image", "pdf", "audio", "video", "office", "archive", "database")
+            val autoPreviewLimitBytes = 25L * 1024L * 1024L
+
+            if (isRichBinary) {
+                val cacheFile = LocalFileStorage.getPreviewCacheFile(
+                    context = getApplication(),
+                    workspace = ws,
+                    relativePath = entry.relativePath,
+                    modifiedAt = info.modifiedAt,
+                    size = info.size,
+                )
+                if (cacheFile.exists() && (info.size == 0L || cacheFile.length() == info.size)) {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            filePreview = cur.filePreview?.copy(
+                                info = info,
+                                localFilePath = cacheFile.absolutePath,
+                                isLoading = false,
+                                downloadProgress = 1f,
+                                downloadedBytes = info.size,
+                                needsManualLoad = false,
+                                error = null,
+                            ),
+                        )
+                    }
+                    return@launch
+                }
+
+                if (info.size > autoPreviewLimitBytes && !forceLoadLarge) {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            filePreview = cur.filePreview?.copy(
+                                info = info,
+                                isLoading = false,
+                                needsManualLoad = true,
+                                error = null,
+                            ),
+                        )
+                    }
+                    return@launch
+                }
+
+                val tempFile = File(cacheFile.parentFile, "${cacheFile.name}.part")
+                val dlRes = try {
+                    withContext(Dispatchers.IO) {
+                        FileOutputStream(tempFile).use { fos ->
+                            client.downloadWorkspaceFileToStream(
+                                workspace = ws,
+                                relPath = entry.relativePath,
+                                outputStream = fos,
+                                asDownload = false,
+                                onProgress = { downloaded, total ->
+                                    val denom = if (total > 0L) total else info.size
+                                    val prog = if (denom > 0L) (downloaded.toFloat() / denom.toFloat()).coerceIn(0f, 1f) else 0f
+                                    _uiState.update { cur ->
+                                        cur.copy(
+                                            filePreview = cur.filePreview?.copy(
+                                                downloadProgress = prog,
+                                                downloadedBytes = downloaded,
+                                                totalBytes = if (denom > 0L) denom else cur.filePreview.totalBytes,
+                                            ),
+                                        )
+                                    }
+                                },
+                            )
+                        }
+                    }
+                } catch (ce: CancellationException) {
+                    runCatching { tempFile.delete() }
+                    throw ce
+                }
+
+                dlRes.fold(
+                    onSuccess = {
+                        withContext(Dispatchers.IO) {
+                            if (cacheFile.exists()) cacheFile.delete()
+                            if (!tempFile.renameTo(cacheFile)) {
+                                tempFile.copyTo(cacheFile, overwrite = true)
+                                tempFile.delete()
+                            }
+                        }
+                        _uiState.update { cur ->
+                            cur.copy(
+                                filePreview = cur.filePreview?.copy(
+                                    info = info,
+                                    localFilePath = cacheFile.absolutePath,
+                                    isLoading = false,
+                                    downloadProgress = 1f,
+                                    needsManualLoad = false,
+                                    error = null,
+                                ),
+                            )
+                        }
+                    },
+                    onFailure = { err ->
+                        runCatching { tempFile.delete() }
+                        _uiState.update { cur ->
+                            cur.copy(
+                                filePreview = cur.filePreview?.copy(
+                                    isLoading = false,
+                                    error = err.message ?: "拉取预览文件失败",
+                                ),
+                            )
+                        }
+                    },
+                )
+            } else {
+                // Generic binary file: fetch only first 16 KB for fast Hex & Magic Header preview
+                val sampleOut = ByteArrayOutputStream()
+                val range = if (info.size > 0L) "bytes=0-${minOf(info.size - 1L, 16_383L)}" else null
+                val sampleRes = if (info.size > 0L) {
+                    client.downloadWorkspaceFileToStream(
+                        workspace = ws,
+                        relPath = entry.relativePath,
+                        outputStream = sampleOut,
+                        asDownload = false,
+                        rangeHeader = range,
                     )
+                } else {
+                    Result.success(BridgeClient.StreamDownloadResult(0L, 0L, info.mimeType))
+                }
+                sampleRes.fold(
+                    onSuccess = {
+                        _uiState.update { cur ->
+                            cur.copy(
+                                filePreview = cur.filePreview?.copy(
+                                    info = info,
+                                    hexPreviewBytes = sampleOut.toByteArray(),
+                                    isLoading = false,
+                                    error = null,
+                                ),
+                            )
+                        }
+                    },
+                    onFailure = { err ->
+                        _uiState.update { cur ->
+                            cur.copy(
+                                filePreview = cur.filePreview?.copy(
+                                    isLoading = false,
+                                    error = err.message ?: "无法读取二进制预览",
+                                ),
+                            )
+                        }
+                    },
+                )
+            }
+        }
+    }
+
+    fun loadFullTextPreview() {
+        val current = _uiState.value.filePreview ?: return
+        filePreviewJob?.cancel()
+        _uiState.update { it.copy(filePreview = current.copy(isLoading = true, error = null)) }
+        filePreviewJob = viewModelScope.launch {
+            client.fetchWorkspaceFileContent(
+                workspace = current.workspace,
+                relPath = current.entry.relativePath,
+                maxBytes = 2 * 1024 * 1024,
+            ).fold(
+                onSuccess = { res ->
+                    _uiState.update { cur ->
+                        cur.copy(
+                            filePreview = cur.filePreview?.copy(
+                                textContent = res.content,
+                                truncated = res.truncated,
+                                isLoading = false,
+                                error = null,
+                            ),
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update { cur ->
+                        cur.copy(
+                            filePreview = cur.filePreview?.copy(
+                                isLoading = false,
+                                error = err.message ?: "加载完整文本失败",
+                            ),
+                        )
+                    }
                 },
             )
         }
     }
 
+    fun forceLoadLargePreview() {
+        val current = _uiState.value.filePreview ?: return
+        openWorkspaceFile(current.entry, forceLoadLarge = true)
+    }
+
+    fun retryWorkspaceFilePreview() {
+        val current = _uiState.value.filePreview ?: return
+        openWorkspaceFile(current.entry, forceLoadLarge = true)
+    }
+
     fun closeWorkspaceFile() {
-        _uiState.update { it.copy(viewingFile = null) }
+        filePreviewJob?.cancel()
+        filePreviewJob = null
+        _uiState.update { it.copy(filePreview = null) }
+    }
+
+    fun downloadWorkspaceFile(entry: FileEntry) {
+        if (entry.isDirectory) return
+        val ws = _uiState.value.selectedWorkspace
+        if (ws.isBlank()) return
+        val key = downloadKey(ws, entry.relativePath)
+        if (fileDownloadJobs[key]?.isActive == true) {
+            showIslandNotice(
+                title = "正在下载中",
+                subtitle = entry.name,
+                chipText = "下载中",
+                tone = IslandNoticeTone.INFO,
+            )
+            return
+        }
+
+        val initialItem = FileDownloadItem(
+            id = key,
+            workspace = ws,
+            relativePath = entry.relativePath,
+            fileName = entry.name,
+            mimeType = entry.mimeType.ifBlank { "application/octet-stream" },
+            totalBytes = entry.size,
+            downloadedBytes = 0L,
+            status = FileDownloadStatus.DOWNLOADING,
+        )
+        _uiState.update { cur ->
+            cur.copy(
+                fileDownloads = cur.fileDownloads + (key to initialItem),
+                latestDownloadBanner = initialItem,
+            )
+        }
+
+        val job = viewModelScope.launch {
+            try {
+                val result = LocalFileStorage.saveStreamToDeviceDownloads(
+                    context = getApplication(),
+                    fileName = entry.name,
+                    mimeType = entry.mimeType,
+                ) { outputStream ->
+                    client.downloadWorkspaceFileToStream(
+                        workspace = ws,
+                        relPath = entry.relativePath,
+                        outputStream = outputStream,
+                        asDownload = true,
+                        onProgress = { downloaded, total ->
+                            val resolvedTotal = if (total > 0L) total else entry.size
+                            _uiState.update { cur ->
+                                val existing = cur.fileDownloads[key] ?: initialItem
+                                val updated = existing.copy(
+                                    downloadedBytes = downloaded,
+                                    totalBytes = resolvedTotal,
+                                    status = FileDownloadStatus.DOWNLOADING,
+                                )
+                                cur.copy(
+                                    fileDownloads = cur.fileDownloads + (key to updated),
+                                    latestDownloadBanner = if (cur.latestDownloadBanner?.id == key) updated else cur.latestDownloadBanner,
+                                )
+                            }
+                        },
+                    )
+                }
+
+                result.fold(
+                    onSuccess = { saved ->
+                        val completed = initialItem.copy(
+                            mimeType = saved.mimeType,
+                            totalBytes = saved.bytesWritten,
+                            downloadedBytes = saved.bytesWritten,
+                            status = FileDownloadStatus.COMPLETED,
+                            savedUriString = saved.uri.toString(),
+                            savedDisplayPath = saved.displayPath,
+                            error = null,
+                        )
+                        _uiState.update { cur ->
+                            cur.copy(
+                                fileDownloads = cur.fileDownloads + (key to completed),
+                                latestDownloadBanner = completed,
+                            )
+                        }
+                        showIslandNotice(
+                            title = "已下载到手机本地",
+                            subtitle = "${entry.name} (${formatReadableFileSize(saved.bytesWritten)})",
+                            chipText = "已下载",
+                            tone = IslandNoticeTone.SUCCESS,
+                            durationMs = 3400L,
+                        )
+                    },
+                    onFailure = { err ->
+                        if (err is CancellationException) throw err
+                        val failed = initialItem.copy(
+                            status = FileDownloadStatus.FAILED,
+                            error = err.message ?: "下载失败",
+                        )
+                        _uiState.update { cur ->
+                            cur.copy(
+                                fileDownloads = cur.fileDownloads + (key to failed),
+                                latestDownloadBanner = failed,
+                            )
+                        }
+                        showIslandNotice(
+                            title = "文件下载失败",
+                            subtitle = err.message ?: entry.name,
+                            chipText = "失败",
+                            tone = IslandNoticeTone.ERROR,
+                        )
+                    },
+                )
+            } finally {
+                fileDownloadJobs.remove(key)
+            }
+        }
+        fileDownloadJobs[key] = job
+    }
+
+    fun cancelFileDownload(downloadId: String) {
+        fileDownloadJobs.remove(downloadId)?.cancel()
+        _uiState.update { cur ->
+            val existing = cur.fileDownloads[downloadId]
+            val updated = existing?.copy(status = FileDownloadStatus.CANCELLED)
+            cur.copy(
+                fileDownloads = if (updated != null) cur.fileDownloads + (downloadId to updated) else cur.fileDownloads,
+                latestDownloadBanner = if (cur.latestDownloadBanner?.id == downloadId) null else cur.latestDownloadBanner,
+            )
+        }
+    }
+
+    fun dismissDownloadBanner() {
+        _uiState.update { it.copy(latestDownloadBanner = null) }
+    }
+
+    fun openLocalFileUri(uri: Uri, mimeType: String, fileName: String) {
+        val ok = LocalFileStorage.openUriWithSystemApp(getApplication(), uri, mimeType, fileName)
+        if (!ok) {
+            showIslandNotice(
+                title = "未找到可打开的应用",
+                subtitle = "文件已保存，可在系统文件管理器中查看 $fileName",
+                chipText = "提示",
+                tone = IslandNoticeTone.WARNING,
+            )
+        }
+    }
+
+    fun shareLocalFileUri(uri: Uri, mimeType: String, fileName: String) {
+        val ok = LocalFileStorage.shareUri(getApplication(), uri, mimeType, fileName)
+        if (!ok) {
+            showIslandNotice(
+                title = "无法调起分享",
+                subtitle = fileName,
+                chipText = "提示",
+                tone = IslandNoticeTone.WARNING,
+            )
+        }
     }
 
     fun refreshGitOverview() {
@@ -2871,10 +3419,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openSkill(skill: SkillItem) {
+        _uiState.update {
+            it.copy(
+                viewingSkillItem = skill,
+                viewingSkill = null,
+                isLoadingSkillContent = true,
+            )
+        }
         viewModelScope.launch {
             client.fetchSkillContent(skill.name).fold(
-                onSuccess = { res -> _uiState.update { it.copy(viewingSkill = res) } },
+                onSuccess = { res ->
+                    _uiState.update {
+                        if (it.viewingSkillItem?.name == skill.name) {
+                            it.copy(viewingSkill = res, isLoadingSkillContent = false)
+                        } else {
+                            it
+                        }
+                    }
+                },
                 onFailure = {
+                    _uiState.update {
+                        if (it.viewingSkillItem?.name == skill.name) {
+                            it.copy(viewingSkillItem = null, viewingSkill = null, isLoadingSkillContent = false)
+                        } else {
+                            it
+                        }
+                    }
                     showIslandNotice(
                         title = "无法加载 Skill 说明",
                         subtitle = skill.name,
@@ -2887,7 +3457,294 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun closeSkill() {
-        _uiState.update { it.copy(viewingSkill = null) }
+        _uiState.update {
+            it.copy(
+                viewingSkill = null,
+                viewingSkillItem = null,
+                isLoadingSkillContent = false,
+            )
+        }
+    }
+
+    // ---------- App Online Update (GitHub Releases) ----------
+
+    fun checkAppUpdate(userInitiated: Boolean = true) {
+        val currentStatus = _uiState.value.appUpdate.status
+        if (currentStatus == AppUpdateStatus.CHECKING || currentStatus == AppUpdateStatus.DOWNLOADING) {
+            return
+        }
+        appUpdateCheckJob?.cancel()
+        appUpdateCheckJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    appUpdate = it.appUpdate.copy(
+                        status = AppUpdateStatus.CHECKING,
+                        errorMessage = null,
+                    ),
+                )
+            }
+            AppUpdater.checkLatestRelease().fold(
+                onSuccess = { release ->
+                    val now = System.currentTimeMillis()
+                    if (release == null) {
+                        _uiState.update {
+                            it.copy(
+                                appUpdate = it.appUpdate.copy(
+                                    status = AppUpdateStatus.UP_TO_DATE,
+                                    latestRelease = null,
+                                    errorMessage = null,
+                                    lastCheckedAtMs = now,
+                                ),
+                            )
+                        }
+                        if (userInitiated) {
+                            showIslandNotice(
+                                title = "当前已是最新版本",
+                                subtitle = "v${_uiState.value.appUpdate.currentVersion}",
+                                chipText = "最新",
+                                tone = IslandNoticeTone.SUCCESS,
+                            )
+                        }
+                        return@fold
+                    }
+
+                    val hasUpdate = AppUpdater.isNewerVersion(
+                        remoteVersion = release.versionName,
+                        currentVersion = _uiState.value.appUpdate.currentVersion,
+                    )
+                    val existingPath = _uiState.value.appUpdate.downloadedApkPath
+                    val alreadyDownloaded = hasUpdate &&
+                        !existingPath.isNullOrBlank() &&
+                        File(existingPath).exists() &&
+                        _uiState.value.appUpdate.latestRelease?.tagName == release.tagName
+
+                    val nextStatus = when {
+                        alreadyDownloaded -> AppUpdateStatus.READY_TO_INSTALL
+                        hasUpdate -> AppUpdateStatus.UPDATE_AVAILABLE
+                        else -> AppUpdateStatus.UP_TO_DATE
+                    }
+
+                    _uiState.update {
+                        it.copy(
+                            appUpdate = it.appUpdate.copy(
+                                status = nextStatus,
+                                latestRelease = release,
+                                downloadedApkPath = if (alreadyDownloaded) existingPath else null,
+                                errorMessage = null,
+                                lastCheckedAtMs = now,
+                            ),
+                        )
+                    }
+
+                    if (userInitiated) {
+                        if (hasUpdate) {
+                            showIslandNotice(
+                                title = "发现新版本 ${release.tagName}",
+                                subtitle = "可在「关于」页面在线下载更新",
+                                chipText = "有更新",
+                                tone = IslandNoticeTone.MODEL,
+                                durationMs = 3400L,
+                            )
+                        } else {
+                            showIslandNotice(
+                                title = "当前已是最新版本",
+                                subtitle = "v${_uiState.value.appUpdate.currentVersion}",
+                                chipText = "最新",
+                                tone = IslandNoticeTone.SUCCESS,
+                            )
+                        }
+                    }
+                },
+                onFailure = { err ->
+                    val msg = err.message ?: "无法连接 GitHub 检查更新"
+                    _uiState.update {
+                        it.copy(
+                            appUpdate = it.appUpdate.copy(
+                                status = AppUpdateStatus.ERROR,
+                                errorMessage = msg,
+                                lastCheckedAtMs = System.currentTimeMillis(),
+                            ),
+                        )
+                    }
+                    if (userInitiated) {
+                        showIslandNotice(
+                            title = "检查更新失败",
+                            subtitle = msg,
+                            chipText = "失败",
+                            tone = IslandNoticeTone.ERROR,
+                        )
+                    }
+                },
+            )
+        }
+    }
+
+    fun downloadAndInstallUpdate() {
+        val state = _uiState.value.appUpdate
+        val release = state.latestRelease ?: return
+        if (state.status == AppUpdateStatus.DOWNLOADING) return
+
+        // If already downloaded for this release, trigger installer directly
+        if (!state.downloadedApkPath.isNullOrBlank() && File(state.downloadedApkPath).exists()) {
+            installDownloadedUpdate()
+            return
+        }
+
+        if (release.apkDownloadUrl.isNullOrBlank()) {
+            AppUpdater.openExternalUrl(getApplication(), release.htmlUrl)
+            return
+        }
+
+        appUpdateDownloadJob?.cancel()
+        appUpdateDownloadJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    appUpdate = it.appUpdate.copy(
+                        status = AppUpdateStatus.DOWNLOADING,
+                        downloadedBytes = 0L,
+                        totalBytes = release.apkSizeBytes,
+                        errorMessage = null,
+                    ),
+                )
+            }
+            try {
+                val res = AppUpdater.downloadReleaseApk(
+                    context = getApplication(),
+                    release = release,
+                    onProgress = { downloaded, total ->
+                        _uiState.update {
+                            it.copy(
+                                appUpdate = it.appUpdate.copy(
+                                    downloadedBytes = downloaded,
+                                    totalBytes = total,
+                                ),
+                            )
+                        }
+                    },
+                )
+                res.fold(
+                    onSuccess = { file ->
+                        _uiState.update {
+                            it.copy(
+                                appUpdate = it.appUpdate.copy(
+                                    status = AppUpdateStatus.READY_TO_INSTALL,
+                                    downloadedApkPath = file.absolutePath,
+                                    errorMessage = null,
+                                ),
+                            )
+                        }
+                        installDownloadedUpdate()
+                    },
+                    onFailure = { err ->
+                        val msg = err.message ?: "下载安装包失败"
+                        _uiState.update {
+                            it.copy(
+                                appUpdate = it.appUpdate.copy(
+                                    status = AppUpdateStatus.ERROR,
+                                    errorMessage = msg,
+                                ),
+                            )
+                        }
+                        showIslandNotice(
+                            title = "更新下载失败",
+                            subtitle = msg,
+                            chipText = "失败",
+                            tone = IslandNoticeTone.ERROR,
+                        )
+                    },
+                )
+            } catch (_: CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        appUpdate = it.appUpdate.copy(
+                            status = AppUpdateStatus.UPDATE_AVAILABLE,
+                            downloadedBytes = 0L,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelAppUpdateDownload() {
+        appUpdateDownloadJob?.cancel()
+        appUpdateDownloadJob = null
+        _uiState.update {
+            it.copy(
+                appUpdate = it.appUpdate.copy(
+                    status = if (it.appUpdate.latestRelease != null) AppUpdateStatus.UPDATE_AVAILABLE else AppUpdateStatus.IDLE,
+                    downloadedBytes = 0L,
+                ),
+            )
+        }
+    }
+
+    fun installDownloadedUpdate() {
+        val apkPath = _uiState.value.appUpdate.downloadedApkPath ?: return
+        when (AppUpdater.launchApkInstaller(getApplication(), apkPath)) {
+            ApkInstallLaunchResult.LAUNCHED -> {
+                _uiState.update {
+                    it.copy(
+                        appUpdate = it.appUpdate.copy(
+                            status = AppUpdateStatus.READY_TO_INSTALL,
+                            errorMessage = null,
+                        ),
+                    )
+                }
+            }
+            ApkInstallLaunchResult.NEEDS_PERMISSION -> {
+                _uiState.update {
+                    it.copy(
+                        appUpdate = it.appUpdate.copy(
+                            status = AppUpdateStatus.NEEDS_INSTALL_PERMISSION,
+                            errorMessage = null,
+                        ),
+                    )
+                }
+                showIslandNotice(
+                    title = "需要安装未知应用权限",
+                    subtitle = "授权后返回即可直接完成更新安装",
+                    chipText = "需授权",
+                    tone = IslandNoticeTone.WARNING,
+                    durationMs = 3600L,
+                )
+            }
+            ApkInstallLaunchResult.FILE_MISSING -> {
+                _uiState.update {
+                    it.copy(
+                        appUpdate = it.appUpdate.copy(
+                            status = AppUpdateStatus.UPDATE_AVAILABLE,
+                            downloadedApkPath = null,
+                            errorMessage = "安装包缓存已清理，请重新下载",
+                        ),
+                    )
+                }
+            }
+            ApkInstallLaunchResult.FAILED -> {
+                showIslandNotice(
+                    title = "无法调起系统安装器",
+                    subtitle = "请尝试在浏览器打开 GitHub Release 下载安装",
+                    chipText = "提示",
+                    tone = IslandNoticeTone.WARNING,
+                )
+            }
+        }
+    }
+
+    fun openInstallPermissionSettings() {
+        AppUpdater.openInstallPermissionSettings(getApplication())
+    }
+
+    fun refreshInstallPermissionState() {
+        val update = _uiState.value.appUpdate
+        if (update.status == AppUpdateStatus.NEEDS_INSTALL_PERMISSION &&
+            !update.downloadedApkPath.isNullOrBlank() &&
+            AppUpdater.canRequestPackageInstalls(getApplication())
+        ) {
+            _uiState.update {
+                it.copy(appUpdate = it.appUpdate.copy(status = AppUpdateStatus.READY_TO_INSTALL))
+            }
+        }
     }
 
     fun setThemeMode(mode: ThemeMode) {

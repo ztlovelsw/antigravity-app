@@ -6,6 +6,11 @@ import path from 'node:path';
 import type { Readable } from 'node:stream';
 import { promisify } from 'node:util';
 import { readSettings, updateSettings } from './config.js';
+import {
+  decodeTextBuffer,
+  detectFileDescriptor,
+  type FileCategory,
+} from './file-types.js';
 
 const execFileAsync = promisify(execFile);
 const execAsync = promisify(exec);
@@ -22,6 +27,34 @@ export interface FileEntry {
   isDirectory: boolean;
   size: number;
   modifiedAt: string;
+  mimeType?: string;
+  extension?: string;
+  category?: FileCategory;
+}
+
+export interface WorkspaceFileMeta {
+  name: string;
+  path: string;
+  fullPath: string;
+  size: number;
+  modifiedAt: string;
+  mimeType: string;
+  extension: string;
+  category: FileCategory;
+  isBinary: boolean;
+}
+
+export interface WorkspaceFileReadResult {
+  name: string;
+  path: string;
+  content: string;
+  truncated: boolean;
+  size: number;
+  modifiedAt: string;
+  mimeType: string;
+  extension: string;
+  category: FileCategory;
+  isBinary: boolean;
 }
 
 export interface HostDirectoryEntry {
@@ -412,14 +445,18 @@ export function resolveSafePath(workspace: string, relPath = ''): string {
   return targetLexical;
 }
 
-export function listWorkspaceFiles(workspace: string, relPath = ''): FileEntry[] {
+export function listWorkspaceFiles(
+  workspace: string,
+  relPath = '',
+  options: { includeIgnored?: boolean } = {}
+): FileEntry[] {
   const baseReal = fs.realpathSync(path.resolve(workspace));
   const dir = resolveSafePath(baseReal, relPath);
   if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) return [];
 
   const entries: FileEntry[] = [];
   for (const dirent of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (IGNORED_DIRS.has(dirent.name)) continue;
+    if (!options.includeIgnored && IGNORED_DIRS.has(dirent.name)) continue;
     const full = path.join(dir, dirent.name);
     let size = 0;
     let modifiedAt = '';
@@ -437,25 +474,38 @@ export function listWorkspaceFiles(workspace: string, relPath = ''): FileEntry[]
       continue;
     }
     const rel = relPath ? `${relPath.replace(/\\/g, '/')}/${dirent.name}` : dirent.name;
+    const descriptor = isDirectory ? undefined : detectFileDescriptor(dirent.name);
     entries.push({
       name: dirent.name,
       relativePath: rel,
       isDirectory,
       size,
       modifiedAt,
+      ...(descriptor
+        ? {
+            mimeType: descriptor.mimeType,
+            extension: descriptor.extension,
+            category: descriptor.category,
+          }
+        : {}),
     });
   }
   return entries.sort((a, b) => Number(b.isDirectory) - Number(a.isDirectory) || a.name.localeCompare(b.name));
 }
 
-export function searchWorkspaceFiles(workspace: string, query: string, maxResults = 40): FileEntry[] {
+export function searchWorkspaceFiles(
+  workspace: string,
+  query: string,
+  maxResults = 60,
+  options: { includeIgnored?: boolean } = {}
+): FileEntry[] {
   const baseReal = fs.realpathSync(path.resolve(workspace));
   const q = query.trim().toLowerCase();
   const results: FileEntry[] = [];
   const visitedDirs = new Set<string>([normalizePathForCompare(baseReal)]);
 
   const walk = (dir: string, relBase: string, depth: number) => {
-    if (depth > 5 || results.length >= maxResults) return;
+    if (depth > 6 || results.length >= maxResults) return;
     let items: fs.Dirent[];
     try {
       items = fs.readdirSync(dir, { withFileTypes: true });
@@ -464,7 +514,7 @@ export function searchWorkspaceFiles(workspace: string, query: string, maxResult
     }
     for (const d of items) {
       if (results.length >= maxResults) return;
-      if (IGNORED_DIRS.has(d.name)) continue;
+      if (!options.includeIgnored && IGNORED_DIRS.has(d.name)) continue;
       const full = path.join(dir, d.name);
       let realFull: string;
       let st: fs.Stats;
@@ -477,12 +527,21 @@ export function searchWorkspaceFiles(workspace: string, query: string, maxResult
       }
       const rel = relBase ? `${relBase}/${d.name}` : d.name;
       if (!q || rel.toLowerCase().includes(q)) {
+        const isDir = st.isDirectory();
+        const descriptor = isDir ? undefined : detectFileDescriptor(d.name);
         results.push({
           name: d.name,
           relativePath: rel,
-          isDirectory: st.isDirectory(),
+          isDirectory: isDir,
           size: st.size,
           modifiedAt: st.mtime.toISOString(),
+          ...(descriptor
+            ? {
+                mimeType: descriptor.mimeType,
+                extension: descriptor.extension,
+                category: descriptor.category,
+              }
+            : {}),
         });
       }
       if (st.isDirectory()) {
@@ -498,12 +557,11 @@ export function searchWorkspaceFiles(workspace: string, query: string, maxResult
   return results;
 }
 
-export function readWorkspaceFile(
-  workspace: string,
-  relPath: string
-): { path: string; content: string; truncated: boolean; size: number } {
+export function inspectWorkspaceFile(workspace: string, relPath: string): WorkspaceFileMeta {
+  const cleanRel = relPath.trim();
+  if (!cleanRel) throw new Error('File path is required');
   const baseReal = fs.realpathSync(path.resolve(workspace));
-  const target = resolveSafePath(baseReal, relPath);
+  const target = resolveSafePath(baseReal, cleanRel);
   const fd = fs.openSync(target, 'r');
   try {
     // Re-check canonical path after opening to reduce TOCTOU exposure
@@ -513,14 +571,86 @@ export function readWorkspaceFile(
     }
     const stat = fs.fstatSync(fd);
     if (!stat.isFile()) throw new Error('Target is not a file');
-    const maxBytes = 120_000;
-    const buf = Buffer.alloc(Math.min(stat.size, maxBytes));
-    const readBytes = fs.readSync(fd, buf, 0, buf.length, 0);
+
+    const sampleSize = Math.min(stat.size, 8192);
+    const sampleBuf = Buffer.alloc(sampleSize);
+    const readBytes = sampleSize > 0 ? fs.readSync(fd, sampleBuf, 0, sampleSize, 0) : 0;
+    const name = path.basename(realAfterOpen);
+    const descriptor = detectFileDescriptor(name, sampleBuf.subarray(0, readBytes));
+
     return {
-      path: relPath,
-      content: buf.subarray(0, readBytes).toString('utf8'),
-      truncated: stat.size > maxBytes,
+      name,
+      path: cleanRel.replace(/\\/g, '/'),
+      fullPath: realAfterOpen,
       size: stat.size,
+      modifiedAt: stat.mtime.toISOString(),
+      mimeType: descriptor.mimeType,
+      extension: descriptor.extension,
+      category: descriptor.category,
+      isBinary: descriptor.isBinary,
+    };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export function readWorkspaceFile(
+  workspace: string,
+  relPath: string,
+  options: { maxBytes?: number } = {}
+): WorkspaceFileReadResult {
+  const cleanRel = relPath.trim();
+  if (!cleanRel) throw new Error('File path is required');
+  const baseReal = fs.realpathSync(path.resolve(workspace));
+  const target = resolveSafePath(baseReal, cleanRel);
+  const fd = fs.openSync(target, 'r');
+  try {
+    // Re-check canonical path after opening to reduce TOCTOU exposure
+    const realAfterOpen = fs.realpathSync(target);
+    if (!isPathWithinRoot(baseReal, realAfterOpen)) {
+      throw new Error('Symlink path traversal blocked');
+    }
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw new Error('Target is not a file');
+
+    const requestedMax = options.maxBytes ?? 256_000;
+    const maxBytes = Math.max(4096, Math.min(requestedMax, 2 * 1024 * 1024));
+    const sampleLen = Math.min(stat.size, 8192);
+    const sampleBuf = Buffer.alloc(sampleLen);
+    const sampleRead = sampleLen > 0 ? fs.readSync(fd, sampleBuf, 0, sampleLen, 0) : 0;
+    const name = path.basename(realAfterOpen);
+    const descriptor = detectFileDescriptor(name, sampleBuf.subarray(0, sampleRead));
+
+    if (descriptor.isBinary) {
+      return {
+        name,
+        path: cleanRel.replace(/\\/g, '/'),
+        content: '',
+        truncated: false,
+        size: stat.size,
+        modifiedAt: stat.mtime.toISOString(),
+        mimeType: descriptor.mimeType,
+        extension: descriptor.extension,
+        category: descriptor.category,
+        isBinary: true,
+      };
+    }
+
+    const toRead = Math.min(stat.size, maxBytes);
+    const buf = Buffer.alloc(toRead);
+    const readBytes = toRead > 0 ? fs.readSync(fd, buf, 0, toRead, 0) : 0;
+    const truncated = stat.size > maxBytes;
+    return {
+      name,
+      path: cleanRel.replace(/\\/g, '/'),
+      content: decodeTextBuffer(buf.subarray(0, readBytes), truncated),
+      truncated,
+      size: stat.size,
+      modifiedAt: stat.mtime.toISOString(),
+      mimeType: descriptor.mimeType,
+      extension: descriptor.extension,
+      category: descriptor.category,
+      isBinary: false,
     };
   } finally {
     fs.closeSync(fd);

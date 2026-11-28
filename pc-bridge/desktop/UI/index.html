@@ -1,0 +1,1670 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Antigravity Remote — PC Bridge</title>
+<style>
+  :root {
+    --bg: #F6F8FC;
+    --sidebar: #EFF3FA;
+    --card: #FFFFFF;
+    --surface: #F0F4F9;
+    --surface-hover: #E6ECF5;
+    --border: #E0E5EE;
+    --text: #1B1F24;
+    --muted: #5F6773;
+    --primary: #0B57D0;
+    --primary-hover: #0842A0;
+    --primary-soft: #E8F0FE;
+    --green: #137333;
+    --green-soft: #E6F4EA;
+    --warn: #B06000;
+    --warn-soft: #FEF7E0;
+    --err: #B3261E;
+    --err-soft: #FCE8E6;
+    --code-bg: #151921;
+    --code-text: #E5E9F0;
+    --shadow: 0 2px 12px rgba(15, 35, 75, 0.05);
+    --radius: 20px;
+  }
+
+  [data-theme="dark"] {
+    --bg: #111419;
+    --sidebar: #161A22;
+    --card: #1C212B;
+    --surface: #242A36;
+    --surface-hover: #2C3443;
+    --border: #2D3545;
+    --text: #ECEFF4;
+    --muted: #9AA4B5;
+    --primary: #8AB4F8;
+    --primary-hover: #AECBFA;
+    --primary-soft: rgba(138, 180, 248, 0.16);
+    --green: #81C995;
+    --green-soft: rgba(129, 201, 149, 0.16);
+    --warn: #FDD663;
+    --warn-soft: rgba(253, 214, 99, 0.16);
+    --err: #F28B82;
+    --err-soft: rgba(242, 139, 130, 0.16);
+    --code-bg: #0D1016;
+    --code-text: #DDE3EE;
+    --shadow: 0 4px 18px rgba(0, 0, 0, 0.28);
+  }
+
+  * { box-sizing: border-box; user-select: none; }
+  input, textarea, pre, .selectable { user-select: text; }
+
+  html, body {
+    margin: 0;
+    height: 100%;
+    overflow: hidden;
+    font-family: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .app {
+    display: grid;
+    grid-template-columns: 232px 1fr;
+    height: 100vh;
+  }
+
+  /* Sidebar */
+  .sidebar {
+    background: var(--sidebar);
+    border-right: 1px solid var(--border);
+    padding: 20px 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    padding: 6px 10px 16px;
+  }
+
+  .brand-logo {
+    width: 36px;
+    height: 36px;
+    border-radius: 11px;
+    background: linear-gradient(135deg, #0B57D0, #4285F4);
+    display: grid;
+    place-items: center;
+    color: #FFF;
+    flex-shrink: 0;
+    box-shadow: 0 4px 12px rgba(11, 87, 208, 0.28);
+  }
+
+  .brand-title { font-size: 15px; font-weight: 700; letter-spacing: -0.2px; }
+  .brand-sub { font-size: 11px; color: var(--muted); margin-top: 1px; }
+
+  .nav-btn {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    width: 100%;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    padding: 10px 14px;
+    border-radius: 14px;
+    font-size: 13.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background .15s, color .15s;
+    text-align: left;
+  }
+  .nav-btn:hover { background: var(--surface-hover); color: var(--text); }
+  .nav-btn.active { background: var(--primary-soft); color: var(--primary); }
+  .nav-btn svg { width: 18px; height: 18px; flex-shrink: 0; }
+  .nav-badge {
+    margin-left: auto;
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--surface);
+    color: var(--muted);
+    font-weight: 700;
+  }
+  .nav-btn.active .nav-badge { background: var(--card); color: var(--primary); }
+
+  .sidebar-footer {
+    margin-top: auto;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .mini-status {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 10px 12px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--muted);
+    flex-shrink: 0;
+  }
+  .dot.ok { background: #1E8E3E; box-shadow: 0 0 0 4px rgba(30, 142, 62, 0.18); }
+  .dot.warn { background: #F9AB00; box-shadow: 0 0 0 4px rgba(249, 171, 0, 0.2); animation: pulse 1.3s infinite; }
+  .dot.err { background: #D93025; box-shadow: 0 0 0 4px rgba(217, 48, 37, 0.18); }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.45; } }
+
+  .mini-status-text { min-width: 0; }
+  .mini-status-title { font-size: 12.5px; font-weight: 700; }
+  .mini-status-sub { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .footer-actions { display: flex; gap: 6px; }
+  .icon-pill {
+    flex: 1;
+    border: 1px solid var(--border);
+    background: var(--card);
+    color: var(--text);
+    border-radius: 11px;
+    padding: 7px 8px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+  }
+  .icon-pill:hover { background: var(--surface-hover); }
+
+  /* Main Content */
+  .main {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    height: 100vh;
+  }
+
+  .topbar {
+    padding: 16px 26px 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--card);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+  }
+  .topbar-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .topbar h1 { margin: 0; font-size: 18px; font-weight: 700; }
+  .topbar-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+
+  .content {
+    flex: 1;
+    overflow-y: auto;
+    padding: 22px 26px 28px;
+  }
+
+  .page { display: none; animation: fadeIn .16s ease-out; }
+  .page.active { display: block; }
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+
+  /* Cards & Grid */
+  .stats-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 14px;
+    margin-bottom: 18px;
+  }
+  .stat-card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    padding: 15px 16px;
+    box-shadow: var(--shadow);
+  }
+  .stat-label { font-size: 12px; color: var(--muted); font-weight: 600; margin-bottom: 6px; }
+  .stat-value { font-size: 20px; font-weight: 700; letter-spacing: -0.3px; }
+  .stat-sub { font-size: 11.5px; color: var(--muted); margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .two-col {
+    display: grid;
+    grid-template-columns: minmax(330px, 400px) minmax(0, 1fr);
+    gap: 18px;
+    align-items: start;
+  }
+  .stack { display: flex; flex-direction: column; gap: 16px; }
+
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 20px 22px;
+    box-shadow: var(--shadow);
+  }
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .card-title { margin: 0; font-size: 15.5px; font-weight: 700; }
+  .card-sub { margin: 2px 0 0; font-size: 12.5px; color: var(--muted); }
+
+  /* Pills & Buttons */
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 700;
+    padding: 4px 11px;
+  }
+  .pill.ok { background: var(--green-soft); color: var(--green); }
+  .pill.warn { background: var(--warn-soft); color: var(--warn); }
+  .pill.err { background: var(--err-soft); color: var(--err); }
+  .pill.off { background: var(--surface); color: var(--muted); }
+  .pill.primary { background: var(--primary-soft); color: var(--primary); }
+
+  button.btn, button.tonal, button.ghost, button.danger {
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    padding: 8px 16px;
+    transition: all .14s;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-family: inherit;
+  }
+  button.btn { border: 0; background: var(--primary); color: #FFF; }
+  [data-theme="dark"] button.btn { color: #0B192C; }
+  button.btn:hover:not(:disabled) { background: var(--primary-hover); }
+  button.tonal { border: 0; background: var(--primary-soft); color: var(--primary); }
+  button.tonal:hover:not(:disabled) { filter: brightness(0.96); }
+  button.ghost { border: 1px solid var(--border); background: var(--card); color: var(--text); }
+  button.ghost:hover:not(:disabled) { background: var(--surface); }
+  button.danger { border: 0; background: var(--err-soft); color: var(--err); }
+  button.danger:hover:not(:disabled) { filter: brightness(0.95); }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  button.sm { padding: 6px 12px; font-size: 12px; }
+
+  /* Segmented Tabs */
+  .seg {
+    display: flex;
+    gap: 4px;
+    background: var(--surface);
+    padding: 4px;
+    border-radius: 999px;
+    margin-bottom: 16px;
+  }
+  .seg button {
+    flex: 1;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    padding: 7px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+    font-family: inherit;
+    transition: all .15s;
+  }
+  .seg button.active {
+    background: var(--card);
+    color: var(--primary);
+    box-shadow: 0 1px 4px rgba(0,0,0,0.08);
+  }
+
+  /* QR & Code */
+  .qr-wrap {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+  }
+  .qr-frame {
+    background: #FFFFFF;
+    padding: 14px;
+    border-radius: 22px;
+    border: 1px solid var(--border);
+    margin-bottom: 14px;
+    width: 244px;
+    height: 244px;
+    display: grid;
+    place-items: center;
+  }
+  .qr-frame img { width: 214px; height: 214px; display: block; border-radius: 10px; }
+  .qr-placeholder { color: #64748B; font-size: 13px; padding: 16px; line-height: 1.5; }
+
+  .code-card {
+    width: 100%;
+    background: var(--surface);
+    border-radius: 16px;
+    padding: 12px 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+    text-align: left;
+  }
+  .code-label { font-size: 11.5px; color: var(--muted); font-weight: 600; }
+  .code-val {
+    font-family: "Cascadia Mono", Consolas, ui-monospace, monospace;
+    font-size: 27px;
+    font-weight: 800;
+    letter-spacing: 5px;
+    color: var(--primary);
+    margin-top: 2px;
+  }
+  .code-actions { display: flex; gap: 6px; }
+
+  .kv-box {
+    width: 100%;
+    background: var(--surface);
+    border-radius: 14px;
+    padding: 11px 13px;
+    font-size: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    text-align: left;
+  }
+  .kv-row { display: flex; justify-content: space-between; gap: 10px; }
+  .kv-k { color: var(--muted); flex-shrink: 0; }
+  .kv-v { font-family: "Cascadia Mono", Consolas, monospace; font-weight: 600; text-align: right; word-break: break-all; }
+
+  /* URL Bar */
+  .url-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 13px;
+    padding: 9px 12px;
+    margin: 8px 0;
+  }
+  .url-text {
+    flex: 1;
+    font-family: "Cascadia Mono", Consolas, monospace;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--primary);
+    word-break: break-all;
+  }
+
+  .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+
+  /* Form controls */
+  .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .field { display: flex; flex-direction: column; gap: 5px; margin-top: 10px; }
+  .field.full { grid-column: 1 / -1; }
+  .field label { font-size: 12px; font-weight: 700; color: var(--muted); }
+  input[type="text"], input[type="password"], input[type="number"], select {
+    width: 100%;
+    padding: 9px 12px;
+    border-radius: 12px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    font-size: 13px;
+    font-family: inherit;
+    outline: none;
+  }
+  input:focus, select:focus { border-color: var(--primary); }
+
+  /* Switch */
+  .switch-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 12px 0;
+    border-top: 1px solid var(--border);
+  }
+  .switch-row:first-of-type { border-top: 0; padding-top: 4px; }
+  .switch-title { font-size: 13.5px; font-weight: 600; }
+  .switch-desc { font-size: 12px; color: var(--muted); margin-top: 2px; }
+
+  .switch {
+    position: relative;
+    width: 44px;
+    height: 24px;
+    flex-shrink: 0;
+  }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider {
+    position: absolute;
+    inset: 0;
+    border-radius: 999px;
+    background: var(--border);
+    cursor: pointer;
+    transition: background .18s;
+  }
+  .slider::before {
+    content: "";
+    position: absolute;
+    width: 18px;
+    height: 18px;
+    left: 3px;
+    top: 3px;
+    border-radius: 50%;
+    background: #FFF;
+    transition: transform .18s;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.22);
+  }
+  .switch input:checked + .slider { background: var(--primary); }
+  .switch input:checked + .slider::before { transform: translateX(20px); }
+
+  /* Lists & Tables */
+  .list-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 11px 13px;
+    background: var(--surface);
+    border-radius: 14px;
+    margin-top: 8px;
+  }
+  .peer-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+    gap: 10px;
+    margin-top: 10px;
+  }
+  .peer-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 11px 13px;
+  }
+  .peer-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 13px; font-weight: 700; }
+  .peer-meta { font-size: 11.5px; color: var(--muted); margin-top: 4px; font-family: "Cascadia Mono", Consolas, monospace; }
+
+  /* Logs */
+  .log-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+  .log-toolbar input { max-width: 240px; }
+  .log-toolbar select { width: auto; min-width: 120px; }
+
+  .log-box {
+    background: var(--code-bg);
+    color: var(--code-text);
+    border-radius: 16px;
+    padding: 12px 14px;
+    height: calc(100vh - 230px);
+    min-height: 300px;
+    overflow-y: auto;
+    font-family: "Cascadia Mono", Consolas, ui-monospace, monospace;
+    font-size: 12px;
+    line-height: 1.55;
+  }
+  .log-line { display: flex; gap: 8px; padding: 1.5px 0; word-break: break-all; }
+  .log-time { color: #7C8798; flex-shrink: 0; }
+  .log-src {
+    flex-shrink: 0;
+    font-weight: 700;
+    padding: 0 6px;
+    border-radius: 5px;
+    font-size: 11px;
+    background: rgba(255,255,255,0.08);
+    color: #9EC5FE;
+  }
+  .log-src.cloudflared { color: #F9AB00; }
+  .log-src.audit { color: #A78BFA; }
+  .log-src.system { color: #81C995; }
+  .log-src.build { color: #67E8F9; }
+  .log-line.error .log-msg { color: #F28B82; }
+  .log-line.warn .log-msg { color: #FDD663; }
+
+  .cf-logs-pre {
+    margin: 10px 0 0;
+    padding: 12px;
+    background: var(--code-bg);
+    color: var(--code-text);
+    border-radius: 13px;
+    font-family: "Cascadia Mono", Consolas, monospace;
+    font-size: 11.5px;
+    line-height: 1.48;
+    max-height: 190px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+
+  .banner-err {
+    background: var(--err-soft);
+    color: var(--err);
+    border-radius: 14px;
+    padding: 11px 14px;
+    font-size: 13px;
+    font-weight: 600;
+    margin-bottom: 16px;
+    display: none;
+  }
+  .banner-warn {
+    background: var(--warn-soft);
+    color: var(--warn);
+    border-radius: 14px;
+    padding: 12px 14px;
+    font-size: 13px;
+    margin-bottom: 14px;
+    display: none;
+  }
+
+  .toast {
+    position: fixed;
+    right: 22px;
+    bottom: 22px;
+    background: #1F2937;
+    color: #FFF;
+    padding: 10px 16px;
+    border-radius: 12px;
+    font-size: 13px;
+    font-weight: 600;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.24);
+    opacity: 0;
+    transform: translateY(8px);
+    pointer-events: none;
+    transition: all .2s;
+    z-index: 999;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+
+  .hint { font-size: 12px; color: var(--muted); line-height: 1.5; }
+  .empty { font-size: 13px; color: var(--muted); padding: 14px 0; text-align: center; }
+
+  @media (max-width: 960px) {
+    .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .two-col { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- Sidebar -->
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-logo">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M5 18L12 5l7 13" />
+          <path d="M7.5 14.5c2.8-1.8 6.2-1.8 9 0" stroke="#C2E7FF" />
+          <circle cx="17.5" cy="6.5" r="2" fill="#81F4B9" stroke="none" />
+        </svg>
+      </div>
+      <div>
+        <div class="brand-title">Antigravity</div>
+        <div class="brand-sub">PC Bridge 控制台</div>
+      </div>
+    </div>
+
+    <button class="nav-btn active" data-page="overview">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+      配对与总览
+    </button>
+    <button class="nav-btn" data-page="network">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4.5 16.5A4.5 4.5 0 0 1 7 8.2a6 6 0 0 1 11.4 1.8A3.5 3.5 0 0 1 18.5 17H6"/><path d="M12 12v9"/><path d="M9 18l3 3 3-3"/></svg>
+      隧道与网络
+      <span class="nav-badge" id="navCfBadge">关</span>
+    </button>
+    <button class="nav-btn" data-page="security">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3z"/></svg>
+      安全与设备
+      <span class="nav-badge" id="navDevBadge">0</span>
+    </button>
+    <button class="nav-btn" data-page="logs">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+      实时日志
+    </button>
+    <button class="nav-btn" data-page="settings">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
+      应用设置
+    </button>
+
+    <div class="sidebar-footer">
+      <div class="mini-status">
+        <span class="dot" id="sideDot"></span>
+        <div class="mini-status-text">
+          <div class="mini-status-title" id="sideStatus">未启动</div>
+          <div class="mini-status-sub" id="sideSub">端口 18765</div>
+        </div>
+      </div>
+      <div class="footer-actions">
+        <button class="icon-pill" id="btnHideTray" title="最小化到系统托盘">托盘</button>
+        <button class="icon-pill" id="btnThemeToggle" title="切换浅色 / 深色主题">主题</button>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Main -->
+  <div class="main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <h1 id="pageTitle">配对与总览</h1>
+        <span class="pill off" id="topStatusPill">已停止</span>
+      </div>
+      <div class="topbar-actions">
+        <button class="ghost sm" id="btnOpenPairPage" title="在默认浏览器中打开 /pair 页面">浏览器打开 /pair</button>
+        <button class="btn sm" id="btnStartBridge">启动服务</button>
+        <button class="tonal sm" id="btnRestartBridge" style="display:none;">重启</button>
+        <button class="danger sm" id="btnStopBridge" style="display:none;">停止服务</button>
+      </div>
+    </header>
+
+    <main class="content">
+      <div class="banner-err" id="globalErrorBanner"></div>
+
+      <!-- Page 1: Overview & Pairing -->
+      <section class="page active" id="page-overview">
+        <div class="stats-grid">
+          <div class="stat-card">
+            <div class="stat-label">Bridge 运行时长</div>
+            <div class="stat-value" id="statUptime">--</div>
+            <div class="stat-sub" id="statBind">端口 18765</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">在线连接 / 活跃任务</div>
+            <div class="stat-value" id="statClients">0 / 0</div>
+            <div class="stat-sub" id="statHost">等待服务启动</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Tailscale 内网</div>
+            <div class="stat-value" id="statTs">未检测</div>
+            <div class="stat-sub" id="statTsSub">P2P 加密内网</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Cloudflared 隧道</div>
+            <div class="stat-value" id="statCf">未开启</div>
+            <div class="stat-sub" id="statCfSub">公网 HTTPS/WSS 通道</div>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <!-- QR Pairing Card -->
+          <div class="card qr-wrap">
+            <div class="card-head" style="width:100%;">
+              <div style="text-align:left;">
+                <h2 class="card-title">手机扫码配对</h2>
+                <p class="card-sub">扫码自动签发独立可吊销设备凭据</p>
+              </div>
+              <span class="pill primary" id="heroRoutePill">双通道</span>
+            </div>
+
+            <div class="seg" id="qrTabs" style="width:100%;">
+              <button data-ch="auto" class="active">自动/双通道</button>
+              <button data-ch="cloudflared">Cloudflared</button>
+              <button data-ch="tailscale">Tailscale</button>
+            </div>
+
+            <div class="qr-frame">
+              <img id="qrImg" alt="Pairing QR" style="display:none;" />
+              <div id="qrPlaceholder" class="qr-placeholder">启动 PC Bridge 后将在此实时生成配对二维码</div>
+            </div>
+
+            <div class="code-card">
+              <div>
+                <div class="code-label" id="codeLabel">6 位一次性配对码</div>
+                <div class="code-val selectable" id="pairCode">------</div>
+              </div>
+              <div class="code-actions">
+                <button class="ghost sm" id="btnCopyCode">复制</button>
+                <button class="tonal sm" id="btnRefreshCode">刷新</button>
+              </div>
+            </div>
+
+            <div class="kv-box" id="pairKvBox">
+              <div class="kv-row"><span class="kv-k">主机名称</span><span class="kv-v selectable" id="kvHost">-</span></div>
+              <div class="kv-row"><span class="kv-k">Tailscale 地址</span><span class="kv-v selectable" id="kvTs">-</span></div>
+              <div class="kv-row"><span class="kv-k">Cloudflared 地址</span><span class="kv-v selectable" id="kvCf">-</span></div>
+              <div class="kv-row"><span class="kv-k">二维码路由</span><span class="kv-v" id="kvRoute">-</span></div>
+            </div>
+          </div>
+
+          <!-- Quick Controls Column -->
+          <div class="stack">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2 class="card-title">Cloudflared 隧道快捷控制</h2>
+                  <p class="card-sub">无公网 IP 也能在手机端随时安全访问电脑</p>
+                </div>
+                <span class="pill off" id="ovCfPill">未开启</span>
+              </div>
+
+              <div class="url-bar">
+                <span class="url-text selectable" id="ovCfUrl">尚未开启隧道</span>
+                <button class="ghost sm" id="btnOvCopyUrl" style="display:none;">复制</button>
+              </div>
+              <div class="hint" id="ovCfHint">启动 Bridge 后可一键开启 Quick Tunnel 或固定域名隧道。</div>
+
+              <div class="row">
+                <button class="btn sm" id="btnOvCfStart">开启隧道</button>
+                <button class="danger sm" id="btnOvCfStop" style="display:none;">停止隧道</button>
+                <button class="ghost sm" id="btnGoNetwork">高级隧道配置</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2 class="card-title">安全策略与已配对设备</h2>
+                  <p class="card-sub">实时控制手机端可执行的高危权限</p>
+                </div>
+                <button class="ghost sm" id="btnGoSecurity">详细管理</button>
+              </div>
+
+              <div class="switch-row">
+                <div>
+                  <div class="switch-title">允许手机端执行终端命令</div>
+                  <div class="switch-desc">默认关闭；开启后允许在受信任工作区运行快捷命令</div>
+                </div>
+                <label class="switch"><input type="checkbox" id="ovSecTerminal" /><span class="slider"></span></label>
+              </div>
+              <div class="switch-row">
+                <div>
+                  <div class="switch-title">允许跳过 AGY 权限检查</div>
+                  <div class="switch-desc">允许手机端附带 --dangerously-skip-permissions</div>
+                </div>
+                <label class="switch"><input type="checkbox" id="ovSecSkip" /><span class="slider"></span></label>
+              </div>
+              <div class="switch-row">
+                <div>
+                  <div class="switch-title">允许浏览宿主机目录</div>
+                  <div class="switch-desc">允许手机端浏览目录以新增受信任工作区</div>
+                </div>
+                <label class="switch"><input type="checkbox" id="ovSecBrowse" /><span class="slider"></span></label>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2 class="card-title">本机绑定与诊断信息</h2>
+                  <p class="card-sub">Node 运行时与监听端点</p>
+                </div>
+                <button class="ghost sm" id="btnGoLogs">查看日志</button>
+              </div>
+              <div class="kv-box">
+                <div class="kv-row"><span class="kv-k">监听地址</span><span class="kv-v selectable" id="kvBound">-</span></div>
+                <div class="kv-row"><span class="kv-k">已配对设备</span><span class="kv-v" id="kvDevices">0 台</span></div>
+                <div class="kv-row"><span class="kv-k">进程 PID</span><span class="kv-v" id="kvPid">-</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Page 2: Network & Tunnel -->
+      <section class="page" id="page-network">
+        <div class="stack">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">Cloudflared 隧道通道</h2>
+                <p class="card-sub" id="netCfVersion">支持 Quick Tunnel / Named Token / 外部隧道</p>
+              </div>
+              <span class="pill off" id="netCfPill">未开启</span>
+            </div>
+
+            <div class="banner-warn" id="cfInstallBanner">
+              <div style="font-weight:700;margin-bottom:4px;">未检测到 cloudflared 客户端</div>
+              <div>可点击下方按钮自动下载官方校验版到 ~/.antigravity-remote/bin，或运行 winget install Cloudflare.cloudflared。</div>
+              <div class="row">
+                <button class="btn sm" id="btnCfInstall">一键下载安装 cloudflared</button>
+              </div>
+            </div>
+
+            <div class="url-bar">
+              <span class="url-text selectable" id="netCfUrl">尚未开启隧道</span>
+              <button class="ghost sm" id="btnNetCopyUrl" style="display:none;">复制地址</button>
+            </div>
+            <div class="hint" id="netCfHint"></div>
+
+            <div class="row">
+              <button class="btn" id="btnNetCfStart">开启隧道</button>
+              <button class="danger" id="btnNetCfStop" style="display:none;">停止隧道</button>
+            </div>
+
+            <div class="form-grid" style="margin-top:14px;">
+              <div class="field">
+                <label>隧道模式</label>
+                <select id="cfMode">
+                  <option value="quick">Quick Tunnel (免配置 *.trycloudflare.com)</option>
+                  <option value="token">Named Tunnel (Cloudflare Token 固定域名)</option>
+                  <option value="external">外部已运行隧道 (手动指定公网 URL)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>传输协议</label>
+                <select id="cfProtocol">
+                  <option value="auto">auto (自动协商，QUIC 失败自动降级 HTTP/2)</option>
+                  <option value="http2">http2 (TCP 443，校园网/公司防火墙推荐)</option>
+                  <option value="quic">quic (UDP 7844，低延迟)</option>
+                </select>
+              </div>
+              <div class="field full" id="cfTokenWrap" style="display:none;">
+                <label>Cloudflare Tunnel Token</label>
+                <input type="password" id="cfToken" placeholder="粘贴 Cloudflare Zero Trust Tunnel Token（留空保持已保存）" />
+              </div>
+              <div class="field full" id="cfCustomUrlWrap" style="display:none;">
+                <label>固定公网域名 URL</label>
+                <input type="text" id="cfCustomUrl" placeholder="https://agy.yourdomain.com" />
+              </div>
+            </div>
+
+            <div class="row">
+              <button class="tonal" id="btnCfSaveConfig">保存隧道配置</button>
+            </div>
+
+            <details style="margin-top:14px;">
+              <summary class="hint" style="cursor:pointer;font-weight:700;">展开 Cloudflared 最近运行日志</summary>
+              <pre class="cf-logs-pre" id="cfLogsPre">(暂无日志)</pre>
+            </details>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">Tailscale 加密内网节点</h2>
+                <p class="card-sub" id="netTsSummary">正在检测 Tailscale 状态...</p>
+              </div>
+              <span class="pill off" id="netTsPill">未连接</span>
+            </div>
+            <div id="tsPeersContainer" class="peer-grid"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Page 3: Security & Devices -->
+      <section class="page" id="page-security">
+        <div class="stack">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">PC 端最小权限策略</h2>
+                <p class="card-sub">所有修改立即生效并写入 ~/.antigravity-remote/bridge-security.json</p>
+              </div>
+            </div>
+            <div class="switch-row">
+              <div>
+                <div class="switch-title">允许手机端执行终端命令 (allowTerminal)</div>
+                <div class="switch-desc">允许已配对设备在受信任工作区执行快捷终端命令</div>
+              </div>
+              <label class="switch"><input type="checkbox" id="secTerminal" /><span class="slider"></span></label>
+            </div>
+            <div class="switch-row">
+              <div>
+                <div class="switch-title">允许跳过 AGY 权限检查 (allowSkipPermissions)</div>
+                <div class="switch-desc">允许手机端请求 --dangerously-skip-permissions 无人值守执行</div>
+              </div>
+              <label class="switch"><input type="checkbox" id="secSkip" /><span class="slider"></span></label>
+            </div>
+            <div class="switch-row">
+              <div>
+                <div class="switch-title">允许浏览宿主机目录 (allowHostBrowse)</div>
+                <div class="switch-desc">允许手机端浏览电脑文件夹以添加受信任工作区</div>
+              </div>
+              <label class="switch"><input type="checkbox" id="secBrowse" /><span class="slider"></span></label>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">已配对移动设备</h2>
+                <p class="card-sub">每台设备使用独立 SHA-256 哈希令牌，可随时单独吊销</p>
+              </div>
+              <button class="ghost sm" id="btnRefreshDevices">刷新</button>
+            </div>
+            <div id="devicesList"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">近期安全审计记录</h2>
+                <p class="card-sub">记录设备配对、权限变更、吊销与受控操作</p>
+              </div>
+            </div>
+            <div id="auditList"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Page 4: Live Logs -->
+      <section class="page" id="page-logs">
+        <div class="card">
+          <div class="log-toolbar">
+            <input type="text" id="logSearch" placeholder="搜索日志关键词..." />
+            <select id="logFilter">
+              <option value="all">全部来源</option>
+              <option value="bridge">Bridge</option>
+              <option value="cloudflared">Cloudflared</option>
+              <option value="audit">安全审计</option>
+              <option value="system">桌面宿主</option>
+              <option value="error">仅错误/警告</option>
+            </select>
+            <label class="hint" style="display:inline-flex;align-items:center;gap:6px;margin-left:auto;">
+              <input type="checkbox" id="logAutoScroll" checked /> 自动滚动
+            </label>
+            <button class="ghost sm" id="btnCopyLogs">复制全部</button>
+            <button class="danger sm" id="btnClearLogs">清空日志</button>
+          </div>
+          <div class="log-box selectable" id="logBox"></div>
+        </div>
+      </section>
+
+      <!-- Page 5: Settings -->
+      <section class="page" id="page-settings">
+        <div class="stack">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">启动与界面偏好</h2>
+                <p class="card-sub">修改端口或路径后重启 Bridge 生效</p>
+              </div>
+            </div>
+
+            <div class="form-grid">
+              <div class="field">
+                <label>本地监听端口 (1024 - 65535)</label>
+                <input type="number" id="setPort" min="1024" max="65535" value="18765" />
+              </div>
+              <div class="field">
+                <label>界面外观主题</label>
+                <select id="setTheme">
+                  <option value="system">跟随 Windows 系统</option>
+                  <option value="light">浅色模式</option>
+                  <option value="dark">深色模式</option>
+                </select>
+              </div>
+              <div class="field full">
+                <label>pc-bridge 目录（留空自动识别）</label>
+                <div style="display:flex;gap:8px;">
+                  <input type="text" id="setBridgeDir" placeholder="自动查找当前目录或上级目录中的 pc-bridge" />
+                  <button class="ghost sm" id="btnBrowseBridge">浏览...</button>
+                </div>
+                <div class="hint" id="setDetectedPaths"></div>
+              </div>
+            </div>
+
+            <div style="margin-top:12px;">
+              <div class="switch-row">
+                <div>
+                  <div class="switch-title">打开控制台时自动启动 PC Bridge</div>
+                  <div class="switch-desc">推荐开启，双击 exe 即可直接扫码配对</div>
+                </div>
+                <label class="switch"><input type="checkbox" id="setAutoStart" /><span class="slider"></span></label>
+              </div>
+              <div class="switch-row">
+                <div>
+                  <div class="switch-title">启动 Bridge 时自动开启 Cloudflared 隧道</div>
+                  <div class="switch-desc">等同于传入 --cloudflared 参数</div>
+                </div>
+                <label class="switch"><input type="checkbox" id="setAutoCf" /><span class="slider"></span></label>
+              </div>
+              <div class="switch-row">
+                <div>
+                  <div class="switch-title">关闭窗口时最小化到系统托盘</div>
+                  <div class="switch-desc">保持后台服务运行，右键托盘图标可完全退出</div>
+                </div>
+                <label class="switch"><input type="checkbox" id="setMinTray" /><span class="slider"></span></label>
+              </div>
+              <div class="switch-row">
+                <div>
+                  <div class="switch-title">随 Windows 开机自启（最小化到托盘）</div>
+                  <div class="switch-desc">写入当前用户注册表启动项</div>
+                </div>
+                <label class="switch"><input type="checkbox" id="setWinStartup" /><span class="slider"></span></label>
+              </div>
+            </div>
+
+            <div class="row">
+              <button class="btn" id="btnSaveSettings">保存设置</button>
+              <button class="tonal" id="btnRebuildBridge">重新编译并重启 Bridge</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">快捷工具与目录</h2>
+                <p class="card-sub">排查问题或管理凭据文件</p>
+              </div>
+            </div>
+            <div class="row" style="margin-top:0;">
+              <button class="ghost" id="btnOpenStateDir">打开配置数据目录 (~/.antigravity-remote)</button>
+              <button class="ghost" id="btnSettingsOpenPair">在浏览器打开 /pair</button>
+              <button class="danger" id="btnExitApp">退出程序并停止服务</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const pendingRpc = new Map();
+let rpcSeq = 0;
+let hostSnap = null;
+let allLogs = [];
+let currentPage = 'overview';
+let currentQrChannel = 'auto';
+let settingsDirty = false;
+let resolvedDark = false;
+
+const pageTitles = {
+  overview: '配对与总览',
+  network: '隧道与网络',
+  security: '安全与设备',
+  logs: '实时日志',
+  settings: '应用设置'
+};
+
+function rpc(method, params) {
+  return new Promise((resolve, reject) => {
+    const id = 'r' + (++rpcSeq);
+    pendingRpc.set(id, { resolve, reject });
+    window.chrome.webview.postMessage({ id, method, params: params ?? {} });
+  });
+}
+
+window.chrome.webview.addEventListener('message', (ev) => {
+  const msg = ev.data;
+  if (!msg) return;
+  if (msg.kind === 'response') {
+    const p = pendingRpc.get(msg.id);
+    if (!p) return;
+    pendingRpc.delete(msg.id);
+    if (msg.ok) p.resolve(msg.data);
+    else p.reject(new Error(msg.error || '操作失败'));
+    return;
+  }
+  if (msg.kind === 'event') {
+    if (msg.type === 'hostSnapshot') {
+      hostSnap = msg.payload;
+      renderAll();
+    } else if (msg.type === 'log') {
+      allLogs.push(msg.payload);
+      if (allLogs.length > 1000) allLogs.shift();
+      appendLogDom(msg.payload);
+    } else if (msg.type === 'logsCleared') {
+      allLogs = [];
+      renderLogs();
+    }
+  }
+});
+
+let toastTimer = null;
+function showToast(text) {
+  const el = document.getElementById('toast');
+  el.textContent = text;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+}
+
+function escapeHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+}
+
+function formatDuration(sec) {
+  if (typeof sec !== 'number' || sec < 0) return '--';
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+function formatTime(iso) {
+  if (!iso) return '尚未使用';
+  try {
+    return new Date(iso).toLocaleString('zh-CN', { hour12: false });
+  } catch { return iso; }
+}
+
+function cfStateMeta(cf) {
+  if (!cf) return ['off', '未开启'];
+  switch (cf.state) {
+    case 'connected': return ['ok', `已连接 · ${cf.connections || 1} 路边缘`];
+    case 'external': return ['ok', '外部隧道'];
+    case 'connecting': return ['warn', '边缘握手中...'];
+    case 'starting': return ['warn', '正在启动...'];
+    case 'error': return ['err', '隧道异常'];
+    case 'unavailable': return ['err', '未安装'];
+    default: return ['off', '未开启'];
+  }
+}
+
+function hostStatusMeta(status) {
+  switch (status) {
+    case 'running': return ['ok', '运行中'];
+    case 'starting': return ['warn', '启动中...'];
+    case 'building': return ['warn', '编译中...'];
+    case 'stopping': return ['warn', '停止中...'];
+    case 'error': return ['err', '运行异常'];
+    default: return ['off', '已停止'];
+  }
+}
+
+function switchPage(page) {
+  currentPage = page;
+  document.getElementById('pageTitle').textContent = pageTitles[page] || '控制台';
+  document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.page === page));
+  document.querySelectorAll('.page').forEach(p => p.classList.toggle('active', p.id === 'page-' + page));
+  if (page === 'logs') renderLogs();
+}
+
+function applyThemeAttr(isDark) {
+  resolvedDark = Boolean(isDark);
+  document.documentElement.setAttribute('data-theme', resolvedDark ? 'dark' : 'light');
+}
+
+function renderAll() {
+  if (!hostSnap) return;
+  const st = hostSnap.status;
+  const b = hostSnap.bridgeState || null;
+  const cf = b?.cloudflared || null;
+  const ts = b?.tailscale || null;
+  const sec = b?.security || null;
+  const running = st === 'running';
+  const busy = st === 'starting' || st === 'building' || st === 'stopping';
+
+  // Status indicators
+  const [cls, label] = hostStatusMeta(st);
+  const topPill = document.getElementById('topStatusPill');
+  topPill.className = 'pill ' + cls;
+  topPill.textContent = label;
+
+  const sideDot = document.getElementById('sideDot');
+  sideDot.className = 'dot ' + (cls === 'off' ? '' : cls);
+  document.getElementById('sideStatus').textContent = label;
+  document.getElementById('sideSub').textContent = `端口 ${hostSnap.port}` + (hostSnap.pid ? ` · PID ${hostSnap.pid}` : '');
+
+  // Topbar buttons
+  document.getElementById('btnStartBridge').style.display = (st === 'stopped' || st === 'error') ? 'inline-flex' : 'none';
+  document.getElementById('btnStartBridge').disabled = busy;
+  document.getElementById('btnRestartBridge').style.display = running ? 'inline-flex' : 'none';
+  document.getElementById('btnStopBridge').style.display = (running || st === 'starting') ? 'inline-flex' : 'none';
+  document.getElementById('btnOpenPairPage').disabled = !running;
+
+  // Error banner
+  const errBanner = document.getElementById('globalErrorBanner');
+  if (hostSnap.lastError) {
+    errBanner.style.display = 'block';
+    errBanner.textContent = hostSnap.lastError;
+  } else {
+    errBanner.style.display = 'none';
+  }
+
+  // Nav badges
+  const devices = Array.isArray(b?.devices) ? b.devices : [];
+  document.getElementById('navDevBadge').textContent = String(devices.length);
+  const cfOn = cf && (cf.state === 'connected' || cf.state === 'external');
+  document.getElementById('navCfBadge').textContent = cfOn ? '开' : '关';
+
+  // Stats
+  document.getElementById('statUptime').textContent = running ? formatDuration(b?.uptimeSec) : '--';
+  document.getElementById('statBind').textContent = b?.boundAddresses?.length ? b.boundAddresses.join(', ') : `端口 ${hostSnap.port}`;
+  document.getElementById('statClients').textContent = running ? `${b?.connectedClientsCount ?? 0} / ${b?.activeRunsCount ?? 0}` : '0 / 0';
+  document.getElementById('statHost').textContent = b?.hostName ? `主机: ${b.hostName}` : '等待服务启动';
+
+  document.getElementById('statTs').textContent = ts?.available ? '在线' : (running ? '未连接' : '--');
+  document.getElementById('statTsSub').textContent = ts?.selfIp ? `${ts.selfIp}:${hostSnap.port}` : '未检测到 Tailscale 网卡';
+
+  const [cfCls, cfLabel] = cfStateMeta(cf);
+  document.getElementById('statCf').textContent = running ? (cf?.publicUrl ? '已连接' : cfLabel) : '--';
+  document.getElementById('statCfSub').textContent = cf?.publicUrl || (cf?.installed ? '未开启隧道' : '未安装 cloudflared');
+
+  // Pairing card
+  currentQrChannel = hostSnap.settings?.qrChannel || currentQrChannel;
+  document.querySelectorAll('#qrTabs button').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.ch === currentQrChannel);
+  });
+
+  const qrImg = document.getElementById('qrImg');
+  const qrPlaceholder = document.getElementById('qrPlaceholder');
+  if (running && b?.qrDataUrl) {
+    qrImg.src = b.qrDataUrl;
+    qrImg.style.display = 'block';
+    qrPlaceholder.style.display = 'none';
+  } else {
+    qrImg.style.display = 'none';
+    qrPlaceholder.style.display = 'block';
+    qrPlaceholder.textContent = busy ? 'PC Bridge 正在启动中，请稍候...' : '启动 PC Bridge 后将在此实时生成配对二维码';
+  }
+
+  document.getElementById('pairCode').textContent = b?.pairing?.code || '------';
+  document.getElementById('codeLabel').textContent = b?.pairing
+    ? `6 位一次性配对码（约 ${b.pairing.expiresInMinutes} 分钟有效）`
+    : '6 位一次性配对码';
+  document.getElementById('btnCopyCode').disabled = !b?.pairing?.code;
+  document.getElementById('btnRefreshCode').disabled = !running;
+
+  const qrCh = b?.qrPayload?.channel || 'auto';
+  document.getElementById('heroRoutePill').textContent = !running ? '未连接'
+    : (qrCh === 'cloudflared' ? 'Cloudflared' : (b?.qrPayload?.tunnelUrl ? '双通道优选' : 'Tailscale'));
+
+  document.getElementById('kvHost').textContent = b?.hostName || '-';
+  document.getElementById('kvTs').textContent = ts?.selfIp ? `${ts.selfIp}:${hostSnap.port}` : '未检测到';
+  document.getElementById('kvCf').textContent = cf?.publicUrl || '未开启';
+  document.getElementById('kvRoute').textContent = b?.qrPayload
+    ? (b.qrPayload.tunnelUrl ? (qrCh === 'auto' ? '内网优先 + 公网回退' : qrCh) : `${b.qrPayload.host}:${b.qrPayload.port}`)
+    : '-';
+  document.getElementById('kvBound').textContent = b?.boundAddresses?.join('  |  ') || '-';
+  document.getElementById('kvDevices').textContent = `${devices.length} 台` + (b?.hasLegacyToken ? ' (+旧令牌)' : '');
+  document.getElementById('kvPid').textContent = hostSnap.pid ? String(hostSnap.pid) : '-';
+
+  // Overview + Network Cloudflared
+  for (const id of ['ovCfPill', 'netCfPill']) {
+    const el = document.getElementById(id);
+    el.className = 'pill ' + cfCls;
+    el.textContent = cfLabel;
+  }
+
+  const cfUrlDisplay = cf?.publicUrl || (cf?.running ? '正在向 Cloudflare 申请公网地址...' : '尚未开启隧道');
+  document.getElementById('ovCfUrl').textContent = cfUrlDisplay;
+  document.getElementById('netCfUrl').textContent = cfUrlDisplay;
+  document.getElementById('btnOvCopyUrl').style.display = cf?.publicUrl ? 'inline-flex' : 'none';
+  document.getElementById('btnNetCopyUrl').style.display = cf?.publicUrl ? 'inline-flex' : 'none';
+
+  let cfHint = '';
+  if (!running) cfHint = '请先启动 PC Bridge 服务。';
+  else if (cf?.lastError) cfHint = '错误: ' + cf.lastError;
+  else if (cf?.state === 'connected') cfHint = '手机无需 Tailscale 即可通过此 HTTPS/WSS 隧道安全连接。';
+  else if (cf?.state === 'starting' || cf?.state === 'connecting') cfHint = '正在建立 Cloudflare 边缘连接（约 2~6 秒）...';
+  else if (cf && !cf.installed) cfHint = '未检测到 cloudflared，请前往「隧道与网络」一键下载安装。';
+  else cfHint = '点击「开启隧道」即可生成一个无需公网 IP 的 HTTPS/WSS 通道。';
+  document.getElementById('ovCfHint').textContent = cfHint;
+  document.getElementById('netCfHint').textContent = cfHint;
+
+  const canCfAction = running;
+  for (const id of ['btnOvCfStart', 'btnNetCfStart']) {
+    const el = document.getElementById(id);
+    el.disabled = !canCfAction;
+    el.textContent = cf?.running ? '重启隧道' : '开启隧道';
+  }
+  for (const id of ['btnOvCfStop', 'btnNetCfStop']) {
+    const el = document.getElementById(id);
+    el.style.display = (running && (cf?.running || cf?.enabled)) ? 'inline-flex' : 'none';
+  }
+  document.getElementById('cfInstallBanner').style.display = (running && cf && !cf.installed) ? 'block' : 'none';
+  document.getElementById('netCfVersion').textContent = cf?.version
+    ? `cloudflared v${cf.version} · ${cf.binaryPath || ''}`
+    : '支持 Quick Tunnel / Named Token / 外部隧道';
+
+  if (cf) {
+    const modeEl = document.getElementById('cfMode');
+    const protoEl = document.getElementById('cfProtocol');
+    const urlEl = document.getElementById('cfCustomUrl');
+    if (document.activeElement !== modeEl && !modeEl.dataset.dirty) modeEl.value = cf.mode || 'quick';
+    if (document.activeElement !== protoEl && !protoEl.dataset.dirty) protoEl.value = cf.protocol || 'auto';
+    if (document.activeElement !== urlEl && !urlEl.dataset.dirty) urlEl.value = cf.customUrl || '';
+    updateCfFormVisibility();
+    document.getElementById('cfLogsPre').textContent = cf.recentLogs?.length ? cf.recentLogs.join('\n') : '(暂无日志)';
+  }
+
+  // Tailscale Peers
+  const netTsPill = document.getElementById('netTsPill');
+  netTsPill.className = 'pill ' + (ts?.available ? 'ok' : 'off');
+  netTsPill.textContent = ts?.available ? '在线' : '未连接';
+  document.getElementById('netTsSummary').textContent = ts?.available
+    ? `本机 IP: ${ts.selfIp}:${hostSnap.port} · 状态: ${ts.backendState || 'Running'}` + (ts.selfDnsName ? ` · ${ts.selfDnsName}` : '')
+    : '当前未检测到 Tailscale 虚拟网卡，可直接使用 Cloudflared 隧道远程访问。';
+
+  const peersBox = document.getElementById('tsPeersContainer');
+  const peers = Array.isArray(ts?.peers) ? ts.peers : [];
+  if (peers.length === 0) {
+    peersBox.innerHTML = `<div class="hint">${running ? '暂无可展示的 Tailscale 节点信息' : '启动 Bridge 后将自动读取 Tailscale 节点'}</div>`;
+  } else {
+    peersBox.innerHTML = peers.map(p => `
+      <div class="peer-card">
+        <div class="peer-head">
+          <span>${escapeHtml(p.hostName)}${p.isSelf ? ' (本机)' : ''}</span>
+          <span class="pill ${p.online ? 'ok' : 'off'}" style="padding:2px 8px;font-size:11px;">${p.online ? '在线' : '离线'}</span>
+        </div>
+        <div class="peer-meta">${escapeHtml((p.tailscaleIPs || [])[0] || '-')} · ${escapeHtml(p.os || '')}</div>
+      </div>
+    `).join('');
+  }
+
+  // Security switches (Overview + Security page)
+  const syncCheck = (id, val) => {
+    const el = document.getElementById(id);
+    el.checked = Boolean(val);
+    el.disabled = !running;
+  };
+  syncCheck('ovSecTerminal', sec?.allowTerminal);
+  syncCheck('secTerminal', sec?.allowTerminal);
+  syncCheck('ovSecSkip', sec?.allowSkipPermissions);
+  syncCheck('secSkip', sec?.allowSkipPermissions);
+  syncCheck('ovSecBrowse', sec?.allowHostBrowse);
+  syncCheck('secBrowse', sec?.allowHostBrowse);
+
+  // Devices
+  const devEl = document.getElementById('devicesList');
+  if (!running) {
+    devEl.innerHTML = '<div class="empty">启动 PC Bridge 后可查看与管理已配对设备</div>';
+  } else if (devices.length === 0 && !b?.hasLegacyToken) {
+    devEl.innerHTML = '<div class="empty">暂无已配对移动设备，使用手机扫描「配对与总览」中的二维码即可添加。</div>';
+  } else {
+    let html = devices.map(d => `
+      <div class="list-item">
+        <div>
+          <div style="font-size:13.5px;font-weight:700;">${escapeHtml(d.name)} <span class="hint" style="font-family:monospace;">(${escapeHtml(d.id)})</span></div>
+          <div class="hint">配对时间: ${escapeHtml(formatTime(d.createdAt))} · 最近活跃: ${escapeHtml(formatTime(d.lastUsedAt))}</div>
+        </div>
+        <button class="danger sm" data-revoke="${escapeHtml(d.id)}">吊销凭据</button>
+      </div>
+    `).join('');
+    if (b?.hasLegacyToken) {
+      html += `
+        <div class="list-item">
+          <div>
+            <div style="font-size:13.5px;font-weight:700;">旧版共享令牌 (Legacy Token)</div>
+            <div class="hint">建议吊销并迁移到每台设备独立的配对凭据</div>
+          </div>
+          <button class="danger sm" data-revoke-legacy="1">吊销旧令牌</button>
+        </div>
+      `;
+    }
+    devEl.innerHTML = html;
+  }
+
+  // Audit logs
+  const auditEl = document.getElementById('auditList');
+  const audits = Array.isArray(b?.auditLogs) ? b.auditLogs : [];
+  if (audits.length === 0) {
+    auditEl.innerHTML = '<div class="empty">暂无安全审计记录</div>';
+  } else {
+    auditEl.innerHTML = audits.slice(0, 15).map(a => `
+      <div class="list-item">
+        <div style="min-width:0;">
+          <div style="font-size:12.5px;font-weight:700;">
+            <span class="pill ${a.allowed ? 'ok' : 'err'}" style="padding:1px 7px;font-size:10.5px;margin-right:6px;">${a.allowed ? 'ALLOW' : 'DENY'}</span>
+            ${escapeHtml(a.action)} · <span class="hint">${escapeHtml(a.deviceName || a.deviceId)}</span>
+          </div>
+          ${a.detail ? `<div class="hint" style="word-break:break-all;margin-top:2px;">${escapeHtml(a.detail)}</div>` : ''}
+        </div>
+        <span class="hint" style="flex-shrink:0;">${escapeHtml(formatTime(a.timestamp))}</span>
+      </div>
+    `).join('');
+  }
+
+  // Settings sync (only when not currently editing)
+  if (!settingsDirty && hostSnap.settings) {
+    const s = hostSnap.settings;
+    document.getElementById('setPort').value = s.port ?? 18765;
+    document.getElementById('setTheme').value = s.theme || 'system';
+    document.getElementById('setBridgeDir').value = s.bridgeDirOverride || '';
+    document.getElementById('setAutoStart').checked = Boolean(s.autoStartBridge);
+    document.getElementById('setAutoCf').checked = Boolean(s.autoStartCloudflared);
+    document.getElementById('setMinTray').checked = Boolean(s.minimizeToTrayOnClose);
+    document.getElementById('setWinStartup').checked = Boolean(s.launchAtWindowsStartup);
+  }
+  document.getElementById('setDetectedPaths').textContent =
+    `当前识别路径: ${hostSnap.bridgeDir || '未找到'}  |  Node: ${hostSnap.nodePath || '未检测到'}`;
+}
+
+function updateCfFormVisibility() {
+  const mode = document.getElementById('cfMode').value;
+  document.getElementById('cfTokenWrap').style.display = mode === 'token' ? 'flex' : 'none';
+  document.getElementById('cfCustomUrlWrap').style.display = (mode === 'token' || mode === 'external') ? 'flex' : 'none';
+}
+
+function matchesLogFilter(entry) {
+  const q = document.getElementById('logSearch').value.trim().toLowerCase();
+  const f = document.getElementById('logFilter').value;
+  if (f === 'error' && entry.level !== 'error' && entry.level !== 'warn') return false;
+  if (f !== 'all' && f !== 'error' && entry.source !== f) return false;
+  if (q && !entry.text.toLowerCase().includes(q) && !entry.source.toLowerCase().includes(q)) return false;
+  return true;
+}
+
+function createLogNode(entry) {
+  const div = document.createElement('div');
+  div.className = 'log-line ' + (entry.level || 'info');
+  div.innerHTML = `<span class="log-time">${escapeHtml(entry.time)}</span><span class="log-src ${escapeHtml(entry.source)}">${escapeHtml(entry.source)}</span><span class="log-msg">${escapeHtml(entry.text)}</span>`;
+  return div;
+}
+
+function appendLogDom(entry) {
+  if (currentPage !== 'logs') return;
+  if (!matchesLogFilter(entry)) return;
+  const box = document.getElementById('logBox');
+  box.appendChild(createLogNode(entry));
+  while (box.children.length > 1000) box.removeChild(box.firstChild);
+  if (document.getElementById('logAutoScroll').checked) {
+    box.scrollTop = box.scrollHeight;
+  }
+}
+
+function renderLogs() {
+  const box = document.getElementById('logBox');
+  box.innerHTML = '';
+  const frag = document.createDocumentFragment();
+  for (const entry of allLogs) {
+    if (matchesLogFilter(entry)) frag.appendChild(createLogNode(entry));
+  }
+  box.appendChild(frag);
+  if (document.getElementById('logAutoScroll').checked) {
+    box.scrollTop = box.scrollHeight;
+  }
+}
+
+async function runAction(fn, okToast) {
+  try {
+    await fn();
+    if (okToast) showToast(okToast);
+  } catch (err) {
+    showToast(err.message || '操作失败');
+  }
+}
+
+function readCfPatch() {
+  const mode = document.getElementById('cfMode').value;
+  const protocol = document.getElementById('cfProtocol').value;
+  const token = document.getElementById('cfToken').value.trim();
+  const customUrl = document.getElementById('cfCustomUrl').value.trim();
+  const patch = { mode, protocol };
+  if (token) patch.tunnelToken = token;
+  if (mode !== 'quick') patch.customUrl = customUrl;
+  return patch;
+}
+
+// Navigation
+document.querySelectorAll('.nav-btn').forEach(btn => {
+  btn.addEventListener('click', () => switchPage(btn.dataset.page));
+});
+document.getElementById('btnGoNetwork').addEventListener('click', () => switchPage('network'));
+document.getElementById('btnGoSecurity').addEventListener('click', () => switchPage('security'));
+document.getElementById('btnGoLogs').addEventListener('click', () => switchPage('logs'));
+
+// Lifecycle buttons
+document.getElementById('btnStartBridge').addEventListener('click', () => runAction(() => rpc('bridge.start')));
+document.getElementById('btnStopBridge').addEventListener('click', () => runAction(() => rpc('bridge.stop'), 'PC Bridge 已停止'));
+document.getElementById('btnRestartBridge').addEventListener('click', () => runAction(() => rpc('bridge.restart'), 'PC Bridge 已重启'));
+
+document.getElementById('btnOpenPairPage').addEventListener('click', () => {
+  rpc('system.openExternal', { url: `http://127.0.0.1:${hostSnap?.port || 18765}/pair` });
+});
+document.getElementById('btnSettingsOpenPair').addEventListener('click', () => {
+  rpc('system.openExternal', { url: `http://127.0.0.1:${hostSnap?.port || 18765}/pair` });
+});
+document.getElementById('btnHideTray').addEventListener('click', () => rpc('system.hideToTray'));
+document.getElementById('btnThemeToggle').addEventListener('click', () => runAction(async () => {
+  const nextTheme = resolvedDark ? 'light' : 'dark';
+  const cur = { ...(hostSnap?.settings || {}), theme: nextTheme };
+  const res = await rpc('settings.save', cur);
+  applyThemeAttr(res.resolvedDark);
+  hostSnap = res.host;
+  renderAll();
+}, '已切换外观主题'));
+
+// QR & Pairing
+document.getElementById('qrTabs').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-ch]');
+  if (!btn) return;
+  currentQrChannel = btn.dataset.ch;
+  runAction(() => rpc('bridge.setQrChannel', { channel: currentQrChannel }));
+});
+document.getElementById('btnCopyCode').addEventListener('click', () => {
+  const code = hostSnap?.bridgeState?.pairing?.code;
+  if (code) runAction(() => rpc('system.copyText', { text: code }), `已复制配对码 ${code}`);
+});
+document.getElementById('btnRefreshCode').addEventListener('click', () =>
+  runAction(() => rpc('pair.refreshCode'), '已刷新一次性配对码'));
+
+// Cloudflared
+document.getElementById('cfMode').addEventListener('change', (e) => { e.target.dataset.dirty = '1'; updateCfFormVisibility(); });
+document.getElementById('cfProtocol').addEventListener('change', (e) => { e.target.dataset.dirty = '1'; });
+document.getElementById('cfCustomUrl').addEventListener('input', (e) => { e.target.dataset.dirty = '1'; });
+
+const startCfHandler = () => runAction(() => rpc('cf.start', readCfPatch()), '正在启动 Cloudflared 隧道...');
+const stopCfHandler = () => runAction(() => rpc('cf.stop'), '已停止 Cloudflared 隧道');
+const copyCfUrlHandler = () => {
+  const url = hostSnap?.bridgeState?.cloudflared?.publicUrl;
+  if (url) runAction(() => rpc('system.copyText', { text: url }), '已复制隧道地址');
+};
+
+document.getElementById('btnOvCfStart').addEventListener('click', startCfHandler);
+document.getElementById('btnNetCfStart').addEventListener('click', startCfHandler);
+document.getElementById('btnOvCfStop').addEventListener('click', stopCfHandler);
+document.getElementById('btnNetCfStop').addEventListener('click', stopCfHandler);
+document.getElementById('btnOvCopyUrl').addEventListener('click', copyCfUrlHandler);
+document.getElementById('btnNetCopyUrl').addEventListener('click', copyCfUrlHandler);
+
+document.getElementById('btnCfSaveConfig').addEventListener('click', () => runAction(async () => {
+  await rpc('cf.saveConfig', readCfPatch());
+  document.getElementById('cfToken').value = '';
+  delete document.getElementById('cfMode').dataset.dirty;
+  delete document.getElementById('cfProtocol').dataset.dirty;
+  delete document.getElementById('cfCustomUrl').dataset.dirty;
+}, '隧道配置已保存'));
+
+document.getElementById('btnCfInstall').addEventListener('click', async (e) => {
+  const btn = e.target;
+  btn.disabled = true;
+  btn.textContent = '正在下载 cloudflared...';
+  try {
+    await rpc('cf.install');
+    showToast('cloudflared 安装成功');
+  } catch (err) {
+    showToast(err.message || '下载失败');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '一键下载安装 cloudflared';
+  }
+});
+
+// Security toggles
+function bindSecurityToggle(id, field) {
+  document.getElementById(id).addEventListener('change', (e) => {
+    runAction(() => rpc('security.update', { [field]: e.target.checked }), '安全策略已更新');
+  });
+}
+bindSecurityToggle('ovSecTerminal', 'allowTerminal');
+bindSecurityToggle('secTerminal', 'allowTerminal');
+bindSecurityToggle('ovSecSkip', 'allowSkipPermissions');
+bindSecurityToggle('secSkip', 'allowSkipPermissions');
+bindSecurityToggle('ovSecBrowse', 'allowHostBrowse');
+bindSecurityToggle('secBrowse', 'allowHostBrowse');
+
+document.getElementById('btnRefreshDevices').addEventListener('click', () =>
+  runAction(() => rpc('bridge.refresh'), '状态已刷新'));
+
+document.getElementById('devicesList').addEventListener('click', (e) => {
+  const rev = e.target.closest('button[data-revoke]');
+  if (rev) {
+    runAction(() => rpc('devices.revoke', { id: rev.dataset.revoke }), '设备凭据已吊销');
+    return;
+  }
+  const leg = e.target.closest('button[data-revoke-legacy]');
+  if (leg) {
+    runAction(() => rpc('devices.revokeLegacy'), '旧版共享令牌已吊销');
+  }
+});
+
+// Logs
+document.getElementById('logSearch').addEventListener('input', renderLogs);
+document.getElementById('logFilter').addEventListener('change', renderLogs);
+document.getElementById('btnClearLogs').addEventListener('click', () => rpc('logs.clear'));
+document.getElementById('btnCopyLogs').addEventListener('click', () => {
+  const text = allLogs.filter(matchesLogFilter).map(l => `[${l.time}] [${l.source}] ${l.text}`).join('\n');
+  if (!text) return showToast('暂无可复制的日志');
+  runAction(() => rpc('system.copyText', { text }), '已复制全部日志');
+});
+
+// Settings
+for (const id of ['setPort','setTheme','setBridgeDir','setAutoStart','setAutoCf','setMinTray','setWinStartup']) {
+  document.getElementById(id).addEventListener('change', () => { settingsDirty = true; });
+}
+document.getElementById('btnBrowseBridge').addEventListener('click', async () => {
+  const res = await rpc('dialog.browseBridgeDir');
+  if (res?.path) {
+    document.getElementById('setBridgeDir').value = res.path;
+    settingsDirty = true;
+  }
+});
+document.getElementById('btnSaveSettings').addEventListener('click', () => runAction(async () => {
+  const next = {
+    ...(hostSnap?.settings || {}),
+    port: Number(document.getElementById('setPort').value) || 18765,
+    theme: document.getElementById('setTheme').value,
+    bridgeDirOverride: document.getElementById('setBridgeDir').value.trim() || null,
+    autoStartBridge: document.getElementById('setAutoStart').checked,
+    autoStartCloudflared: document.getElementById('setAutoCf').checked,
+    minimizeToTrayOnClose: document.getElementById('setMinTray').checked,
+    launchAtWindowsStartup: document.getElementById('setWinStartup').checked,
+    qrChannel: currentQrChannel
+  };
+  const res = await rpc('settings.save', next);
+  settingsDirty = false;
+  applyThemeAttr(res.resolvedDark);
+  hostSnap = res.host;
+  renderAll();
+}, '应用设置已保存'));
+
+document.getElementById('btnRebuildBridge').addEventListener('click', () => {
+  switchPage('logs');
+  runAction(() => rpc('bridge.restart', { forceRebuild: true }), '已重新编译并启动 Bridge');
+});
+document.getElementById('btnOpenStateDir').addEventListener('click', () => rpc('system.openStateDir'));
+document.getElementById('btnExitApp').addEventListener('click', () => rpc('system.exitApp'));
+
+// Boot
+(async () => {
+  const data = await rpc('init');
+  applyThemeAttr(data.resolvedDark);
+  hostSnap = data.host;
+  allLogs = Array.isArray(data.logs) ? data.logs : [];
+  renderAll();
+})();
+</script>
+</body>
+</html>

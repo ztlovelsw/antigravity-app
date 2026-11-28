@@ -1,5 +1,6 @@
 package com.antigravity.remote.ui.screens
 
+import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -15,10 +16,13 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.antigravity.remote.data.FileDownloadItem
+import com.antigravity.remote.data.FileDownloadStatus
 import com.antigravity.remote.data.FileEntry
 import com.antigravity.remote.ui.MainUiState
 import com.antigravity.remote.ui.components.EmptyStateView
@@ -26,7 +30,10 @@ import com.antigravity.remote.ui.components.GoogleSectionCard
 import com.antigravity.remote.ui.components.SectionHeader
 import com.antigravity.remote.ui.components.TonalSegmentedControl
 import com.antigravity.remote.ui.components.TonalTextField
+import com.antigravity.remote.ui.components.WorkspaceFilePreviewDialog
 import com.antigravity.remote.ui.components.expressiveGroupShape
+import com.antigravity.remote.ui.components.formatReadableFileSize
+import com.antigravity.remote.ui.components.resolveFileVisualMeta
 import com.antigravity.remote.ui.components.shortWorkspaceName
 import com.antigravity.remote.ui.theme.*
 
@@ -38,8 +45,19 @@ fun WorkspaceScreen(
     onSelectWorkspace: (String) -> Unit,
     onNewWorkspace: () -> Unit,
     onNavigateFiles: (String) -> Unit,
+    onSearchFilesChange: (String) -> Unit,
+    onToggleShowIgnoredFiles: () -> Unit,
     onOpenFile: (FileEntry) -> Unit,
+    onOpenFileByPath: (String) -> Unit,
     onCloseFile: () -> Unit,
+    onDownloadFile: (FileEntry) -> Unit,
+    onCancelDownload: (String) -> Unit,
+    onDismissDownloadBanner: () -> Unit,
+    onLoadFullTextPreview: () -> Unit,
+    onForceLoadLargePreview: () -> Unit,
+    onRetryPreview: () -> Unit,
+    onOpenLocalFile: (Uri, String, String) -> Unit,
+    onShareLocalFile: (Uri, String, String) -> Unit,
     onMentionInChat: (String) -> Unit,
     onRefreshGit: () -> Unit,
     onRunCommand: (String) -> Unit,
@@ -122,9 +140,19 @@ fun WorkspaceScreen(
             0 -> FilesBrowserPane(
                 state = state,
                 onNavigateFiles = onNavigateFiles,
+                onSearchFilesChange = onSearchFilesChange,
+                onToggleShowIgnoredFiles = onToggleShowIgnoredFiles,
                 onOpenFile = onOpenFile,
+                onDownloadFile = onDownloadFile,
+                onCancelDownload = onCancelDownload,
+                onDismissDownloadBanner = onDismissDownloadBanner,
+                onOpenLocalFile = onOpenLocalFile,
+                onShareLocalFile = onShareLocalFile,
             )
-            1 -> GitChangesPane(state = state)
+            1 -> GitChangesPane(
+                state = state,
+                onOpenChangedFile = onOpenFileByPath,
+            )
             2 -> QuickTerminalPane(
                 state = state,
                 input = terminalInput,
@@ -210,57 +238,21 @@ fun WorkspaceScreen(
         }
     }
 
-    state.viewingFile?.let { file ->
-        ModalBottomSheet(onDismissRequest = onCloseFile) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 18.dp)
-                    .padding(bottom = 32.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(file.path, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                        Text(
-                            text = "${file.size} bytes${if (file.truncated) " · 已截断预览" else ""}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    FilledTonalButton(
-                        onClick = {
-                            onMentionInChat("@[${file.path}]")
-                            onCloseFile()
-                        },
-                        shape = CircleShape,
-                    ) {
-                        Icon(Icons.Rounded.AlternateEmail, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("引用到对话")
-                    }
-                }
-                Spacer(Modifier.height(12.dp))
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = AppSurfaces.sheetCardContainer(),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 460.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .verticalScroll(rememberScrollState())
-                            .horizontalScroll(rememberScrollState())
-                            .padding(14.dp),
-                    ) {
-                        Text(text = file.content, style = CodeTextStyle, color = MaterialTheme.colorScheme.onSurface)
-                    }
-                }
-            }
-        }
+    state.filePreview?.let { preview ->
+        val dlKey = "${preview.workspace}|${preview.entry.relativePath}"
+        val activeDl = state.fileDownloads[dlKey]
+        WorkspaceFilePreviewDialog(
+            preview = preview,
+            activeDownload = activeDl,
+            onDismiss = onCloseFile,
+            onMentionInChat = onMentionInChat,
+            onDownloadToLocal = { onDownloadFile(preview.entry) },
+            onLoadFullText = onLoadFullTextPreview,
+            onForceLoadLargePreview = onForceLoadLargePreview,
+            onRetry = onRetryPreview,
+            onOpenLocalFile = onOpenLocalFile,
+            onShareLocalFile = onShareLocalFile,
+        )
     }
 }
 
@@ -268,31 +260,82 @@ fun WorkspaceScreen(
 private fun FilesBrowserPane(
     state: MainUiState,
     onNavigateFiles: (String) -> Unit,
+    onSearchFilesChange: (String) -> Unit,
+    onToggleShowIgnoredFiles: () -> Unit,
     onOpenFile: (FileEntry) -> Unit,
+    onDownloadFile: (FileEntry) -> Unit,
+    onCancelDownload: (String) -> Unit,
+    onDismissDownloadBanner: () -> Unit,
+    onOpenLocalFile: (Uri, String, String) -> Unit,
+    onShareLocalFile: (Uri, String, String) -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
-        // Breadcrumb bar
-        if (state.currentFilePath.isNotBlank()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+        // Project file search bar
+        TonalTextField(
+            value = state.fileSearchQuery,
+            onValueChange = onSearchFilesChange,
+            placeholder = { Text("搜索项目文件（支持任意格式预览与下载）…") },
+            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+            trailingIcon = {
+                if (state.fileSearchQuery.isNotEmpty()) {
+                    IconButton(onClick = { onSearchFilesChange("") }) {
+                        Icon(Icons.Rounded.Close, contentDescription = "清除搜索", modifier = Modifier.size(18.dp))
+                    }
+                }
+            },
+            singleLine = true,
+            shape = CircleShape,
+            containerColor = AppSurfaces.cardContainer(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 4.dp),
+        )
+
+        // Breadcrumb & filter bar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (state.currentFilePath.isNotBlank() && state.fileSearchQuery.isBlank()) {
                 AssistChip(
                     onClick = {
                         val parent = state.currentFilePath.substringBeforeLast('/', "")
                         onNavigateFiles(parent)
                     },
-                    label = { Text("返回上级") },
-                    leadingIcon = { Icon(Icons.Rounded.ArrowUpward, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                    label = { Text("上级") },
+                    leadingIcon = { Icon(Icons.Rounded.ArrowUpward, contentDescription = null, modifier = Modifier.size(15.dp)) },
                     shape = CircleShape,
                     border = null,
                     colors = AssistChipDefaults.assistChipColors(
                         containerColor = AppSurfaces.cardContainer(),
                     ),
                 )
-                Spacer(Modifier.width(8.dp))
+                AssistChip(
+                    onClick = { onNavigateFiles("") },
+                    label = { Text("根目录") },
+                    shape = CircleShape,
+                    border = null,
+                    colors = AssistChipDefaults.assistChipColors(
+                        containerColor = AppSurfaces.cardContainer(),
+                    ),
+                )
+            }
+
+            FilterChip(
+                selected = state.showIgnoredFiles,
+                onClick = onToggleShowIgnoredFiles,
+                label = { Text("显示构建/隐藏目录") },
+                leadingIcon = if (state.showIgnoredFiles) {
+                    { Icon(Icons.Rounded.Visibility, contentDescription = null, modifier = Modifier.size(15.dp)) }
+                } else null,
+                shape = CircleShape,
+            )
+
+            if (state.currentFilePath.isNotBlank() && state.fileSearchQuery.isBlank()) {
                 Text(
                     text = state.currentFilePath,
                     style = MaterialTheme.typography.bodySmall,
@@ -303,15 +346,42 @@ private fun FilesBrowserPane(
             }
         }
 
+        // Active / Completed Local Download Banner
+        state.latestDownloadBanner?.let { banner ->
+            DownloadStatusBanner(
+                item = banner,
+                onCancel = { onCancelDownload(banner.id) },
+                onDismiss = onDismissDownloadBanner,
+                onOpen = {
+                    banner.savedUriString?.let { rawUri ->
+                        runCatching { Uri.parse(rawUri) }.getOrNull()?.let { uri ->
+                            onOpenLocalFile(uri, banner.mimeType, banner.fileName)
+                        }
+                    }
+                },
+                onShare = {
+                    banner.savedUriString?.let { rawUri ->
+                        runCatching { Uri.parse(rawUri) }.getOrNull()?.let { uri ->
+                            onShareLocalFile(uri, banner.mimeType, banner.fileName)
+                        }
+                    }
+                },
+            )
+        }
+
         if (state.isLoadingFiles) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator()
             }
         } else if (state.fileEntries.isEmpty()) {
             EmptyStateView(
-                icon = Icons.Rounded.FolderOff,
-                title = "目录为空",
-                subtitle = "该目录下没有可显示的文件",
+                icon = if (state.fileSearchQuery.isNotBlank()) Icons.Rounded.SearchOff else Icons.Rounded.FolderOff,
+                title = if (state.fileSearchQuery.isNotBlank()) "未找到匹配文件" else "目录为空",
+                subtitle = if (state.fileSearchQuery.isNotBlank()) {
+                    "尝试更换关键词，或开启「显示构建/隐藏目录」"
+                } else {
+                    "该目录下没有可显示的文件"
+                },
             )
         } else {
             LazyColumn(
@@ -319,46 +389,173 @@ private fun FilesBrowserPane(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 items(state.fileEntries, key = { it.relativePath }) { entry ->
-                    Surface(
+                    val dlKey = "${state.selectedWorkspace}|${entry.relativePath}"
+                    val dlItem = state.fileDownloads[dlKey]
+                    FileEntryRow(
+                        entry = entry,
+                        showRelativePath = state.fileSearchQuery.isNotBlank(),
+                        downloadItem = dlItem,
                         onClick = { onOpenFile(entry) },
-                        shape = RoundedCornerShape(18.dp),
-                        color = AppSurfaces.cardContainer(),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(
-                                if (entry.isDirectory) Icons.Rounded.Folder else Icons.Rounded.Description,
-                                contentDescription = null,
-                                tint = if (entry.isDirectory) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(22.dp),
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = entry.name,
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    fontWeight = if (entry.isDirectory) FontWeight.Medium else FontWeight.Normal,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                if (!entry.isDirectory) {
-                                    Text(
-                                        text = formatFileSize(entry.size),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        onDownloadClick = {
+                            if (dlItem?.status == FileDownloadStatus.COMPLETED && dlItem.savedUriString != null) {
+                                runCatching { Uri.parse(dlItem.savedUriString) }.getOrNull()?.let { uri ->
+                                    onOpenLocalFile(uri, dlItem.mimeType, dlItem.fileName)
+                                }
+                            } else if (dlItem?.status == FileDownloadStatus.DOWNLOADING) {
+                                onCancelDownload(dlKey)
+                            } else {
+                                onDownloadFile(entry)
+                            }
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FileEntryRow(
+    entry: FileEntry,
+    showRelativePath: Boolean,
+    downloadItem: FileDownloadItem?,
+    onClick: () -> Unit,
+    onDownloadClick: () -> Unit,
+) {
+    val visual = remember(entry) { if (entry.isDirectory) null else resolveFileVisualMeta(entry) }
+
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(18.dp),
+        color = AppSurfaces.cardContainer(),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 14.dp, end = 8.dp, top = 11.dp, bottom = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (entry.isDirectory) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                    modifier = Modifier.size(38.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            Icons.Rounded.Folder,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(21.dp),
+                        )
+                    }
+                }
+            } else {
+                val meta = visual!!
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = meta.accentColor.copy(alpha = 0.14f),
+                    modifier = Modifier.size(38.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            meta.icon,
+                            contentDescription = null,
+                            tint = meta.accentColor,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = entry.name,
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = if (entry.isDirectory) FontWeight.Medium else FontWeight.Normal,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (showRelativePath && entry.relativePath != entry.name) {
+                    Text(
+                        text = entry.relativePath,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (!entry.isDirectory) {
+                    val meta = visual!!
+                    val sub = when (downloadItem?.status) {
+                        FileDownloadStatus.DOWNLOADING -> {
+                            val pct = if (downloadItem.totalBytes > 0L) " ${(downloadItem.progress * 100).toInt()}%" else ""
+                            "下载中$pct · ${formatReadableFileSize(downloadItem.downloadedBytes)}"
+                        }
+                        FileDownloadStatus.COMPLETED -> "${meta.label} · ${formatReadableFileSize(entry.size)} · 已下载"
+                        else -> "${meta.label} · ${formatReadableFileSize(entry.size)}"
+                    }
+                    Text(
+                        text = sub,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (downloadItem?.status == FileDownloadStatus.COMPLETED) {
+                            MaterialTheme.colorScheme.tertiary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            if (entry.isDirectory) {
+                Icon(
+                    Icons.Rounded.ChevronRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(end = 6.dp),
+                )
+            } else {
+                IconButton(onClick = onDownloadClick) {
+                    when (downloadItem?.status) {
+                        FileDownloadStatus.DOWNLOADING -> {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.size(26.dp)) {
+                                if (downloadItem.totalBytes > 0L) {
+                                    CircularProgressIndicator(
+                                        progress = { downloadItem.progress },
+                                        modifier = Modifier.size(22.dp),
+                                        strokeWidth = 2.5.dp,
+                                    )
+                                } else {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(20.dp),
+                                        strokeWidth = 2.5.dp,
                                     )
                                 }
-                            }
-                            if (entry.isDirectory) {
                                 Icon(
-                                    Icons.Rounded.ChevronRight,
-                                    contentDescription = null,
+                                    Icons.Rounded.Close,
+                                    contentDescription = "取消下载",
+                                    modifier = Modifier.size(12.dp),
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
+                        }
+                        FileDownloadStatus.COMPLETED -> {
+                            Icon(
+                                Icons.Rounded.DownloadDone,
+                                contentDescription = "已下载，点击打开",
+                                tint = MaterialTheme.colorScheme.tertiary,
+                                modifier = Modifier.size(21.dp),
+                            )
+                        }
+                        else -> {
+                            Icon(
+                                Icons.Rounded.Download,
+                                contentDescription = "下载到手机本地",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(21.dp),
+                            )
                         }
                     }
                 }
@@ -368,7 +565,105 @@ private fun FilesBrowserPane(
 }
 
 @Composable
-private fun GitChangesPane(state: MainUiState) {
+private fun DownloadStatusBanner(
+    item: FileDownloadItem,
+    onCancel: () -> Unit,
+    onDismiss: () -> Unit,
+    onOpen: () -> Unit,
+    onShare: () -> Unit,
+) {
+    val containerColor = when (item.status) {
+        FileDownloadStatus.COMPLETED -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.75f)
+        FileDownloadStatus.FAILED -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.8f)
+        else -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+    }
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = containerColor,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp),
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = when (item.status) {
+                        FileDownloadStatus.COMPLETED -> Icons.Rounded.DownloadDone
+                        FileDownloadStatus.FAILED -> Icons.Rounded.ErrorOutline
+                        else -> Icons.Rounded.Downloading
+                    },
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = item.fileName,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = when (item.status) {
+                            FileDownloadStatus.DOWNLOADING -> {
+                                val pct = if (item.totalBytes > 0L) "${(item.progress * 100).toInt()}% · " else ""
+                                "正在下载 $pct${formatReadableFileSize(item.downloadedBytes)}"
+                            }
+                            FileDownloadStatus.COMPLETED -> "已保存至 ${item.savedDisplayPath ?: "Download/Antigravity"}"
+                            FileDownloadStatus.FAILED -> item.error ?: "下载失败"
+                            FileDownloadStatus.CANCELLED -> "已取消下载"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                when (item.status) {
+                    FileDownloadStatus.DOWNLOADING -> {
+                        TextButton(onClick = onCancel, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                            Text("取消")
+                        }
+                    }
+                    FileDownloadStatus.COMPLETED -> {
+                        TextButton(onClick = onOpen, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                            Text("打开")
+                        }
+                        IconButton(onClick = onShare, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Rounded.Share, contentDescription = "分享", modifier = Modifier.size(17.dp))
+                        }
+                        IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Rounded.Close, contentDescription = "关闭", modifier = Modifier.size(17.dp))
+                        }
+                    }
+                    else -> {
+                        IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Rounded.Close, contentDescription = "关闭", modifier = Modifier.size(17.dp))
+                        }
+                    }
+                }
+            }
+            if (item.status == FileDownloadStatus.DOWNLOADING) {
+                Spacer(Modifier.height(6.dp))
+                if (item.totalBytes > 0L) {
+                    LinearProgressIndicator(
+                        progress = { item.progress },
+                        modifier = Modifier.fillMaxWidth().clip(CircleShape),
+                    )
+                } else {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth().clip(CircleShape))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GitChangesPane(
+    state: MainUiState,
+    onOpenChangedFile: (String) -> Unit,
+) {
     val git = state.gitOverview
     val dark = AppSurfaces.isDark()
 
@@ -415,10 +710,13 @@ private fun GitChangesPane(state: MainUiState) {
 
         if (git.changes.isNotEmpty()) {
             Column(modifier = Modifier.fillMaxWidth()) {
-                SectionHeader(title = "变更列表")
+                SectionHeader(title = "变更列表（点击可预览文件）")
                 Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     git.changes.forEachIndexed { idx, ch ->
+                        val isDeleted = ch.status.contains("D")
                         Surface(
+                            onClick = { if (!isDeleted) onOpenChangedFile(ch.path) },
+                            enabled = !isDeleted,
                             shape = expressiveGroupShape(idx, git.changes.size),
                             color = AppSurfaces.cardContainer(),
                             modifier = Modifier.fillMaxWidth(),
@@ -431,7 +729,7 @@ private fun GitChangesPane(state: MainUiState) {
                             ) {
                                 val badgeColor = when {
                                     ch.status.contains("A") || ch.status.contains("?") -> MaterialTheme.colorScheme.tertiary
-                                    ch.status.contains("D") -> MaterialTheme.colorScheme.error
+                                    isDeleted -> MaterialTheme.colorScheme.error
                                     else -> MaterialTheme.colorScheme.primary
                                 }
                                 Surface(
@@ -452,7 +750,16 @@ private fun GitChangesPane(state: MainUiState) {
                                     style = MaterialTheme.typography.bodyMedium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
                                 )
+                                if (!isDeleted) {
+                                    Icon(
+                                        Icons.Rounded.Visibility,
+                                        contentDescription = "预览",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
                             }
                         }
                     }
@@ -616,10 +923,4 @@ private fun QuickTerminalPane(
             }
         }
     }
-}
-
-private fun formatFileSize(bytes: Long): String = when {
-    bytes < 1024 -> "$bytes B"
-    bytes < 1024 * 1024 -> "${bytes / 1024} KB"
-    else -> String.format("%.1f MB", bytes / (1024.0 * 1024.0))
 }
