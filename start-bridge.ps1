@@ -6,10 +6,9 @@ if (-not (Test-Path "node_modules")) {
     npm install
 }
 
-if (-not (Test-Path "dist\index.js")) {
-    Write-Host "[Antigravity Bridge] Building TypeScript..." -ForegroundColor Cyan
-    npm run build
-}
+Write-Host "[Antigravity Bridge] Building TypeScript..." -ForegroundColor Cyan
+npm run build
 
-Write-Host "[Antigravity Bridge] Starting Tailscale PC Bridge..." -ForegroundColor Green
-node --no-warnings dist\index.js
+Write-Host "[Antigravity Bridge] Starting PC Bridge..." -ForegroundColor Green
+Write-Host "[Tip] Open http://127.0.0.1:18765/pair in browser for QR code and Cloudflared tunnel controls." -ForegroundColor Gray
+node --no-warnings dist\index.js @args

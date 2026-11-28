@@ -17,13 +17,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.antigravity.remote.data.SkillItem
+import com.antigravity.remote.data.TransportChannel
 import com.antigravity.remote.service.ActiveSessionIslandService
 import com.antigravity.remote.ui.MainUiState
 import com.antigravity.remote.ui.components.ConnectionStatusPill
@@ -40,6 +44,10 @@ fun ControlScreen(
     onRefresh: () -> Unit,
     onRefreshQuota: () -> Unit,
     onOpenHostManager: () -> Unit,
+    onSelectTransportChannel: (TransportChannel) -> Unit,
+    onStartCloudflared: (String?, String?, String?, String?) -> Unit,
+    onStopCloudflared: () -> Unit,
+    onUpdateCloudflaredConfig: (String, String?, String?, String) -> Unit,
     onSelectMode: (String) -> Unit,
     onUpdateToolPermission: (String) -> Unit,
     onToggleMcp: (String, Boolean) -> Unit,
@@ -57,7 +65,11 @@ fun ControlScreen(
     onTestSystemIsland: () -> Unit,
 ) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     var showAddMcpDialog by remember { mutableStateOf(false) }
+    var showTunnelConfigDialog by remember { mutableStateOf(false) }
+    var showConfirmStopTunnelDialog by remember { mutableStateOf(false) }
+    var copiedTunnelUrl by remember(state.status?.cloudflared?.publicUrl) { mutableStateOf(false) }
     var expandPeers by remember { mutableStateOf(false) }
 
     Column(
@@ -87,10 +99,13 @@ fun ControlScreen(
                 .padding(horizontal = 16.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            // 1. Tailscale Connection Hero Card
+            // 1. Remote Host & Communication Channels Hero Card
             val ts = state.status?.tailscale
+            val cf = state.status?.cloudflared
+            val activeHost = state.prefs.activeHost
+            val activeChannel = state.activeChannel
             GoogleSectionCard(
-                title = "Tailscale 远程主机",
+                title = "远程主机与通讯通道",
                 trailing = {
                     TextButton(onClick = onOpenHostManager) {
                         Text("管理主机")
@@ -106,7 +121,7 @@ fun ControlScreen(
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
-                                    Icons.Rounded.Hub,
+                                    if (activeChannel == TransportChannel.CLOUDFLARED) Icons.Rounded.CloudQueue else Icons.Rounded.Hub,
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.onPrimaryContainer,
                                 )
@@ -114,14 +129,46 @@ fun ControlScreen(
                         }
                         Spacer(Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = state.status?.hostName ?: activeHost?.name ?: "未连接",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (activeChannel != null) {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = if (activeChannel == TransportChannel.CLOUDFLARED) {
+                                            MaterialTheme.colorScheme.tertiaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.secondaryContainer
+                                        },
+                                    ) {
+                                        Text(
+                                            text = if (activeChannel == TransportChannel.CLOUDFLARED) "Cloudflared" else "Tailscale",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (activeChannel == TransportChannel.CLOUDFLARED) {
+                                                MaterialTheme.colorScheme.onTertiaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.onSecondaryContainer
+                                            },
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
+                            }
+                            val activeAddr = when (activeChannel) {
+                                TransportChannel.CLOUDFLARED -> cf?.publicUrl ?: activeHost?.normalizedTunnelUrl ?: "—"
+                                else -> ts?.selfIp ?: activeHost?.host?.ifBlank { activeHost.normalizedTunnelUrl } ?: "—"
+                            }
                             Text(
-                                text = state.status?.hostName ?: state.prefs.activeHost?.name ?: "未连接",
-                                style = MaterialTheme.typography.titleMedium,
-                            )
-                            Text(
-                                text = "${ts?.selfIp ?: state.prefs.activeHost?.host ?: "—"} · agy v${state.status?.agyVersion ?: "—"}",
+                                text = "$activeAddr · agy v${state.status?.agyVersion ?: "—"}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                         ConnectionStatusPill(
@@ -129,6 +176,213 @@ fun ControlScreen(
                             latencyMs = state.latencyMs,
                             onClick = onRefresh,
                         )
+                    }
+
+                    // Transport Channel Switcher
+                    if (activeHost != null) {
+                        Spacer(Modifier.height(12.dp))
+                        val hasDirect = activeHost.hasDirectChannel || !ts?.selfIp.isNullOrBlank()
+                        val hasTunnel = activeHost.hasTunnelChannel || !cf?.publicUrl.isNullOrBlank()
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            SegmentedButton(
+                                selected = activeHost.preferredChannel == TransportChannel.AUTO,
+                                onClick = { onSelectTransportChannel(TransportChannel.AUTO) },
+                                enabled = !state.isConnecting,
+                                shape = SegmentedButtonDefaults.itemShape(0, 3),
+                                icon = {},
+                            ) { Text("自动") }
+                            SegmentedButton(
+                                selected = activeHost.preferredChannel == TransportChannel.TAILSCALE,
+                                onClick = { onSelectTransportChannel(TransportChannel.TAILSCALE) },
+                                enabled = !state.isConnecting && hasDirect,
+                                shape = SegmentedButtonDefaults.itemShape(1, 3),
+                                icon = {},
+                            ) { Text("Tailscale") }
+                            SegmentedButton(
+                                selected = activeHost.preferredChannel == TransportChannel.CLOUDFLARED,
+                                onClick = { onSelectTransportChannel(TransportChannel.CLOUDFLARED) },
+                                enabled = !state.isConnecting && hasTunnel,
+                                shape = SegmentedButtonDefaults.itemShape(2, 3),
+                                icon = {},
+                            ) { Text("Cloudflared") }
+                        }
+                    }
+
+                    // Cloudflared Tunnel Control Sub-card
+                    Spacer(Modifier.height(12.dp))
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.55f),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    Icons.Rounded.CloudQueue,
+                                    contentDescription = null,
+                                    tint = if (cf?.state == "connected" || cf?.state == "external") {
+                                        MaterialTheme.colorScheme.tertiary
+                                    } else {
+                                        MaterialTheme.colorScheme.primary
+                                    },
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "Cloudflared 隧道",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                val cfBadgeText = when (cf?.state) {
+                                    "connected" -> "已连接 (${cf.connections}路)"
+                                    "external" -> "外部隧道"
+                                    "connecting" -> "握手中"
+                                    "starting" -> "启动中"
+                                    "error" -> "异常"
+                                    "unavailable" -> "未安装"
+                                    else -> "未开启"
+                                }
+                                Surface(
+                                    shape = CircleShape,
+                                    color = when (cf?.state) {
+                                        "connected", "external" -> MaterialTheme.colorScheme.tertiaryContainer
+                                        "error", "unavailable" -> MaterialTheme.colorScheme.errorContainer
+                                        "connecting", "starting" -> MaterialTheme.colorScheme.primaryContainer
+                                        else -> MaterialTheme.colorScheme.surfaceContainerHighest
+                                    },
+                                ) {
+                                    Text(
+                                        text = cfBadgeText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = when (cf?.state) {
+                                            "connected", "external" -> MaterialTheme.colorScheme.onTertiaryContainer
+                                            "error", "unavailable" -> MaterialTheme.colorScheme.onErrorContainer
+                                            "connecting", "starting" -> MaterialTheme.colorScheme.onPrimaryContainer
+                                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
+
+                            val tunnelUrl = cf?.publicUrl
+                            if (!tunnelUrl.isNullOrBlank()) {
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surface,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = tunnelUrl,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        IconButton(
+                                            onClick = {
+                                                clipboard.setText(AnnotatedString(tunnelUrl))
+                                                copiedTunnelUrl = true
+                                            },
+                                            modifier = Modifier.size(28.dp),
+                                        ) {
+                                            Icon(
+                                                if (copiedTunnelUrl) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                                                contentDescription = "复制隧道地址",
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            val cfSubtitle = when {
+                                !cf?.lastError.isNullOrBlank() -> "错误: ${cf.lastError}"
+                                cf?.installed == false && cf.mode != "external" ->
+                                    "电脑端未检测到 cloudflared，可在电脑运行 npm run cloudflared:install 或访问 /pair 页面一键安装"
+                                cf != null ->
+                                    "模式: ${cf.mode} · 协议: ${cf.protocol}" +
+                                        (cf.version?.let { " · v$it" } ?: "")
+                                else -> "正在获取隧道状态..."
+                            }
+                            Text(
+                                text = cfSubtitle,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (!cf?.lastError.isNullOrBlank()) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+
+                            AdaptiveActionRow(modifier = Modifier.fillMaxWidth()) {
+                                FilledTonalButton(
+                                    onClick = { onStartCloudflared(null, null, null, null) },
+                                    enabled = !state.isUpdatingTunnel && (cf?.installed == true || cf?.mode == "external"),
+                                    shape = CircleShape,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                    modifier = Modifier.heightIn(min = 36.dp),
+                                ) {
+                                    if (state.isUpdatingTunnel) {
+                                        CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 2.dp)
+                                    } else {
+                                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    }
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        if (cf?.running == true) "重启隧道" else "开启隧道",
+                                        style = MaterialTheme.typography.labelMedium,
+                                    )
+                                }
+
+                                if (cf?.running == true || cf?.enabled == true) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            if (activeChannel == TransportChannel.CLOUDFLARED) {
+                                                showConfirmStopTunnelDialog = true
+                                            } else {
+                                                onStopCloudflared()
+                                            }
+                                        },
+                                        enabled = !state.isUpdatingTunnel,
+                                        shape = CircleShape,
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                        modifier = Modifier.heightIn(min = 36.dp),
+                                    ) {
+                                        Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(15.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("停止", style = MaterialTheme.typography.labelMedium)
+                                    }
+                                }
+
+                                OutlinedButton(
+                                    onClick = { showTunnelConfigDialog = true },
+                                    enabled = !state.isUpdatingTunnel,
+                                    shape = CircleShape,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                    modifier = Modifier.heightIn(min = 36.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Settings, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("配置", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                        }
                     }
 
                     if (!ts?.peers.isNullOrEmpty()) {
@@ -637,6 +891,86 @@ fun ControlScreen(
 
             Spacer(Modifier.height(24.dp))
         }
+    }
+
+    if (showConfirmStopTunnelDialog) {
+        AlertDialog(
+            onDismissRequest = { showConfirmStopTunnelDialog = false },
+            title = { Text("确认停止 Cloudflared 隧道？") },
+            text = {
+                Text("当前手机正通过 Cloudflared 隧道连接电脑。关闭后将立即断开当前远程会话，除非设备同时处于 Tailscale 内网。")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showConfirmStopTunnelDialog = false
+                        onStopCloudflared()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                ) { Text("确认停止") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showConfirmStopTunnelDialog = false }) { Text("取消") }
+            },
+        )
+    }
+
+    if (showTunnelConfigDialog) {
+        val currentCf = state.status?.cloudflared
+        var mode by remember { mutableStateOf(currentCf?.mode ?: "quick") }
+        var protocol by remember { mutableStateOf(currentCf?.protocol ?: "auto") }
+        var token by remember { mutableStateOf("") }
+        var customUrl by remember { mutableStateOf(currentCf?.customUrl.orEmpty()) }
+
+        AlertDialog(
+            onDismissRequest = { showTunnelConfigDialog = false },
+            title = { Text("Cloudflared 隧道配置") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("隧道模式", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("quick" to "Quick", "token" to "Token", "external" to "外部").forEach { (id, label) ->
+                            FilterChip(selected = mode == id, onClick = { mode = id }, label = { Text(label) })
+                        }
+                    }
+                    Text("传输协议", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("auto" to "auto", "http2" to "http2", "quic" to "quic").forEach { (id, label) ->
+                            FilterChip(selected = protocol == id, onClick = { protocol = id }, label = { Text(label) })
+                        }
+                    }
+                    if (mode == "token") {
+                        OutlinedTextField(
+                            value = token,
+                            onValueChange = { token = it },
+                            label = { Text("Tunnel Token（留空保持原 Token）") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                        )
+                    }
+                    if (mode == "token" || mode == "external") {
+                        OutlinedTextField(
+                            value = customUrl,
+                            onValueChange = { customUrl = it },
+                            label = { Text("固定公网 URL") },
+                            placeholder = { Text("https://agy.yourdomain.com") },
+                            singleLine = true,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onUpdateCloudflaredConfig(mode, token.ifBlank { null }, customUrl.ifBlank { null }, protocol)
+                        showTunnelConfigDialog = false
+                    },
+                ) { Text("保存并应用") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showTunnelConfigDialog = false }) { Text("取消") }
+            },
+        )
     }
 
     if (showAddMcpDialog) {

@@ -14,12 +14,29 @@ export interface PairingCode {
   expiresAt: number;
 }
 
+export interface PairingRateLimitStatus {
+  allowed: boolean;
+  retryAfterSec: number;
+}
+
+interface PairingAttemptRecord {
+  failures: number;
+  windowStartedAt: number;
+  lockedUntil: number;
+}
+
 const STATE_DIR = path.join(os.homedir(), '.antigravity-remote');
 const AUTH_FILE = path.join(STATE_DIR, 'bridge-auth.json');
+const PAIR_WINDOW_MS = 5 * 60 * 1000;
+const PAIR_MAX_ATTEMPTS = 5;
+const PAIR_LOCK_SHORT_MS = 60 * 1000;
+const PAIR_LOCK_LONG_MS = 5 * 60 * 1000;
 
 export class AuthManager {
   private token: string;
   private pairing: PairingCode;
+  private pairingAttempts = new Map<string, PairingAttemptRecord>();
+  private consecutiveGlobalFailures = 0;
 
   constructor() {
     fs.mkdirSync(STATE_DIR, { recursive: true });
@@ -65,6 +82,7 @@ export class AuthManager {
       code,
       expiresAt: Date.now() + ttlMs,
     };
+    this.consecutiveGlobalFailures = 0;
     return this.pairing;
   }
 
@@ -73,6 +91,49 @@ export class AuthManager {
       return this.generatePairingCode();
     }
     return this.pairing;
+  }
+
+  public checkPairingRateLimit(clientKey: string): PairingRateLimitStatus {
+    const now = Date.now();
+    const rec = this.pairingAttempts.get(clientKey);
+    if (!rec) return { allowed: true, retryAfterSec: 0 };
+    if (rec.lockedUntil > now) {
+      return {
+        allowed: false,
+        retryAfterSec: Math.max(1, Math.ceil((rec.lockedUntil - now) / 1000)),
+      };
+    }
+    if (now - rec.windowStartedAt > PAIR_WINDOW_MS) {
+      this.pairingAttempts.delete(clientKey);
+    }
+    return { allowed: true, retryAfterSec: 0 };
+  }
+
+  public recordPairingFailure(clientKey: string): void {
+    const now = Date.now();
+    const prev = this.pairingAttempts.get(clientKey);
+    const rec: PairingAttemptRecord =
+      prev && now - prev.windowStartedAt <= PAIR_WINDOW_MS
+        ? { ...prev, failures: prev.failures + 1 }
+        : { failures: 1, windowStartedAt: now, lockedUntil: 0 };
+
+    if (rec.failures >= PAIR_MAX_ATTEMPTS * 2) {
+      rec.lockedUntil = now + PAIR_LOCK_LONG_MS;
+    } else if (rec.failures >= PAIR_MAX_ATTEMPTS) {
+      rec.lockedUntil = now + PAIR_LOCK_SHORT_MS;
+    }
+    this.pairingAttempts.set(clientKey, rec);
+
+    this.consecutiveGlobalFailures += 1;
+    if (this.consecutiveGlobalFailures >= 10) {
+      // Rotate pairing code after sustained brute-force attempts
+      this.generatePairingCode();
+    }
+  }
+
+  public resetPairingFailures(clientKey: string): void {
+    this.pairingAttempts.delete(clientKey);
+    this.consecutiveGlobalFailures = 0;
   }
 
   public verifyPairingCode(code: string): boolean {

@@ -97,7 +97,7 @@ fun QrScannerDialog(
                             .border(2.5.dp, Color.White.copy(alpha = 0.9f), RoundedCornerShape(28.dp)),
                     )
                     Text(
-                        text = "对准电脑终端或配对页面上的 Tailscale 二维码",
+                        text = "对准电脑终端或 /pair 配对页面上的二维码",
                         style = MaterialTheme.typography.bodyMedium,
                         color = Color.White,
                         modifier = Modifier

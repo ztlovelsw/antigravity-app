@@ -47,8 +47,10 @@ fun formatCompactTokens(tokens: Int): String {
     }
 }
 
-fun formatResetCountdown(resetTimeMs: Long?, nowMs: Long): String {
-    if (resetTimeMs == null) return "等待同步重置时间"
+fun formatResetCountdown(resetTimeMs: Long?, nowMs: Long, remainingPercent: Double = 100.0): String {
+    if (resetTimeMs == null) {
+        return if (remainingPercent >= 99.95) "已满额 · 使用后开始计时" else "等待同步重置时间"
+    }
     val diff = resetTimeMs - nowMs
     val fmt = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
     val wall = fmt.format(Date(resetTimeMs))
@@ -430,17 +432,39 @@ private fun TokenMetricCell(label: String, value: String) {
     }
 }
 
+fun selectPrimaryQuotaBucket(quota: QuotaSummary?, selectedModel: String = ""): QuotaBucketItem? {
+    val list = quota?.buckets.orEmpty()
+    if (list.isEmpty()) return null
+
+    val lowerModel = selectedModel.lowercase()
+    val targetPool = when {
+        lowerModel.contains("claude") || lowerModel.contains("gpt") -> "claude"
+        lowerModel.contains("argon") -> if (list.any { it.pool == "argon" }) "argon" else "gemini"
+        lowerModel.isNotBlank() -> "gemini"
+        else -> null
+    }
+
+    val poolBuckets = if (targetPool != null) {
+        list.filter { it.pool == targetPool }.ifEmpty { list }
+    } else {
+        list
+    }
+    val candidates = poolBuckets.filter { it.status != "reset" }.ifEmpty { poolBuckets }
+    return candidates.minWithOrNull(
+        compareBy<QuotaBucketItem> { it.remainingPercent }
+            .thenBy { if (it.windowType == "5h") 0 else 1 },
+    )
+}
+
 @Composable
 fun QuotaIconButton(
     quota: QuotaSummary?,
+    selectedModel: String = "",
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val primaryBucket = remember(quota) {
-        val list = quota?.buckets.orEmpty()
-        list.firstOrNull { it.status == "active" && it.windowType == "5h" }
-            ?: list.firstOrNull { it.status == "active" }
-            ?: list.firstOrNull()
+    val primaryBucket = remember(quota, selectedModel) {
+        selectPrimaryQuotaBucket(quota, selectedModel)
     }
 
     val pct = primaryBucket?.remainingPercent?.toFloat()
@@ -457,7 +481,7 @@ fun QuotaIconButton(
     ) {
         Icon(
             Icons.Rounded.Bolt,
-            contentDescription = if (pct != null) "剩余额度 ${String.format(Locale.US, "%.0f%%", pct)}" else "剩余额度",
+            contentDescription = if (pct != null) "${primaryBucket?.label ?: "剩余额度"} ${String.format(Locale.US, "%.0f%%", pct)}" else "剩余额度",
             tint = tint,
             modifier = Modifier.size(19.dp),
         )
@@ -467,14 +491,12 @@ fun QuotaIconButton(
 @Composable
 fun QuotaBadgeChip(
     quota: QuotaSummary?,
+    selectedModel: String = "",
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val primaryBucket = remember(quota) {
-        val list = quota?.buckets.orEmpty()
-        list.firstOrNull { it.status == "active" && it.windowType == "5h" }
-            ?: list.firstOrNull { it.status == "active" }
-            ?: list.firstOrNull()
+    val primaryBucket = remember(quota, selectedModel) {
+        selectPrimaryQuotaBucket(quota, selectedModel)
     }
 
     val pct = primaryBucket?.remainingPercent?.toFloat()
@@ -550,15 +572,20 @@ fun QuotaSectionCard(
         },
     ) {
         if (quota == null || !quota.available || quota.buckets.isEmpty()) {
+            val emptyMessage = if (!quota?.error.isNullOrBlank()) {
+                "实时获取额度失败：${quota?.error}\n请确认电脑端 agy CLI 已登录并可正常联网"
+            } else {
+                "暂未读取到额度数据，请点击右上角刷新从电脑端 agy CLI 获取最新额度"
+            }
             Text(
-                text = "暂未读取到额度采样数据，请确认电脑端 Antigravity 正在运行并产生会话记录",
+                text = emptyMessage,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(16.dp),
             )
         } else {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                if (quota.accountEmail.isNotBlank() || quota.fetchedAtMs != null) {
+                if (quota.accountEmail.isNotBlank() || quota.updatedAtMs != null || quota.fetchedAtMs != null) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -582,16 +609,39 @@ fun QuotaSectionCard(
                         } else {
                             Spacer(Modifier.weight(1f))
                         }
-                        quota.fetchedAtMs?.let { syncedMs ->
-                            val syncText = remember(syncedMs) {
-                                SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(syncedMs))
+                        val sampleMs = quota.updatedAtMs ?: quota.fetchedAtMs
+                        sampleMs?.let { tsMs ->
+                            val isFallback = quota.source == "powertools-fallback"
+                            val syncText = remember(tsMs, isFallback, quota.isStale) {
+                                val pattern = if (isFallback) "MM-dd HH:mm" else "HH:mm:ss"
+                                val formatted = SimpleDateFormat(pattern, Locale.getDefault()).format(Date(tsMs))
+                                when {
+                                    isFallback -> "离线快照 $formatted"
+                                    quota.isStale -> "缓存 $formatted"
+                                    else -> "实时 $formatted"
+                                }
                             }
                             Text(
-                                text = "同步 $syncText",
+                                text = syncText,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                                color = if (isFallback || quota.isStale) GeminiAmber else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
                             )
                         }
+                    }
+                }
+
+                if (quota.error.isNotBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "本次实时刷新失败，当前显示缓存数据：${quota.error}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        )
                     }
                 }
 
@@ -676,7 +726,7 @@ private fun QuotaBucketRow(
             )
             Spacer(Modifier.width(5.dp))
             Text(
-                text = formatResetCountdown(bucket.resetTimeMs, nowMs),
+                text = formatResetCountdown(bucket.resetTimeMs, nowMs, bucket.remainingPercent),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.weight(1f),
@@ -701,7 +751,8 @@ fun QuotaDetailSheet(
     onRefresh: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()

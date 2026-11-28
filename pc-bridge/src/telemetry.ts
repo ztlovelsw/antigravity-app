@@ -1,8 +1,12 @@
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { promisify } from 'node:util';
 import { AGY_DATA_DIR } from './config.js';
+
+const execFileAsync = promisify(execFile);
 
 export interface ContextCategoryItem {
   key: string;
@@ -39,6 +43,9 @@ export interface QuotaBucketItem {
   resetAtIso: string | null;
   lastUpdatedMs: number | null;
   status: 'active' | 'reset' | 'unknown';
+  groupName?: string;
+  modelsDescription?: string;
+  description?: string;
 }
 
 export interface QuotaSummary {
@@ -46,6 +53,9 @@ export interface QuotaSummary {
   accountEmail: string;
   updatedAtMs: number | null;
   fetchedAtMs: number;
+  source: 'cli' | 'cache' | 'powertools-fallback' | 'none';
+  isStale: boolean;
+  error?: string;
   buckets: QuotaBucketItem[];
 }
 
@@ -338,30 +348,92 @@ interface RawQuotaSample {
   checkpoints?: RawQuotaCheckpoint[];
 }
 
-function classifyQuotaBucket(bucketId: string): {
+interface CliUsageBucket {
+  id?: string;
+  name?: string;
+  description?: string;
+  window?: string;
+  remaining_fraction?: number;
+  reset_time?: string;
+}
+
+interface CliUsageGroup {
+  name?: string;
+  description?: string;
+  buckets?: CliUsageBucket[];
+}
+
+interface CliUsageOutput {
+  status?: string;
+  error?: string;
+  command?: {
+    name?: string;
+    data?: {
+      description?: string;
+      groups?: CliUsageGroup[];
+    };
+  };
+}
+
+const LIVE_QUOTA_CACHE_TTL_MS = 90_000;
+const LIVE_QUOTA_STALE_MS = 5 * 60_000;
+const MIN_FORCE_REFRESH_COOLDOWN_MS = 4_000;
+const POOL_ORDER: Record<QuotaBucketItem['pool'], number> = { gemini: 0, claude: 1, argon: 2, other: 3 };
+const WINDOW_ORDER: Record<QuotaBucketItem['windowType'], number> = { '5h': 0, weekly: 1, other: 2 };
+
+let liveQuotaCache: QuotaSummary | null = null;
+let quotaCacheDirty = false;
+let inFlightQuotaFetch: Promise<QuotaSummary> | null = null;
+let lastCliError = '';
+
+function classifyQuotaBucket(
+  bucketId: string,
+  groupName = '',
+  explicitWindow = '',
+): {
   label: string;
   pool: 'gemini' | 'claude' | 'argon' | 'other';
   windowType: '5h' | 'weekly' | 'other';
 } {
-  const lower = bucketId.toLowerCase();
-  const windowType: '5h' | 'weekly' | 'other' = lower.includes('weekly')
-    ? 'weekly'
-    : lower.includes('5h')
-      ? '5h'
-      : 'other';
+  const lowerId = bucketId.toLowerCase();
+  const combined = `${groupName} ${bucketId}`.toLowerCase();
+  const winLower = explicitWindow.toLowerCase();
+  const windowType: '5h' | 'weekly' | 'other' =
+    winLower === 'weekly' || lowerId.includes('weekly')
+      ? 'weekly'
+      : winLower === '5h' || lowerId.includes('5h')
+        ? '5h'
+        : 'other';
 
   const windowLabel = windowType === 'weekly' ? '每周额度' : windowType === '5h' ? '5小时额度' : '额度';
 
-  if (lower.includes('argon')) {
+  if (/\bargon\b/.test(combined)) {
     return { label: `Argon ${windowLabel}`, pool: 'argon', windowType };
   }
-  if (lower.includes('3p') || lower.includes('claude') || lower.includes('gpt')) {
+  if (/\b3p\b|claude|gpt/.test(combined)) {
     return { label: `Claude / GPT ${windowLabel}`, pool: 'claude', windowType };
   }
-  if (lower.includes('gemini')) {
+  if (/gemini/.test(combined)) {
     return { label: `Gemini ${windowLabel}`, pool: 'gemini', windowType };
   }
-  return { label: `${bucketId}`, pool: 'other', windowType };
+  const fallbackBase = groupName.trim() || bucketId;
+  return { label: windowType === 'other' ? fallbackBase : `${fallbackBase} ${windowLabel}`, pool: 'other', windowType };
+}
+
+function formatQuotaPercent(fraction: number): number {
+  const clamped = Math.max(0, Math.min(1, fraction));
+  if (clamped >= 1) return 100;
+  if (clamped <= 0) return 0;
+  const rounded = Number((clamped * 100).toFixed(1));
+  if (rounded >= 100) return 99.9;
+  if (rounded <= 0) return 0.1;
+  return rounded;
+}
+
+function sortQuotaBuckets(buckets: QuotaBucketItem[]): QuotaBucketItem[] {
+  return buckets.sort(
+    (a, b) => POOL_ORDER[a.pool] - POOL_ORDER[b.pool] || WINDOW_ORDER[a.windowType] - WINDOW_ORDER[b.windowType],
+  );
 }
 
 function findPowertoolsDataDir(): string | null {
@@ -388,32 +460,185 @@ function findPowertoolsDataDir(): string | null {
   return bestDir;
 }
 
-export function getQuotaSummary(now = Date.now()): QuotaSummary {
-  const dataDir = findPowertoolsDataDir();
-  if (!dataDir) {
-    return { available: false, accountEmail: '', updatedAtMs: null, fetchedAtMs: now, buckets: [] };
-  }
-
-  let accountEmail = '';
+function readTimelineEmail(dataDir: string | null): string {
+  if (!dataDir) return '';
   try {
     const timelinePath = path.join(dataDir, 'account-timeline.json');
     if (fs.existsSync(timelinePath)) {
       const timeline = JSON.parse(fs.readFileSync(timelinePath, 'utf8')) as Array<{ email?: string; sinceMs?: number }>;
       if (Array.isArray(timeline) && timeline.length > 0) {
         const latest = [...timeline].sort((a, b) => Number(a.sinceMs ?? 0) - Number(b.sinceMs ?? 0)).at(-1);
-        if (latest?.email) accountEmail = String(latest.email).trim().toLowerCase();
+        if (latest?.email) return String(latest.email).trim().toLowerCase();
       }
     }
   } catch {
     // ignore timeline parse error
   }
+  return '';
+}
+
+/**
+ * Reads the active Google account email logged by the latest agy CLI invocation.
+ * Avoids touching raw OS credential blobs while keeping multi-account attribution accurate.
+ */
+function readActiveCliEmail(): string {
+  const logDir = path.join(AGY_DATA_DIR, 'log');
+  if (!fs.existsSync(logDir)) return '';
+  try {
+    const entries = fs
+      .readdirSync(logDir, { withFileTypes: true })
+      .filter((d) => d.isFile() && /^cli-.*\.log$/i.test(d.name))
+      .map((d) => {
+        const fullPath = path.join(logDir, d.name);
+        try {
+          return { fullPath, mtimeMs: fs.statSync(fullPath).mtimeMs };
+        } catch {
+          return null;
+        }
+      })
+      .filter((x): x is { fullPath: string; mtimeMs: number } => x !== null)
+      .sort((a, b) => b.mtimeMs - a.mtimeMs)
+      .slice(0, 4);
+
+    for (const entry of entries) {
+      let fd: number | null = null;
+      try {
+        fd = fs.openSync(entry.fullPath, 'r');
+        const buf = Buffer.allocUnsafe(24 * 1024);
+        const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+        const head = buf.subarray(0, bytesRead).toString('utf8');
+        const matches = [...head.matchAll(/applyAuthResult:\s*email=([^\s,]+)/g)];
+        const lastMatch = matches.at(-1)?.[1]?.trim().toLowerCase();
+        if (lastMatch && lastMatch.includes('@')) return lastMatch;
+      } catch {
+        // ignore unreadable log
+      } finally {
+        if (fd !== null) {
+          try {
+            fs.closeSync(fd);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore log dir error
+  }
+  return '';
+}
+
+function parseCliJsonPayload(stdout: string): CliUsageOutput {
+  const trimmed = stdout.trim();
+  if (!trimmed) throw new Error('agy /usage returned empty output');
+  try {
+    return JSON.parse(trimmed) as CliUsageOutput;
+  } catch {
+    const firstBrace = trimmed.indexOf('{');
+    const lastBrace = trimmed.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      return JSON.parse(trimmed.slice(firstBrace, lastBrace + 1)) as CliUsageOutput;
+    }
+    throw new Error('agy /usage returned non-JSON output');
+  }
+}
+
+function normalizeCliUsage(output: CliUsageOutput, now: number): QuotaSummary {
+  const groups = output?.command?.data?.groups;
+  if (!Array.isArray(groups) || groups.length === 0) {
+    throw new Error(output?.error || 'agy /usage did not return quota groups');
+  }
+
+  const buckets: QuotaBucketItem[] = [];
+  for (const group of groups) {
+    const groupName = typeof group?.name === 'string' ? group.name.trim() : '';
+    const modelsDescription = typeof group?.description === 'string' ? group.description.trim() : '';
+    for (const bucket of Array.isArray(group?.buckets) ? group.buckets : []) {
+      const bucketId = typeof bucket?.id === 'string' ? bucket.id.trim() : '';
+      const rawFrac =
+        typeof bucket?.remaining_fraction === 'number' && Number.isFinite(bucket.remaining_fraction)
+          ? Math.max(0, Math.min(1, bucket.remaining_fraction))
+          : null;
+      if (!bucketId || rawFrac == null) continue;
+
+      const meta = classifyQuotaBucket(bucketId, groupName, typeof bucket?.window === 'string' ? bucket.window : '');
+      const desc = typeof bucket?.description === 'string' ? bucket.description.trim() : '';
+
+      // Borrowed from agy-powertools: epoch-0 / empty-desc at 100% means unstarted cycle (no reset countdown yet).
+      const parsedReset = typeof bucket?.reset_time === 'string' ? Date.parse(bucket.reset_time) : Number.NaN;
+      const resetTimeMs =
+        !Number.isFinite(parsedReset) || parsedReset <= 0 || (rawFrac >= 1 && !desc) ? null : parsedReset;
+
+      const status: QuotaBucketItem['status'] =
+        resetTimeMs != null && resetTimeMs <= now ? 'reset' : 'active';
+
+      buckets.push({
+        id: bucketId,
+        label: meta.label,
+        pool: meta.pool,
+        windowType: meta.windowType,
+        remainingFraction: rawFrac,
+        remainingPercent: formatQuotaPercent(rawFrac),
+        resetTimeMs,
+        resetAtIso: resetTimeMs != null ? new Date(resetTimeMs).toISOString() : null,
+        lastUpdatedMs: now,
+        status,
+        ...(groupName ? { groupName } : {}),
+        ...(modelsDescription ? { modelsDescription } : {}),
+        ...(desc ? { description: desc } : {}),
+      });
+    }
+  }
+
+  if (buckets.length === 0) {
+    throw new Error('agy /usage returned empty quota buckets');
+  }
+
+  const accountEmail = readActiveCliEmail() || readTimelineEmail(findPowertoolsDataDir());
+  return {
+    available: true,
+    accountEmail,
+    updatedAtMs: now,
+    fetchedAtMs: now,
+    source: 'cli',
+    isStale: false,
+    buckets: sortQuotaBuckets(buckets),
+  };
+}
+
+function getPowertoolsFallbackQuota(now = Date.now(), cliError = ''): QuotaSummary {
+  const dataDir = findPowertoolsDataDir();
+  const cliEmail = readActiveCliEmail();
+  if (!dataDir) {
+    return {
+      available: false,
+      accountEmail: cliEmail,
+      updatedAtMs: null,
+      fetchedAtMs: now,
+      source: 'none',
+      isStale: true,
+      ...(cliError ? { error: cliError } : {}),
+      buckets: [],
+    };
+  }
+
+  let accountEmail = cliEmail || readTimelineEmail(dataDir);
 
   let samples: RawQuotaSample[] = [];
   try {
     const parsed = JSON.parse(fs.readFileSync(path.join(dataDir, 'quota-samples.json'), 'utf8'));
     if (Array.isArray(parsed)) samples = parsed as RawQuotaSample[];
   } catch {
-    return { available: false, accountEmail, updatedAtMs: null, fetchedAtMs: now, buckets: [] };
+    return {
+      available: false,
+      accountEmail,
+      updatedAtMs: null,
+      fetchedAtMs: now,
+      source: 'none',
+      isStale: true,
+      ...(cliError ? { error: cliError } : {}),
+      buckets: [],
+    };
   }
 
   const scoped = accountEmail
@@ -421,7 +646,6 @@ export function getQuotaSummary(now = Date.now()): QuotaSummary {
     : samples;
   const effectiveSamples = scoped.length > 0 ? scoped : samples;
 
-  // Keep the latest sample per bucketId
   const latestByBucket = new Map<string, RawQuotaSample>();
   for (const sample of effectiveSamples) {
     if (!sample || typeof sample.id !== 'string') continue;
@@ -448,7 +672,10 @@ export function getQuotaSummary(now = Date.now()): QuotaSummary {
 
   for (const [bucketId, sample] of latestByBucket.entries()) {
     const meta = classifyQuotaBucket(bucketId);
-    const resetTimeMs = typeof sample.resetTimeMs === 'number' && Number.isFinite(sample.resetTimeMs) ? sample.resetTimeMs : null;
+    const rawResetMs =
+      typeof sample.resetTimeMs === 'number' && Number.isFinite(sample.resetTimeMs) && sample.resetTimeMs > 0
+        ? sample.resetTimeMs
+        : null;
     const lastAt = typeof sample.lastAt === 'number' && Number.isFinite(sample.lastAt) ? sample.lastAt : null;
 
     if (lastAt != null && (maxUpdatedAt == null || lastAt > maxUpdatedAt)) {
@@ -457,13 +684,14 @@ export function getQuotaSummary(now = Date.now()): QuotaSummary {
 
     const checkpoints = Array.isArray(sample.checkpoints) ? sample.checkpoints : [];
     const latestCp = checkpoints.length > 0 ? checkpoints[checkpoints.length - 1] : null;
-    const rawFrac = typeof latestCp?.fraction === 'number' && Number.isFinite(latestCp.fraction)
-      ? Math.max(0, Math.min(1, latestCp.fraction))
-      : 1;
+    const rawFrac =
+      typeof latestCp?.fraction === 'number' && Number.isFinite(latestCp.fraction)
+        ? Math.max(0, Math.min(1, latestCp.fraction))
+        : 1;
 
-    const isReset = resetTimeMs != null && resetTimeMs <= now;
+    const isReset = rawResetMs != null && rawResetMs <= now;
     const effectiveFraction = isReset ? 1 : rawFrac;
-    const remainingPercent = Number((effectiveFraction * 100).toFixed(1));
+    const resetTimeMs = effectiveFraction >= 1 && isReset ? null : rawResetMs;
 
     buckets.push({
       id: bucketId,
@@ -471,23 +699,138 @@ export function getQuotaSummary(now = Date.now()): QuotaSummary {
       pool: meta.pool,
       windowType: meta.windowType,
       remainingFraction: effectiveFraction,
-      remainingPercent,
+      remainingPercent: formatQuotaPercent(effectiveFraction),
       resetTimeMs,
       resetAtIso: resetTimeMs != null ? new Date(resetTimeMs).toISOString() : null,
       lastUpdatedMs: lastAt,
-      status: resetTimeMs == null ? 'unknown' : isReset ? 'reset' : 'active',
+      status: resetTimeMs == null ? (isReset ? 'reset' : 'unknown') : isReset ? 'reset' : 'active',
     });
   }
-
-  const poolOrder: Record<string, number> = { gemini: 0, claude: 1, argon: 2, other: 3 };
-  const winOrder: Record<string, number> = { '5h': 0, weekly: 1, other: 2 };
-  buckets.sort((a, b) => (poolOrder[a.pool] - poolOrder[b.pool]) || (winOrder[a.windowType] - winOrder[b.windowType]));
 
   return {
     available: buckets.length > 0,
     accountEmail,
     updatedAtMs: maxUpdatedAt,
     fetchedAtMs: now,
-    buckets,
+    source: buckets.length > 0 ? 'powertools-fallback' : 'none',
+    isStale: true,
+    ...(cliError ? { error: cliError } : {}),
+    buckets: sortQuotaBuckets(buckets),
   };
+}
+
+async function fetchLiveQuotaFromCli(): Promise<QuotaSummary> {
+  const { stdout } = await execFileAsync(
+    'agy',
+    ['--output-format', 'json', '--print-timeout', '25s', '--print=/usage'],
+    {
+      cwd: os.tmpdir(),
+      timeout: 28_000,
+      windowsHide: true,
+      maxBuffer: 2 * 1024 * 1024,
+    },
+  );
+  const parsed = parseCliJsonPayload(stdout);
+  return normalizeCliUsage(parsed, Date.now());
+}
+
+function triggerBackgroundQuotaRefresh(): void {
+  if (inFlightQuotaFetch) return;
+  void getQuotaSummaryLive({ forceRefresh: true }).catch(() => {
+    // errors recorded into lastCliError inside getQuotaSummaryLive
+  });
+}
+
+export function invalidateQuotaCache(triggerRefresh = false): void {
+  quotaCacheDirty = true;
+  if (triggerRefresh) {
+    triggerBackgroundQuotaRefresh();
+  }
+}
+
+/**
+ * Non-blocking quota snapshot for fast endpoints like /api/status.
+ * Triggers an asynchronous live CLI refresh when cold, dirty, or stale.
+ */
+export function getQuotaSummary(now = Date.now()): QuotaSummary {
+  if (liveQuotaCache) {
+    const age = now - (liveQuotaCache.updatedAtMs ?? now);
+    const needsRefresh = quotaCacheDirty || age > LIVE_QUOTA_CACHE_TTL_MS;
+    if (needsRefresh) {
+      triggerBackgroundQuotaRefresh();
+    }
+    return {
+      ...liveQuotaCache,
+      fetchedAtMs: now,
+      source: 'cache',
+      isStale: quotaCacheDirty || age > LIVE_QUOTA_STALE_MS,
+      ...(lastCliError ? { error: lastCliError } : {}),
+    };
+  }
+
+  triggerBackgroundQuotaRefresh();
+  return getPowertoolsFallbackQuota(now, lastCliError);
+}
+
+/**
+ * Live quota fetcher using `agy --print=/usage --output-format=json` (zero-token CLI command).
+ * Deduplicates concurrent refreshes via singleflight and falls back cleanly on error.
+ */
+export async function getQuotaSummaryLive(options: { forceRefresh?: boolean } = {}): Promise<QuotaSummary> {
+  const now = Date.now();
+  const forceRefresh = Boolean(options.forceRefresh);
+
+  if (liveQuotaCache) {
+    const age = now - (liveQuotaCache.updatedAtMs ?? 0);
+    if (!forceRefresh && !quotaCacheDirty && age < LIVE_QUOTA_CACHE_TTL_MS) {
+      return {
+        ...liveQuotaCache,
+        fetchedAtMs: now,
+        source: 'cache',
+        isStale: false,
+        ...(lastCliError ? { error: lastCliError } : {}),
+      };
+    }
+    if (forceRefresh && !quotaCacheDirty && !inFlightQuotaFetch && age < MIN_FORCE_REFRESH_COOLDOWN_MS) {
+      return {
+        ...liveQuotaCache,
+        fetchedAtMs: now,
+        source: 'cache',
+        isStale: false,
+        ...(lastCliError ? { error: lastCliError } : {}),
+      };
+    }
+  }
+
+  if (inFlightQuotaFetch) {
+    return inFlightQuotaFetch;
+  }
+
+  inFlightQuotaFetch = (async () => {
+    try {
+      const fresh = await fetchLiveQuotaFromCli();
+      liveQuotaCache = fresh;
+      quotaCacheDirty = false;
+      lastCliError = '';
+      return fresh;
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      lastCliError = errMsg;
+      const errNow = Date.now();
+      if (liveQuotaCache) {
+        return {
+          ...liveQuotaCache,
+          fetchedAtMs: errNow,
+          source: 'cache',
+          isStale: true,
+          error: errMsg,
+        };
+      }
+      return getPowertoolsFallbackQuota(errNow, errMsg);
+    } finally {
+      inFlightQuotaFetch = null;
+    }
+  })();
+
+  return inFlightQuotaFetch;
 }

@@ -1,7 +1,7 @@
 @echo off
 chcp 65001 >nul
 setlocal
-title Antigravity Remote - PC Bridge (Tailscale)
+title Antigravity Remote - PC Bridge (Tailscale + Cloudflared)
 
 cd /d "%~dp0pc-bridge"
 
@@ -22,20 +22,18 @@ if not exist "node_modules" (
     )
 )
 
-if not exist "dist\index.js" (
-    echo [Antigravity Bridge] Building TypeScript...
-    call npm run build
-    if errorlevel 1 (
-        echo [ERROR] npm run build failed.
-        pause
-        exit /b 1
-    )
+echo [Antigravity Bridge] Building TypeScript...
+call npm run build
+if errorlevel 1 (
+    echo [ERROR] npm run build failed.
+    pause
+    exit /b 1
 )
 
-echo [Antigravity Bridge] Starting Tailscale PC Bridge...
-echo [Tip] Open http://127.0.0.1:18765/pair in browser for QR code pairing.
+echo [Antigravity Bridge] Starting PC Bridge...
+echo [Tip] Open http://127.0.0.1:18765/pair in browser for QR code and Cloudflared tunnel controls.
 echo.
-node --no-warnings dist\index.js
+node --no-warnings dist\index.js %*
 
 echo.
 echo [Antigravity Bridge] Bridge process stopped (exit code %errorlevel%).

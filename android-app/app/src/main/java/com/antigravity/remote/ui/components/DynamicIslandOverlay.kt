@@ -106,6 +106,17 @@ private fun phaseToChip(phase: String): String = when (phase) {
     else -> "运行中"
 }
 
+private fun parseIslandTimestampMs(raw: String): Long {
+    val trimmed = raw.trim()
+    if (trimmed.isBlank()) return 0L
+    val normalized = trimmed.replace(' ', 'T')
+    return runCatching {
+        java.time.OffsetDateTime.parse(normalized).toInstant().toEpochMilli()
+    }.getOrElse {
+        runCatching { Instant.parse(normalized).toEpochMilli() }.getOrDefault(0L)
+    }
+}
+
 fun collectActiveIslandSessions(state: MainUiState): List<ActiveIslandSession> {
     val result = mutableListOf<ActiveIslandSession>()
     val seenRunIds = mutableSetOf<String>()
@@ -142,7 +153,7 @@ fun collectActiveIslandSessions(state: MainUiState): List<ActiveIslandSession> {
         if (run.runId in seenRunIds) continue
         seenRunIds.add(run.runId)
         run.conversationId?.let { seenConvIds.add(it) }
-        val startedMs = runCatching { Instant.parse(run.startedAt).toEpochMilli() }.getOrDefault(System.currentTimeMillis())
+        val startedMs = parseIslandTimestampMs(run.startedAt)
         val statusText = when (run.phase) {
             "thinking" -> "深度思考中"
             "tool" -> run.lastTool?.let { "调用 $it" } ?: "执行工具中"
@@ -165,9 +176,9 @@ fun collectActiveIslandSessions(state: MainUiState): List<ActiveIslandSession> {
         )
     }
 
-    // 3. Any PC conversations currently marked notFullyIdle
+    // 3. Any PC conversations currently marked notFullyIdle (excluding explicitly IDLE rows)
     for (conv in state.conversations) {
-        if (!conv.notFullyIdle) continue
+        if (!conv.notFullyIdle || conv.status.equals("CASCADE_RUN_STATUS_IDLE", ignoreCase = true)) continue
         if (conv.id in seenConvIds) continue
         seenConvIds.add(conv.id)
         result.add(
@@ -175,11 +186,11 @@ fun collectActiveIslandSessions(state: MainUiState): List<ActiveIslandSession> {
                 key = "conv-${conv.id}",
                 runId = null,
                 conversationId = conv.id,
-                title = conv.title.ifBlank { "活跃对话" },
+                title = conv.displayTitle,
                 statusText = "电脑端进行中",
                 chipText = "进行中",
                 workspace = shortWorkspaceName(conv.workspaces.firstOrNull().orEmpty()),
-                startedAtMs = System.currentTimeMillis(),
+                startedAtMs = parseIslandTimestampMs(conv.lastModifiedTime),
                 progress = 55,
                 isLocal = false,
             ),
@@ -521,7 +532,7 @@ private fun CompactSessionIslandContent(
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        if (primary.runId != null) {
+        if (primary.runId != null && primary.startedAtMs > 0L) {
             Text(
                 text = formatElapsedMmSs(primary.startedAtMs, nowMs),
                 style = MaterialTheme.typography.labelSmall,
@@ -624,13 +635,15 @@ private fun ExpandedSessionIslandContent(
                         )
                     }
                     if (sess.runId != null) {
-                        Text(
-                            text = formatElapsedMmSs(sess.startedAtMs, nowMs),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color(0xFF8BE2A8),
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Spacer(Modifier.width(6.dp))
+                        if (sess.startedAtMs > 0L) {
+                            Text(
+                                text = formatElapsedMmSs(sess.startedAtMs, nowMs),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFF8BE2A8),
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Spacer(Modifier.width(6.dp))
+                        }
                         IconButton(
                             onClick = { onAbortRun(sess.runId) },
                             modifier = Modifier.size(30.dp),

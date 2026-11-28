@@ -423,6 +423,7 @@ fun ChatScreen(
                         // 6. Quota & Reset Time (icon-only bolt, click reveals quota detail sheet)
                         QuotaIconButton(
                             quota = state.quotaSummary,
+                            selectedModel = state.selectedModel,
                             onClick = {
                                 onRefreshQuota(false)
                                 showQuotaSheet = true

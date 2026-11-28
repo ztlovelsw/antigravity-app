@@ -1,27 +1,165 @@
 package com.antigravity.remote.data
 
 import kotlinx.serialization.Serializable
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+
+@Serializable
+enum class TransportChannel {
+    AUTO,
+    TAILSCALE,
+    CLOUDFLARED,
+}
+
+fun normalizeTunnelBaseUrl(raw: String?): String? {
+    val trimmed = raw?.trim()?.trim('"', '\'')?.trimEnd('/').orEmpty()
+    if (trimmed.isBlank()) return null
+    val withScheme = if (trimmed.startsWith("http://", ignoreCase = true) ||
+        trimmed.startsWith("https://", ignoreCase = true)
+    ) {
+        trimmed
+    } else {
+        "https://$trimmed"
+    }
+    val httpUrl = withScheme.toHttpUrlOrNull() ?: return null
+    val isDefaultPort = (httpUrl.isHttps && httpUrl.port == 443) || (!httpUrl.isHttps && httpUrl.port == 80)
+    return if (isDefaultPort) {
+        "${httpUrl.scheme}://${httpUrl.host}"
+    } else {
+        "${httpUrl.scheme}://${httpUrl.host}:${httpUrl.port}"
+    }
+}
+
+fun toWsUrl(baseUrl: String): String {
+    val clean = baseUrl.trim().trimEnd('/')
+    if (clean.isBlank()) return ""
+    val wsBase = when {
+        clean.startsWith("https://", ignoreCase = true) -> "wss://" + clean.substring(8)
+        clean.startsWith("http://", ignoreCase = true) -> "ws://" + clean.substring(7)
+        else -> "ws://$clean"
+    }
+    return "$wsBase/ws"
+}
+
+data class ParsedEndpoint(
+    val host: String,
+    val port: Int,
+    val useHttps: Boolean,
+    val tunnelUrl: String?,
+    val isTunnel: Boolean,
+) {
+    val baseUrl: String
+        get() {
+            val scheme = if (useHttps) "https" else "http"
+            val isDefault = (useHttps && port == 443) || (!useHttps && port == 80)
+            return if (isDefault) "$scheme://$host" else "$scheme://$host:$port"
+        }
+}
+
+fun parseEndpointInput(
+    rawInput: String,
+    portInput: String = "",
+    forceTunnel: Boolean = false,
+): ParsedEndpoint? {
+    val cleaned = rawInput.trim().trim('"', '\'').trimEnd('/')
+    if (cleaned.isBlank()) return null
+
+    val hasExplicitHttp = cleaned.startsWith("http://", ignoreCase = true)
+    val hasExplicitHttps = cleaned.startsWith("https://", ignoreCase = true)
+    val candidateUrl = when {
+        hasExplicitHttp || hasExplicitHttps -> cleaned
+        else -> {
+            val withoutPath = cleaned.substringBefore('/')
+            val looksLikeTryCloudflare = withoutPath.substringBefore(':').endsWith(".trycloudflare.com", ignoreCase = true)
+            if (forceTunnel || looksLikeTryCloudflare) "https://$withoutPath" else "http://$withoutPath"
+        }
+    }
+
+    val httpUrl = candidateUrl.toHttpUrlOrNull() ?: return null
+    val host = httpUrl.host
+    val hasExplicitPortInInput = cleaned.substringAfter("://", cleaned).substringBefore('/').contains(':')
+    val port = when {
+        hasExplicitPortInInput -> httpUrl.port
+        forceTunnel || httpUrl.isHttps -> if (httpUrl.isHttps) 443 else 80
+        else -> portInput.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: 18765
+    }
+    val useHttps = httpUrl.isHttps
+    val isTunnel = forceTunnel || useHttps || host.endsWith(".trycloudflare.com", ignoreCase = true)
+    val isDefault = (useHttps && port == 443) || (!useHttps && port == 80)
+    val scheme = if (useHttps) "https" else "http"
+    val normalizedUrl = if (isDefault) "$scheme://$host" else "$scheme://$host:$port"
+
+    return ParsedEndpoint(
+        host = host,
+        port = port,
+        useHttps = useHttps,
+        tunnelUrl = if (isTunnel) normalizedUrl else null,
+        isTunnel = isTunnel,
+    )
+}
 
 @Serializable
 data class HostProfile(
     val id: String,
     val name: String,
-    val host: String,
+    val host: String = "",
     val port: Int = 18765,
     val token: String,
+    val useHttps: Boolean = false,
+    val tunnelUrl: String? = null,
+    val preferredChannel: TransportChannel = TransportChannel.AUTO,
     val lastConnectedAt: Long = System.currentTimeMillis(),
 ) {
-    val baseUrl: String get() = "http://$host:$port"
-    val wsUrl: String get() = "ws://$host:$port/ws"
+    val normalizedTunnelUrl: String?
+        get() = normalizeTunnelBaseUrl(tunnelUrl)
+
+    val directBaseUrl: String?
+        get() {
+            val clean = host.trim().removePrefix("http://").removePrefix("https://").substringBefore("/").trimEnd('/')
+            if (clean.isBlank()) return null
+            val tunnelHost = normalizedTunnelUrl?.substringAfter("://")?.substringBefore("/")?.substringBefore(":")
+            if (tunnelHost != null && clean.equals(tunnelHost, ignoreCase = true) && useHttps) {
+                return null
+            }
+            val scheme = if (useHttps) "https" else "http"
+            val defaultPort = if (useHttps) 443 else 80
+            return if (port > 0 && port != defaultPort) "$scheme://$clean:$port" else "$scheme://$clean"
+        }
+
+    val hasDirectChannel: Boolean get() = directBaseUrl != null
+    val hasTunnelChannel: Boolean get() = normalizedTunnelUrl != null
+    val hasMultipleChannels: Boolean get() = hasDirectChannel && hasTunnelChannel
+
+    val baseUrl: String
+        get() = when (preferredChannel) {
+            TransportChannel.CLOUDFLARED -> normalizedTunnelUrl ?: directBaseUrl ?: ""
+            TransportChannel.TAILSCALE -> directBaseUrl ?: normalizedTunnelUrl ?: ""
+            TransportChannel.AUTO -> directBaseUrl ?: normalizedTunnelUrl ?: ""
+        }
+
+    val wsUrl: String get() = toWsUrl(baseUrl)
+
+    val displayAddress: String
+        get() = when (preferredChannel) {
+            TransportChannel.CLOUDFLARED -> normalizedTunnelUrl ?: directBaseUrl ?: host
+            TransportChannel.TAILSCALE -> directBaseUrl?.removePrefix("http://")?.removePrefix("https://")
+                ?: normalizedTunnelUrl ?: host
+            TransportChannel.AUTO -> buildList {
+                directBaseUrl?.removePrefix("http://")?.removePrefix("https://")?.let { add(it) }
+                normalizedTunnelUrl?.let { add(it) }
+            }.joinToString(" · ").ifBlank { host }
+        }
 }
 
 @Serializable
 data class QrPairPayload(
     val v: Int = 1,
-    val host: String,
+    val host: String = "",
     val port: Int = 18765,
-    val token: String,
+    val token: String = "",
     val name: String = "Antigravity PC",
+    val useHttps: Boolean = false,
+    val tunnelUrl: String? = null,
+    val channel: String? = null,
 )
 
 @Serializable
@@ -34,6 +172,35 @@ data class PairExchangeResponse(
     val hostName: String = "",
     val tailscaleIp: String? = null,
     val port: Int = 18765,
+    val cloudflaredUrl: String? = null,
+    val cloudflaredAvailable: Boolean = false,
+    val error: String? = null,
+)
+
+@Serializable
+data class CloudflaredInfo(
+    val installed: Boolean = false,
+    val binaryPath: String? = null,
+    val version: String? = null,
+    val enabled: Boolean = false,
+    val running: Boolean = false,
+    val mode: String = "quick",
+    val protocol: String = "auto",
+    val state: String = "disabled",
+    val publicUrl: String? = null,
+    val customUrl: String? = null,
+    val hasToken: Boolean = false,
+    val edgeConnected: Boolean = false,
+    val connections: Int = 0,
+    val startedAt: String? = null,
+    val lastError: String? = null,
+    val recentLogs: List<String> = emptyList(),
+)
+
+@Serializable
+data class CloudflaredActionResponse(
+    val ok: Boolean = false,
+    val cloudflared: CloudflaredInfo = CloudflaredInfo(),
     val error: String? = null,
 )
 
@@ -99,6 +266,9 @@ data class QuotaBucketItem(
     val resetAtIso: String? = null,
     val lastUpdatedMs: Long? = null,
     val status: String = "unknown",
+    val groupName: String = "",
+    val modelsDescription: String = "",
+    val description: String = "",
 )
 
 @Serializable
@@ -107,6 +277,9 @@ data class QuotaSummary(
     val accountEmail: String = "",
     val updatedAtMs: Long? = null,
     val fetchedAtMs: Long? = null,
+    val source: String = "",
+    val isStale: Boolean = false,
+    val error: String = "",
     val buckets: List<QuotaBucketItem> = emptyList(),
 )
 
@@ -178,6 +351,7 @@ data class BridgeStatusResponse(
     val agyVersion: String = "",
     val platform: String = "",
     val tailscale: TailscaleInfo = TailscaleInfo(),
+    val cloudflared: CloudflaredInfo = CloudflaredInfo(),
     val settings: AgySettings = AgySettings(),
     val workspaces: List<String> = emptyList(),
     val activeRuns: List<ActiveRunInfo> = emptyList(),
@@ -185,10 +359,17 @@ data class BridgeStatusResponse(
     val quota: QuotaSummary? = null,
 )
 
+fun isPlaceholderConversationTitle(raw: String?): Boolean {
+    val trimmed = raw?.trim().orEmpty()
+    return trimmed.isEmpty() ||
+        trimmed.equals("Untitled", ignoreCase = true) ||
+        trimmed.equals("Untitled Conversation", ignoreCase = true)
+}
+
 @Serializable
 data class ConversationSummary(
     val id: String = "",
-    val title: String = "Untitled",
+    val title: String = "",
     val preview: String = "",
     val stepCount: Int = 0,
     val lastModifiedTime: String = "",
@@ -196,7 +377,32 @@ data class ConversationSummary(
     val status: String = "",
     val notFullyIdle: Boolean = false,
     val projectId: String = "",
-)
+) {
+    val displayTitle: String
+        get() {
+            val cleanTitle = title.trim()
+            if (!isPlaceholderConversationTitle(cleanTitle)) {
+                return cleanTitle
+            }
+            val cleanPreview = preview
+                .lineSequence()
+                .map { it.trim() }
+                .firstOrNull { it.isNotBlank() }
+                ?.replace(Regex("\\s+"), " ")
+                .orEmpty()
+            if (!isPlaceholderConversationTitle(cleanPreview)) {
+                return if (cleanPreview.length > 48) cleanPreview.take(47) + "…" else cleanPreview
+            }
+            return "未命名对话"
+        }
+
+    val displayPreview: String
+        get() {
+            val cleanPreview = preview.trim()
+            if (cleanPreview.isBlank()) return ""
+            return if (cleanPreview.equals(displayTitle, ignoreCase = true)) "" else cleanPreview
+        }
+}
 
 @Serializable
 data class ConversationsResponse(val conversations: List<ConversationSummary> = emptyList())
@@ -424,5 +630,5 @@ data class StreamEvent(
     val error: String? = null,
     val ts: Long? = null,
     val timestamp: String? = null,
-    val activeRuns: List<ActiveRunInfo> = emptyList(),
+    val activeRuns: List<ActiveRunInfo>? = null,
 )

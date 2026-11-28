@@ -167,7 +167,7 @@ fun SessionsScreen(
                                         Spacer(Modifier.width(8.dp))
                                     }
                                     Text(
-                                        text = conv.title.ifBlank { "未命名会话" },
+                                        text = conv.displayTitle,
                                         style = MaterialTheme.typography.titleMedium,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
@@ -180,10 +180,11 @@ fun SessionsScreen(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
-                                if (conv.preview.isNotBlank()) {
+                                val previewText = conv.displayPreview
+                                if (previewText.isNotBlank()) {
                                     Spacer(Modifier.height(6.dp))
                                     Text(
-                                        text = conv.preview,
+                                        text = previewText,
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 2,

@@ -1,12 +1,15 @@
 {
   "name": "antigravity-pc-bridge",
   "version": "1.0.0",
-  "description": "Tailscale-secured PC Bridge server for Antigravity Mobile Remote Control",
+  "description": "Tailscale & Cloudflared PC Bridge server for Antigravity Mobile Remote Control",
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/index.ts",
+    "dev:cloudflared": "tsx watch src/index.ts --cloudflared",
     "build": "tsc",
     "start": "node --no-warnings dist/index.js",
+    "start:cloudflared": "node --no-warnings dist/index.js --cloudflared",
+    "cloudflared:install": "node --no-warnings dist/index.js --install-cloudflared",
     "run": "tsx src/index.ts"
   },
   "dependencies": {

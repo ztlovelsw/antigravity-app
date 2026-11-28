@@ -9,8 +9,11 @@ import androidx.lifecycle.viewModelScope
 import com.antigravity.remote.data.*
 import com.antigravity.remote.service.ActiveSessionIslandService
 import com.antigravity.remote.service.SystemIslandDiagnostics
+import com.antigravity.remote.ui.components.ActiveIslandSession
 import com.antigravity.remote.ui.components.IslandNotice
 import com.antigravity.remote.ui.components.IslandNoticeTone
+import com.antigravity.remote.ui.components.collectActiveIslandSessions
+import com.antigravity.remote.ui.components.selectPrimaryQuotaBucket
 import com.antigravity.remote.ui.components.shortWorkspaceName
 import com.antigravity.remote.ui.theme.ThemeMode
 import kotlinx.coroutines.Dispatchers
@@ -30,6 +33,8 @@ data class MainUiState(
     val showConnectScreen: Boolean = true,
     val selectedTab: MainTab = MainTab.CHAT,
     val wsState: WsConnectionState = WsConnectionState.DISCONNECTED,
+    val activeChannel: TransportChannel? = null,
+    val isUpdatingTunnel: Boolean = false,
     val latencyMs: Long? = null,
     val isConnecting: Boolean = false,
     val isSyncingForeground: Boolean = false,
@@ -120,10 +125,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var lastFullSyncAtMs = 0L
     private var noticeDismissJob: Job? = null
     private var syncJob: Job? = null
+    private var idleRecheckJob: Job? = null
     private var previousWsState: WsConnectionState = WsConnectionState.DISCONNECTED
+    private var lastTaskCompletionNoticeAtMs: Long = 0L
+    private var trackedHostIdForRunDiff: String? = null
+    private val handledTerminalRunIds = LinkedHashMap<String, Long>()
+    private val recentlyCompletedConvAtMs = mutableMapOf<String, Long>()
+
+    private data class IslandSyncSnapshot(
+        val showConnectScreen: Boolean,
+        val useSystemIsland: Boolean,
+        val dynamicIslandEnabled: Boolean,
+        val keepConnectedInBackground: Boolean,
+        val wsState: WsConnectionState,
+        val hostName: String,
+        val latencyMs: Long?,
+        val sessions: List<ActiveIslandSession>,
+    )
 
     init {
         refreshIslandDiagnostics()
+        observeIslandServiceSync()
 
         viewModelScope.launch {
             ActiveSessionIslandService.diagnostics.collect { diag ->
@@ -168,6 +190,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         viewModelScope.launch {
+            client.activeChannel.collect { ch ->
+                _uiState.update { it.copy(activeChannel = ch) }
+            }
+        }
+
+        viewModelScope.launch {
             client.events.collect { ev ->
                 handleStreamEvent(ev)
             }
@@ -177,29 +205,86 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
+     * Observes UI state directly inside [viewModelScope] (independent of Activity STARTED lifecycle)
+     * so system Dynamic Island & notification bar updates/dismissals execute immediately even while
+     * the app is in the background or the screen is off.
+     */
+    private fun observeIslandServiceSync() {
+        viewModelScope.launch {
+            _uiState
+                .map { st ->
+                    val sessions = if (st.showConnectScreen) emptyList() else collectActiveIslandSessions(st)
+                    IslandSyncSnapshot(
+                        showConnectScreen = st.showConnectScreen,
+                        useSystemIsland = st.shouldUseSystemIsland,
+                        dynamicIslandEnabled = st.prefs.dynamicIslandEnabled,
+                        keepConnectedInBackground = st.prefs.keepConnectedInBackground,
+                        wsState = st.wsState,
+                        hostName = st.status?.hostName ?: st.prefs.activeHost?.name.orEmpty(),
+                        latencyMs = st.latencyMs,
+                        sessions = sessions,
+                    )
+                }
+                .distinctUntilChanged()
+                .collect { snap ->
+                    val primary = snap.sessions.firstOrNull()
+                    val keepAliveEnabled = !snap.showConnectScreen && snap.keepConnectedInBackground
+                    val hasSession = !snap.showConnectScreen &&
+                        primary != null &&
+                        (snap.dynamicIslandEnabled || snap.keepConnectedInBackground)
+                    val keepAliveStatus = when (snap.wsState) {
+                        WsConnectionState.CONNECTED -> {
+                            val ms = snap.latencyMs?.let { " · ${it}ms" }.orEmpty()
+                            "已实时连接$ms · 后台同步中"
+                        }
+                        WsConnectionState.CONNECTING -> "正在重连电脑端 Bridge…"
+                        WsConnectionState.ERROR, WsConnectionState.DISCONNECTED -> "连接波动，后台自动重连中…"
+                    }
+                    ActiveSessionIslandService.syncState(
+                        context = getApplication(),
+                        useSystemIsland = snap.useSystemIsland,
+                        hasSession = hasSession,
+                        title = primary?.title,
+                        status = primary?.let { "${it.statusText}  ${it.workspace}" },
+                        chipText = primary?.chipText,
+                        count = snap.sessions.size,
+                        startedAtMs = primary?.startedAtMs ?: 0L,
+                        progress = primary?.progress ?: 30,
+                        keepAliveEnabled = keepAliveEnabled,
+                        keepAliveHost = snap.hostName,
+                        keepAliveStatus = keepAliveStatus,
+                    )
+                }
+        }
+    }
+
+    /**
      * Supervises WebSocket health, handles automatic reconnection with backoff,
-     * and keeps PC-side active runs synced in background when keepConnectedInBackground is enabled.
+     * and keeps PC-side active runs & conversation idle states synced in foreground and background.
      */
     private fun startConnectionSupervisor() {
         viewModelScope.launch {
             var reconnectAttempt = 0
-            var ticksSinceBgPoll = 0
+            var ticksSincePoll = 0
             while (true) {
                 delay(5_000L)
                 val st = _uiState.value
                 val activeHost = st.prefs.activeHost
                 if (activeHost == null || st.showConnectScreen) {
                     reconnectAttempt = 0
+                    ticksSincePoll = 0
                     continue
                 }
 
+                val hasActiveRuns = st.activeRunId != null || st.activeRuns.isNotEmpty()
+                val hasActiveIdleTracker = hasActiveRuns || st.conversations.any { it.notFullyIdle }
                 val shouldMaintainConnection = isAppInForeground ||
                     st.prefs.keepConnectedInBackground ||
-                    st.activeRunId != null ||
-                    st.activeRuns.isNotEmpty()
+                    hasActiveRuns
 
                 if (!shouldMaintainConnection) {
                     reconnectAttempt = 0
+                    ticksSincePoll = 0
                     continue
                 }
 
@@ -213,15 +298,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 client.connectWebSocket(activeHost, force = true)
                             }
                         }
-                        // While running in background keep-alive mode, lightly poll PC active runs every ~20s
-                        if (!isAppInForeground && st.prefs.keepConnectedInBackground) {
-                            ticksSinceBgPoll++
-                            if (ticksSinceBgPoll >= 4) {
-                                ticksSinceBgPoll = 0
+                        val pollIntervalTicks = when {
+                            hasActiveIdleTracker -> 2 // every ~10s while tracking any active run or PC task
+                            !isAppInForeground && st.prefs.keepConnectedInBackground -> 4 // every ~20s idle keep-alive
+                            else -> 0
+                        }
+                        if (pollIntervalTicks > 0) {
+                            ticksSincePoll++
+                            if (ticksSincePoll >= pollIntervalTicks) {
+                                ticksSincePoll = 0
                                 refreshActiveRunsAndLightSync()
                             }
                         } else {
-                            ticksSinceBgPoll = 0
+                            ticksSincePoll = 0
                         }
                     }
 
@@ -233,7 +322,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             else -> 3
                         }
                         if (reconnectAttempt == 1 || reconnectAttempt % backoffSteps == 0) {
-                            client.connectWebSocket(activeHost, force = true)
+                            if (activeHost.preferredChannel == TransportChannel.AUTO && activeHost.hasMultipleChannels) {
+                                client.resolveAndFetchStatus(activeHost).onSuccess { conn ->
+                                    val synced = mergeProfileWithStatus(activeHost, conn.status)
+                                    client.connectWebSocket(synced, force = true, baseUrlOverride = conn.activeBaseUrl)
+                                }.onFailure {
+                                    client.connectWebSocket(activeHost, force = true)
+                                }
+                            } else {
+                                client.connectWebSocket(activeHost, force = true)
+                            }
                         }
                     }
 
@@ -245,14 +343,53 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun refreshActiveRunsAndLightSync() {
         viewModelScope.launch {
+            val before = _uiState.value
+            val prevRuns = before.activeRuns
+            val prevConvs = before.conversations
+            val hadActiveRuns = prevRuns.isNotEmpty()
+            var latestRuns = prevRuns
             client.fetchActiveRuns().onSuccess { res ->
+                latestRuns = res.runs
                 _uiState.update { it.copy(activeRuns = res.runs) }
+                reconcileMissedRunCompletion(res.runs)
             }
-            if (_uiState.value.prefs.keepConnectedInBackground) {
-                client.fetchConversations(query = _uiState.value.sessionSearchQuery).onSuccess { res ->
-                    _uiState.update { it.copy(conversations = res.conversations) }
+            val cur = _uiState.value
+            val shouldSyncConversations = cur.prefs.keepConnectedInBackground ||
+                cur.conversations.any { it.notFullyIdle } ||
+                hadActiveRuns ||
+                latestRuns.isNotEmpty()
+            var nextConvs = cur.conversations
+            if (shouldSyncConversations) {
+                client.fetchConversations(query = cur.sessionSearchQuery).onSuccess { res ->
+                    val sanitized = sanitizeConversations(res.conversations, _uiState.value.activeRuns)
+                    nextConvs = sanitized
+                    _uiState.update { it.copy(conversations = sanitized) }
                 }
             }
+            detectAndNotifyCompletedRemoteTasks(
+                hostId = cur.prefs.activeHost?.id,
+                prevRuns = prevRuns,
+                nextRuns = latestRuns,
+                prevConvs = prevConvs,
+                nextConvs = nextConvs,
+            )
+        }
+    }
+
+    private fun reconcileMissedRunCompletion(remoteRuns: List<ActiveRunInfo>) {
+        val st = _uiState.value
+        val localRunId = st.activeRunId ?: return
+        val startedAt = st.activeRunStartedAtMs ?: 0L
+        if (System.currentTimeMillis() - startedAt < 8_000L) return
+        if (remoteRuns.any { it.runId == localRunId }) return
+        if (syncJob?.isActive == true) return
+
+        val prevTitle = st.currentConversationTitle
+        val alreadyHandled = handledTerminalRunIds.containsKey(localRunId)
+        markRunHandled(localRunId, st.currentConversationId)
+        syncAllData(syncCurrentChat = true, showNotice = false)
+        if (!alreadyHandled) {
+            notifyTaskCompleted(prevTitle)
         }
     }
 
@@ -274,7 +411,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 awayDurationMs > 25_000L
 
             if (needReconnect) {
-                client.connectWebSocket(activeHost, force = true)
+                if (activeHost.preferredChannel == TransportChannel.AUTO && activeHost.hasMultipleChannels) {
+                    val conn = client.resolveAndFetchStatus(activeHost).getOrNull()
+                    if (conn != null) {
+                        val synced = mergeProfileWithStatus(activeHost, conn.status)
+                        client.connectWebSocket(synced, force = true, baseUrlOverride = conn.activeBaseUrl)
+                    } else {
+                        client.connectWebSocket(activeHost, force = true)
+                    }
+                } else {
+                    client.connectWebSocket(activeHost, force = true)
+                }
             } else {
                 client.sendPing()
             }
@@ -431,91 +578,166 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // ---------- Tailscale Pairing & Connection ----------
+    // ---------- Tailscale & Cloudflared Pairing & Connection ----------
 
     fun pairWithQr(rawQr: String) {
         viewModelScope.launch {
             _uiState.update { it.copy(isConnecting = true, connectError = null) }
-            val parsed = runCatching { client.json.decodeFromString<QrPairPayload>(rawQr.trim()) }.getOrNull()
-            if (parsed == null || parsed.host.isBlank() || parsed.token.isBlank()) {
+            val trimmed = rawQr.trim()
+            val parsed = runCatching { client.json.decodeFromString<QrPairPayload>(trimmed) }.getOrNull()
+            if (parsed == null || parsed.token.isBlank() || (parsed.host.isBlank() && parsed.tunnelUrl.isNullOrBlank())) {
                 _uiState.update { it.copy(isConnecting = false, connectError = "无效的 Antigravity 配对二维码") }
                 return@launch
             }
+            val normalizedTunnel = normalizeTunnelBaseUrl(parsed.tunnelUrl)
+            val tunnelHost = normalizedTunnel?.substringAfter("://")?.substringBefore("/")?.substringBefore(":")
+            val cleanHost = parsed.host.trim()
+            val isHostOnlyTunnel = normalizedTunnel != null && parsed.useHttps && cleanHost.equals(tunnelHost, ignoreCase = true)
+            val preferred = when (parsed.channel?.lowercase()) {
+                "cloudflared" -> TransportChannel.CLOUDFLARED
+                "tailscale" -> TransportChannel.TAILSCALE
+                else -> if (normalizedTunnel != null && !isHostOnlyTunnel && cleanHost.isNotBlank()) {
+                    TransportChannel.AUTO
+                } else if (normalizedTunnel != null) {
+                    TransportChannel.CLOUDFLARED
+                } else {
+                    TransportChannel.TAILSCALE
+                }
+            }
             val profile = HostProfile(
                 id = UUID.randomUUID().toString(),
-                name = parsed.name.ifBlank { parsed.host },
-                host = parsed.host.trim(),
+                name = parsed.name.ifBlank { cleanHost.ifBlank { tunnelHost ?: "Antigravity PC" } },
+                host = if (isHostOnlyTunnel) "" else cleanHost,
                 port = parsed.port,
                 token = parsed.token.trim(),
+                useHttps = if (isHostOnlyTunnel) false else parsed.useHttps,
+                tunnelUrl = normalizedTunnel,
+                preferredChannel = preferred,
             )
             verifyAndActivateHost(profile)
         }
     }
 
-    fun pairWithCode(host: String, portStr: String, code: String) {
+    fun pairWithCode(endpoint: String, portStr: String, code: String, isTunnelMode: Boolean = false) {
         viewModelScope.launch {
-            val cleanHost = host.trim().removePrefix("http://").removePrefix("https://").substringBefore("/")
-            val port = portStr.trim().toIntOrNull() ?: 18765
+            val parsed = parseEndpointInput(endpoint, portStr, forceTunnel = isTunnelMode)
             val cleanCode = code.trim()
-            if (cleanHost.isBlank() || cleanCode.length != 6) {
-                _uiState.update { it.copy(connectError = "请输入 Tailscale IP 和 6 位配对码") }
+            if (parsed == null || cleanCode.length != 6) {
+                _uiState.update {
+                    it.copy(
+                        connectError = if (isTunnelMode) "请输入有效的 Cloudflared 隧道地址和 6 位配对码"
+                        else "请输入 Tailscale IP / 主机地址和 6 位配对码"
+                    )
+                }
                 return@launch
             }
             _uiState.update { it.copy(isConnecting = true, connectError = null) }
-            client.exchangePairingCode(cleanHost, port, cleanCode).fold(
+            client.exchangePairingCode(parsed.baseUrl, cleanCode).fold(
                 onSuccess = { res ->
+                    val tsIp = res.tailscaleIp?.takeIf { it.isNotBlank() }
+                    val cfUrl = normalizeTunnelBaseUrl(res.cloudflaredUrl) ?: parsed.tunnelUrl
+                    val preferred = when {
+                        parsed.isTunnel -> TransportChannel.CLOUDFLARED
+                        cfUrl != null && tsIp != null -> TransportChannel.AUTO
+                        cfUrl != null -> TransportChannel.CLOUDFLARED
+                        else -> TransportChannel.TAILSCALE
+                    }
                     val profile = HostProfile(
                         id = UUID.randomUUID().toString(),
-                        name = res.hostName.ifBlank { cleanHost },
-                        host = cleanHost,
-                        port = port,
+                        name = res.hostName.ifBlank { parsed.host },
+                        host = tsIp ?: if (parsed.isTunnel) "" else parsed.host,
+                        port = if (tsIp != null) res.port else if (parsed.isTunnel) 18765 else parsed.port,
                         token = res.token,
+                        useHttps = if (tsIp != null || parsed.isTunnel) false else parsed.useHttps,
+                        tunnelUrl = cfUrl,
+                        preferredChannel = preferred,
                     )
                     verifyAndActivateHost(profile)
                 },
                 onFailure = { err ->
                     _uiState.update {
-                        it.copy(isConnecting = false, connectError = err.message ?: "配对失败，请检查 Tailscale 是否在线")
+                        it.copy(
+                            isConnecting = false,
+                            connectError = err.message ?: "配对失败，请检查网络连接或配对码是否正确",
+                        )
                     }
                 },
             )
         }
     }
 
-    fun pairWithToken(host: String, portStr: String, token: String, name: String = "") {
+    fun pairWithToken(
+        endpoint: String,
+        portStr: String,
+        token: String,
+        name: String = "",
+        isTunnelMode: Boolean = false,
+    ) {
         viewModelScope.launch {
-            val cleanHost = host.trim().removePrefix("http://").removePrefix("https://").substringBefore("/")
-            val port = portStr.trim().toIntOrNull() ?: 18765
+            val parsed = parseEndpointInput(endpoint, portStr, forceTunnel = isTunnelMode)
             val cleanToken = token.trim()
-            if (cleanHost.isBlank() || cleanToken.isBlank()) {
-                _uiState.update { it.copy(connectError = "请输入 Tailscale IP 和 Auth Token") }
+            if (parsed == null || cleanToken.isBlank()) {
+                _uiState.update {
+                    it.copy(
+                        connectError = if (isTunnelMode) "请输入有效的 Cloudflared 隧道地址和 Auth Token"
+                        else "请输入 Tailscale IP / 主机地址和 Auth Token"
+                    )
+                }
                 return@launch
             }
             _uiState.update { it.copy(isConnecting = true, connectError = null) }
             val profile = HostProfile(
                 id = UUID.randomUUID().toString(),
-                name = name.ifBlank { cleanHost },
-                host = cleanHost,
-                port = port,
+                name = name.ifBlank { parsed.host },
+                host = if (parsed.isTunnel) "" else parsed.host,
+                port = if (parsed.isTunnel) 18765 else parsed.port,
                 token = cleanToken,
+                useHttps = if (parsed.isTunnel) false else parsed.useHttps,
+                tunnelUrl = parsed.tunnelUrl,
+                preferredChannel = if (parsed.isTunnel) TransportChannel.CLOUDFLARED else TransportChannel.AUTO,
             )
             verifyAndActivateHost(profile)
         }
     }
 
+    private fun mergeProfileWithStatus(profile: HostProfile, st: BridgeStatusResponse): HostProfile {
+        val latestTsIp = st.tailscale.selfIp?.takeIf { it.isNotBlank() }
+        val latestTunnel = normalizeTunnelBaseUrl(st.cloudflared.publicUrl)
+        val updatedName = st.hostName.ifBlank { profile.name }
+        val updatedHost = when {
+            latestTsIp != null && (profile.host.isBlank() || profile.useHttps) -> latestTsIp
+            else -> profile.host
+        }
+        val updatedPort = if (latestTsIp != null && updatedHost == latestTsIp && (profile.host.isBlank() || profile.useHttps)) 18765 else profile.port
+        val updatedUseHttps = if (latestTsIp != null && updatedHost == latestTsIp) false else profile.useHttps
+        val updatedTunnel = latestTunnel ?: profile.tunnelUrl
+
+        return profile.copy(
+            name = updatedName,
+            host = updatedHost,
+            port = updatedPort,
+            useHttps = updatedUseHttps,
+            tunnelUrl = updatedTunnel,
+            lastConnectedAt = System.currentTimeMillis(),
+        )
+    }
+
+    private fun channelLabel(channel: TransportChannel?): String = when (channel) {
+        TransportChannel.CLOUDFLARED -> "Cloudflared 隧道"
+        TransportChannel.TAILSCALE -> "Tailscale 内网"
+        TransportChannel.AUTO, null -> "双通道"
+    }
+
     private suspend fun verifyAndActivateHost(profile: HostProfile) {
-        client.fetchStatus(profileOverride = profile).fold(
-            onSuccess = { st ->
-                val named = profile.copy(
-                    name = st.hostName.ifBlank { profile.name },
-                    lastConnectedAt = System.currentTimeMillis(),
-                )
-                hostStore.saveHost(named, setActive = true)
-                applyConnectedStatus(named, st)
+        client.resolveAndFetchStatus(profile).fold(
+            onSuccess = { conn ->
+                val synced = mergeProfileWithStatus(profile, conn.status)
+                hostStore.saveHost(synced, setActive = true)
+                applyConnectedStatus(synced, conn.status, conn.activeBaseUrl, conn.activeChannel)
                 showIslandNotice(
-                    title = "Tailscale 已连接",
-                    subtitle = named.name,
-                    chipText = "已连接",
+                    title = "${channelLabel(conn.activeChannel)} 已连接",
+                    subtitle = synced.name,
+                    chipText = if (conn.activeChannel == TransportChannel.CLOUDFLARED) "隧道已连" else "已连接",
                     tone = IslandNoticeTone.SUCCESS,
                     pushToSystemIsland = true,
                 )
@@ -524,7 +746,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(
                         isConnecting = false,
-                        connectError = "无法连接到 ${profile.host}:${profile.port} — ${err.message}",
+                        connectError = "无法连接到 ${profile.displayAddress} — ${err.message}",
                     )
                 }
             },
@@ -535,16 +757,54 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _uiState.update { it.copy(isConnecting = true, connectError = null) }
             hostStore.setActiveHost(profile.id)
-            client.fetchStatus(profileOverride = profile).fold(
-                onSuccess = { st -> applyConnectedStatus(profile, st) },
+            client.resolveAndFetchStatus(profile).fold(
+                onSuccess = { conn ->
+                    val synced = mergeProfileWithStatus(profile, conn.status)
+                    if (synced != profile) {
+                        hostStore.saveHost(synced, setActive = true)
+                    }
+                    applyConnectedStatus(synced, conn.status, conn.activeBaseUrl, conn.activeChannel)
+                },
                 onFailure = { err ->
                     _uiState.update {
                         it.copy(
                             isConnecting = false,
                             showConnectScreen = true,
-                            connectError = "连接 ${profile.name} (${profile.host}) 失败: ${err.message}",
+                            connectError = "连接 ${profile.name} (${profile.displayAddress}) 失败: ${err.message}",
                         )
                     }
+                },
+            )
+        }
+    }
+
+    fun selectTransportChannel(channel: TransportChannel) {
+        val current = _uiState.value.prefs.activeHost ?: return
+        if (current.preferredChannel == channel && _uiState.value.activeChannel == channel) return
+        viewModelScope.launch {
+            val updated = current.copy(preferredChannel = channel)
+            _uiState.update { it.copy(isConnecting = true) }
+            client.resolveAndFetchStatus(updated).fold(
+                onSuccess = { conn ->
+                    val synced = mergeProfileWithStatus(updated, conn.status)
+                    hostStore.saveHost(synced, setActive = true)
+                    applyConnectedStatus(synced, conn.status, conn.activeBaseUrl, conn.activeChannel)
+                    showIslandNotice(
+                        title = "已切换通讯通道",
+                        subtitle = "${channelLabel(conn.activeChannel)} · ${synced.name}",
+                        chipText = if (conn.activeChannel == TransportChannel.CLOUDFLARED) "Cloudflared" else "Tailscale",
+                        tone = IslandNoticeTone.SUCCESS,
+                        pushToSystemIsland = true,
+                    )
+                },
+                onFailure = { err ->
+                    _uiState.update { it.copy(isConnecting = false) }
+                    showIslandNotice(
+                        title = "切换通道失败",
+                        subtitle = err.message ?: "目标通道当前不可达",
+                        chipText = "切换失败",
+                        tone = IslandNoticeTone.ERROR,
+                    )
                 },
             )
         }
@@ -558,12 +818,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun reconnectWebSocket(userInitiated: Boolean = true) {
         val active = _uiState.value.prefs.activeHost ?: return
-        client.connectWebSocket(active, force = true)
-        syncAllData(syncCurrentChat = true, showNotice = userInitiated)
+        viewModelScope.launch {
+            if (active.preferredChannel == TransportChannel.AUTO && active.hasMultipleChannels) {
+                val conn = client.resolveAndFetchStatus(active).getOrNull()
+                if (conn != null) {
+                    val synced = mergeProfileWithStatus(active, conn.status)
+                    client.connectWebSocket(synced, force = true, baseUrlOverride = conn.activeBaseUrl)
+                } else {
+                    client.connectWebSocket(active, force = true)
+                }
+            } else {
+                client.connectWebSocket(active, force = true)
+            }
+            syncAllData(syncCurrentChat = true, showNotice = userInitiated)
+        }
     }
 
-    private fun applyConnectedStatus(profile: HostProfile, st: BridgeStatusResponse) {
-        client.connectWebSocket(profile, force = true)
+    private fun applyConnectedStatus(
+        profile: HostProfile,
+        st: BridgeStatusResponse,
+        activeBaseUrl: String? = null,
+        channel: TransportChannel? = null,
+    ) {
+        trackedHostIdForRunDiff = profile.id
+        client.connectWebSocket(profile, force = true, baseUrlOverride = activeBaseUrl)
         val defaultWs = st.workspaces.firstOrNull().orEmpty()
         _uiState.update { cur ->
             cur.copy(
@@ -571,7 +849,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 connectError = null,
                 showConnectScreen = false,
                 status = st,
-                quotaSummary = st.quota ?: cur.quotaSummary,
+                activeChannel = channel ?: cur.activeChannel,
+                quotaSummary = mergeQuotaSummary(cur.quotaSummary, st.quota),
                 activeRuns = st.activeRuns,
                 selectedWorkspace = cur.selectedWorkspace.ifBlank { defaultWs },
                 selectedMode = st.settings.agentMode ?: cur.selectedMode,
@@ -594,13 +873,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         syncJob?.cancel()
         syncJob = viewModelScope.launch {
             lastFullSyncAtMs = System.currentTimeMillis()
+            val startSnapshot = _uiState.value
+            val prevRuns = startSnapshot.activeRuns
+            val prevConvs = startSnapshot.conversations
             _uiState.update { it.copy(isSyncingForeground = true) }
 
             val statusSuccess = coroutineScope {
                 val statusDef = async { client.fetchStatus() }
                 val modelsDef = async { client.fetchModels() }
                 val slashDef = async { client.fetchSlashCommands() }
-                val quotaDef = async { client.fetchQuota(forceRefresh = true) }
+                val quotaDef = async { client.fetchQuota(forceRefresh = false) }
                 val convsDef = async { client.fetchConversations(query = _uiState.value.sessionSearchQuery) }
                 val mcpDef = async { client.fetchMcpServers() }
                 val pluginsDef = async { client.fetchPlugins() }
@@ -608,10 +890,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 val statusRes = statusDef.await()
                 statusRes.onSuccess { st ->
+                    val currentActive = _uiState.value.prefs.activeHost
+                    if (currentActive != null) {
+                        val synced = mergeProfileWithStatus(currentActive, st)
+                        if (synced.host != currentActive.host || synced.tunnelUrl != currentActive.tunnelUrl || synced.name != currentActive.name) {
+                            hostStore.saveHost(synced, setActive = true)
+                        }
+                    }
                     _uiState.update { cur ->
                         cur.copy(
                             status = st,
-                            quotaSummary = st.quota ?: cur.quotaSummary,
+                            quotaSummary = mergeQuotaSummary(cur.quotaSummary, st.quota),
                             activeRuns = st.activeRuns,
                             selectedWorkspace = cur.selectedWorkspace.ifBlank { st.workspaces.firstOrNull().orEmpty() },
                         )
@@ -640,12 +929,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 quotaDef.await().onSuccess { q ->
-                    _uiState.update { it.copy(quotaSummary = q) }
+                    _uiState.update { it.copy(quotaSummary = mergeQuotaSummary(it.quotaSummary, q)) }
                 }
 
                 val convsRes = convsDef.await()
+                val activeRuns = statusRes.getOrNull()?.activeRuns ?: _uiState.value.activeRuns
                 convsRes.onSuccess { res ->
-                    _uiState.update { it.copy(conversations = res.conversations) }
+                    val sanitized = sanitizeConversations(res.conversations, activeRuns)
+                    _uiState.update { it.copy(conversations = sanitized) }
                 }
 
                 mcpDef.await().onSuccess { res -> _uiState.update { it.copy(mcpServers = res.servers) } }
@@ -653,9 +944,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 skillsDef.await().onSuccess { res -> _uiState.update { it.copy(skills = res.skills) } }
 
                 if (syncCurrentChat) {
-                    val activeRuns = statusRes.getOrNull()?.activeRuns ?: _uiState.value.activeRuns
                     reconcileCurrentConversationAndActiveRuns(activeRuns, convsRes.getOrNull()?.conversations)
                 }
+                if (statusRes.isSuccess) {
+                    detectAndNotifyCompletedRemoteTasks(
+                        hostId = _uiState.value.prefs.activeHost?.id,
+                        prevRuns = prevRuns,
+                        nextRuns = activeRuns,
+                        prevConvs = prevConvs,
+                        nextConvs = _uiState.value.conversations,
+                    )
+                }
+                scheduleIdleRecheckIfNeeded(_uiState.value.conversations, activeRuns)
 
                 statusRes.isSuccess
             }
@@ -667,21 +967,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             if (showNotice) {
                 if (statusSuccess) {
-                    val hostName = _uiState.value.status?.hostName
-                        ?: _uiState.value.prefs.activeHost?.name
-                        ?: "电脑端"
-                    showIslandNotice(
-                        title = "已连接并同步最新数据",
-                        subtitle = hostName,
-                        chipText = "已同步",
-                        tone = IslandNoticeTone.SYNC,
-                        durationMs = 2400L,
-                        pushToSystemIsland = true,
-                    )
+                    // Do not overwrite a fresh task-completion popup on the Dynamic Island
+                    val hasRecentCompletion = System.currentTimeMillis() - lastTaskCompletionNoticeAtMs < 4_500L
+                    if (!hasRecentCompletion) {
+                        val hostName = _uiState.value.status?.hostName
+                            ?: _uiState.value.prefs.activeHost?.name
+                            ?: "电脑端"
+                        showIslandNotice(
+                            title = "已连接并同步最新数据",
+                            subtitle = hostName,
+                            chipText = "已同步",
+                            tone = IslandNoticeTone.SYNC,
+                            durationMs = 2400L,
+                            pushToSystemIsland = true,
+                        )
+                    }
                 } else {
                     showIslandNotice(
                         title = "同步失败，正在重试",
-                        subtitle = "请检查 Tailscale 与 PC Bridge 状态",
+                        subtitle = "请检查网络连接与 PC Bridge 状态",
                         chipText = "重试中",
                         tone = IslandNoticeTone.WARNING,
                         durationMs = 2800L,
@@ -742,14 +1046,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // Brand-new conversation finished while disconnected: match by latest conversation
                 convId = latestConversations?.firstOrNull()?.id
             }
+            val alreadyHandled = handledTerminalRunIds.containsKey(localRunId)
+            markRunHandled(localRunId, convId)
+            val completedTitle = latestConversations?.firstOrNull { it.id == convId }?.displayTitle
+                ?.takeIf { !isPlaceholderConversationTitle(it) && it != "未命名对话" }
+                ?: snapshot.currentConversationTitle
             _uiState.update { cur ->
+                val clearedConvs = if (!convId.isNullOrBlank() && remoteActiveRuns.none { it.conversationId == convId }) {
+                    cur.conversations.map { c ->
+                        if (c.id == convId && c.notFullyIdle) c.copy(notFullyIdle = false) else c
+                    }
+                } else cur.conversations
                 cur.copy(
                     activeRunId = null,
                     activeRunStartedAtMs = null,
                     activeRunPhase = "",
                     activeRunLastTool = null,
                     currentConversationId = convId ?: cur.currentConversationId,
+                    conversations = clearedConvs,
+                    messages = cur.messages.map { m ->
+                        if (m.id == "stream-$localRunId" && m.isStreaming) {
+                            m.copy(isStreaming = false, status = "DONE")
+                        } else m
+                    },
                 )
+            }
+            if (!alreadyHandled) {
+                notifyTaskCompleted(completedTitle)
             }
         }
 
@@ -783,11 +1106,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
 
                     val matchedSummary = latestConversations?.firstOrNull { it.id == targetConvId }
+                    val resolvedTitle = matchedSummary?.displayTitle
+                        ?.takeIf { !isPlaceholderConversationTitle(it) && it != "未命名对话" }
                     _uiState.update { cur ->
                         cur.copy(
                             messages = finalMessages,
-                            currentConversationTitle = matchedSummary?.title?.takeIf { it.isNotBlank() }
-                                ?: cur.currentConversationTitle,
+                            currentConversationTitle = resolvedTitle ?: cur.currentConversationTitle,
                             activeRunId = remoteRunForConv?.runId,
                             activeRunPhase = remoteRunForConv?.phase.orEmpty(),
                             activeRunLastTool = remoteRunForConv?.lastTool,
@@ -857,7 +1181,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 currentConversationId = conv.id,
-                currentConversationTitle = conv.title.ifBlank { "对话" },
+                currentConversationTitle = conv.displayTitle,
                 selectedWorkspace = conv.workspaces.firstOrNull() ?: it.selectedWorkspace,
                 selectedTab = MainTab.CHAT,
                 isLoadingMessages = true,
@@ -1091,6 +1415,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             val startedMs = System.currentTimeMillis()
+            curState.currentConversationId?.takeIf { it.isNotBlank() }?.let {
+                recentlyCompletedConvAtMs.remove(it)
+            }
             _uiState.update { cur ->
                 cur.copy(
                     composerText = if (overridePrompt == null) "" else cur.composerText,
@@ -1116,19 +1443,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun abortRunById(runId: String) {
         client.abortRunWs(runId)
-        _uiState.update { cur ->
-            val isLocal = cur.activeRunId == runId
-            cur.copy(
-                activeRunId = if (isLocal) null else cur.activeRunId,
-                activeRunStartedAtMs = if (isLocal) null else cur.activeRunStartedAtMs,
-                activeRunPhase = if (isLocal) "" else cur.activeRunPhase,
-                activeRunLastTool = if (isLocal) null else cur.activeRunLastTool,
-                activeRuns = cur.activeRuns.filterNot { it.runId == runId },
-                messages = cur.messages.map {
-                    if (it.id == "stream-$runId") it.copy(isStreaming = false, status = "ABORTED") else it
-                },
-            )
-        }
+        val targetConvId = _uiState.value.activeRuns.firstOrNull { it.runId == runId }?.conversationId
+            ?: if (_uiState.value.activeRunId == runId) _uiState.value.currentConversationId else null
+        finalizeRunState(
+            runId = runId,
+            conversationId = targetConvId,
+            streamStatus = "ABORTED",
+        )
         showIslandNotice(
             title = "已停止当前任务",
             subtitle = "生成已中止",
@@ -1141,45 +1462,79 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshActiveRuns() {
         viewModelScope.launch {
+            val before = _uiState.value
+            val prevRuns = before.activeRuns
             client.fetchActiveRuns().onSuccess { res ->
                 _uiState.update { it.copy(activeRuns = res.runs) }
+                reconcileMissedRunCompletion(res.runs)
+                detectAndNotifyCompletedRemoteTasks(
+                    hostId = _uiState.value.prefs.activeHost?.id,
+                    prevRuns = prevRuns,
+                    nextRuns = res.runs,
+                    prevConvs = emptyList(),
+                    nextConvs = _uiState.value.conversations,
+                )
             }
         }
     }
 
-    fun refreshQuota(userInitiated: Boolean = false) {
+    private fun mergeQuotaSummary(current: QuotaSummary?, incoming: QuotaSummary?): QuotaSummary? {
+        if (incoming == null) return current
+        if (current == null) return incoming
+        if (!current.available && incoming.available) return incoming
+        if (current.available && !incoming.available && current.source != "powertools-fallback") {
+            return if (incoming.error.isNotBlank()) current.copy(error = incoming.error, isStale = true) else current
+        }
+        if (!current.isStale && incoming.isStale && incoming.source == "powertools-fallback") return current
+        val curUpdated = current.updatedAtMs ?: 0L
+        val incUpdated = incoming.updatedAtMs ?: 0L
+        return if (incUpdated >= curUpdated || !incoming.isStale) incoming else current
+    }
+
+    fun refreshQuota(userInitiated: Boolean = false, forceRefresh: Boolean = userInitiated) {
         if (_uiState.value.isRefreshingQuota) return
         viewModelScope.launch {
             _uiState.update { it.copy(isRefreshingQuota = true) }
             val startMs = System.currentTimeMillis()
-            val result = client.fetchQuota(forceRefresh = true)
+            val result = client.fetchQuota(forceRefresh = forceRefresh)
             if (userInitiated) {
                 val elapsed = System.currentTimeMillis() - startMs
                 if (elapsed < 600L) delay(600L - elapsed)
             }
             result.fold(
                 onSuccess = { q ->
+                    val normalized = q.copy(fetchedAtMs = q.fetchedAtMs ?: System.currentTimeMillis())
                     _uiState.update {
                         it.copy(
-                            quotaSummary = q.copy(fetchedAtMs = q.fetchedAtMs ?: System.currentTimeMillis()),
+                            quotaSummary = mergeQuotaSummary(it.quotaSummary, normalized),
                             isRefreshingQuota = false,
                         )
                     }
                     if (userInitiated) {
-                        val primary = q.buckets.firstOrNull { it.status == "active" && it.windowType == "5h" }
-                            ?: q.buckets.firstOrNull()
-                        val sub = if (primary != null) {
-                            "${primary.label} 剩余 ${String.format(java.util.Locale.US, "%.1f%%", primary.remainingPercent)}"
-                        } else {
-                            "暂未读取到采样数据"
+                        val primary = selectPrimaryQuotaBucket(normalized, _uiState.value.selectedModel)
+                        when {
+                            normalized.error.isNotBlank() -> showIslandNotice(
+                                title = if (normalized.available) "实时额度刷新受阻" else "获取额度失败",
+                                subtitle = normalized.error,
+                                chipText = "缓存",
+                                tone = IslandNoticeTone.WARNING,
+                                durationMs = 3000L,
+                            )
+                            primary != null -> showIslandNotice(
+                                title = "额度数据已刷新",
+                                subtitle = "${primary.label} 剩余 ${String.format(java.util.Locale.US, "%.1f%%", primary.remainingPercent)}",
+                                chipText = "已刷新",
+                                tone = IslandNoticeTone.SYNC,
+                                durationMs = 2400L,
+                            )
+                            else -> showIslandNotice(
+                                title = "额度数据已刷新",
+                                subtitle = "暂未读取到额度数据",
+                                chipText = "空",
+                                tone = IslandNoticeTone.WARNING,
+                                durationMs = 2400L,
+                            )
                         }
-                        showIslandNotice(
-                            title = "额度数据已刷新",
-                            subtitle = sub,
-                            chipText = "已刷新",
-                            tone = IslandNoticeTone.SYNC,
-                            durationMs = 2400L,
-                        )
                     }
                 },
                 onFailure = { err ->
@@ -1236,14 +1591,207 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun markRunHandled(runId: String, conversationId: String?) {
+        val now = System.currentTimeMillis()
+        if (runId.isNotBlank()) {
+            handledTerminalRunIds[runId] = now
+            if (handledTerminalRunIds.size > 64) {
+                val oldestKey = handledTerminalRunIds.entries.firstOrNull()?.key
+                if (oldestKey != null) handledTerminalRunIds.remove(oldestKey)
+            }
+        }
+        conversationId?.takeIf { it.isNotBlank() }?.let {
+            recentlyCompletedConvAtMs[it] = now
+        }
+    }
+
+    private fun notifyTaskCompleted(taskTitle: String?) {
+        if (!_uiState.value.prefs.dynamicIslandEnabled) return
+        val cleanTitle = taskTitle?.trim()?.takeIf { it.isNotBlank() } ?: "Antigravity 对话任务"
+        lastTaskCompletionNoticeAtMs = System.currentTimeMillis()
+        showIslandNotice(
+            title = "任务已完成",
+            subtitle = cleanTitle,
+            chipText = "已完成",
+            tone = IslandNoticeTone.SUCCESS,
+            durationMs = 4500L,
+            pushToSystemIsland = true,
+        )
+    }
+
+    private fun detectAndNotifyCompletedRemoteTasks(
+        hostId: String?,
+        prevRuns: List<ActiveRunInfo>,
+        nextRuns: List<ActiveRunInfo>,
+        prevConvs: List<ConversationSummary>,
+        nextConvs: List<ConversationSummary>,
+    ) {
+        if (hostId == null || hostId != trackedHostIdForRunDiff) {
+            trackedHostIdForRunDiff = hostId
+            return
+        }
+        val nextRunIds = nextRuns.mapTo(mutableSetOf()) { it.runId }
+        val nextActiveConvIds = nextRuns.mapNotNullTo(mutableSetOf()) { it.conversationId }
+        val now = System.currentTimeMillis()
+        recentlyCompletedConvAtMs.entries.removeIf { now - it.value > 15_000L }
+
+        var notifiedTitle: String? = null
+        for (oldRun in prevRuns) {
+            if (oldRun.runId !in nextRunIds && !handledTerminalRunIds.containsKey(oldRun.runId)) {
+                markRunHandled(oldRun.runId, oldRun.conversationId)
+                if (notifiedTitle == null) {
+                    notifiedTitle = oldRun.title.ifBlank {
+                        nextConvs.firstOrNull { it.id == oldRun.conversationId }?.displayTitle
+                            ?: prevConvs.firstOrNull { it.id == oldRun.conversationId }?.displayTitle
+                            ?: "电脑端任务"
+                    }
+                }
+            }
+        }
+
+        if (notifiedTitle == null && prevConvs.isNotEmpty() && nextConvs.isNotEmpty()) {
+            val nextConvById = nextConvs.associateBy { it.id }
+            for (oldConv in prevConvs) {
+                val wasRunning = oldConv.notFullyIdle &&
+                    !oldConv.status.equals("CASCADE_RUN_STATUS_IDLE", ignoreCase = true)
+                if (!wasRunning) continue
+                val nextConv = nextConvById[oldConv.id] ?: continue
+                val stillRunning = nextConv.notFullyIdle &&
+                    !nextConv.status.equals("CASCADE_RUN_STATUS_IDLE", ignoreCase = true)
+                if (!stillRunning && oldConv.id !in nextActiveConvIds && !recentlyCompletedConvAtMs.containsKey(oldConv.id)) {
+                    recentlyCompletedConvAtMs[oldConv.id] = now
+                    notifiedTitle = nextConv.displayTitle.ifBlank { oldConv.displayTitle.ifBlank { "电脑端会话" } }
+                    break
+                }
+            }
+        }
+
+        if (notifiedTitle != null) {
+            notifyTaskCompleted(notifiedTitle)
+        }
+    }
+
+    private fun sanitizeConversations(
+        convs: List<ConversationSummary>,
+        activeRuns: List<ActiveRunInfo>,
+    ): List<ConversationSummary> {
+        val now = System.currentTimeMillis()
+        val activeConvIds = activeRuns.mapNotNull { it.conversationId }.toSet()
+        recentlyCompletedConvAtMs.entries.removeIf { now - it.value > 15_000L }
+        return convs.map { c ->
+            val completedAt = recentlyCompletedConvAtMs[c.id]
+            val suppressStaleIdle = completedAt != null &&
+                (now - completedAt) <= 15_000L &&
+                c.id !in activeConvIds
+            if (suppressStaleIdle || c.status.equals("CASCADE_RUN_STATUS_IDLE", ignoreCase = true)) {
+                if (c.notFullyIdle) c.copy(notFullyIdle = false) else c
+            } else {
+                c
+            }
+        }
+    }
+
+    private fun scheduleIdleRecheckIfNeeded(convs: List<ConversationSummary>, activeRuns: List<ActiveRunInfo>) {
+        val activeConvIds = activeRuns.mapNotNull { it.conversationId }.toSet()
+        val hasUnbackedIdle = convs.any { it.notFullyIdle && it.id !in activeConvIds }
+        if (!hasUnbackedIdle) {
+            idleRecheckJob?.cancel()
+            idleRecheckJob = null
+            return
+        }
+        if (idleRecheckJob?.isActive == true) return
+        idleRecheckJob = viewModelScope.launch {
+            delay(2_500L)
+            client.fetchActiveRuns().onSuccess { runsRes ->
+                _uiState.update { it.copy(activeRuns = runsRes.runs) }
+                client.fetchConversations(query = _uiState.value.sessionSearchQuery).onSuccess { convsRes ->
+                    val sanitized = sanitizeConversations(convsRes.conversations, runsRes.runs)
+                    _uiState.update { it.copy(conversations = sanitized) }
+                }
+            }
+        }
+    }
+
+    private fun finalizeRunState(
+        runId: String,
+        conversationId: String?,
+        streamStatus: String,
+        fallbackContent: String? = null,
+        tokens: TokenUsage? = null,
+        remoteActiveRuns: List<ActiveRunInfo>? = null,
+        updateCurrentConvId: Boolean = false,
+    ) {
+        val convId = conversationId ?: _uiState.value.currentConversationId
+        markRunHandled(runId, convId)
+        _uiState.update { cur ->
+            val isLocal = cur.activeRunId == runId
+            val nextRuns = remoteActiveRuns ?: cur.activeRuns.filterNot { it.runId == runId }
+            val clearConvIdle = !convId.isNullOrBlank() && nextRuns.none { it.conversationId == convId }
+            cur.copy(
+                activeRunId = if (isLocal) null else cur.activeRunId,
+                activeRunStartedAtMs = if (isLocal) null else cur.activeRunStartedAtMs,
+                activeRunPhase = if (isLocal) "" else cur.activeRunPhase,
+                activeRunLastTool = if (isLocal) null else cur.activeRunLastTool,
+                currentConversationId = if (updateCurrentConvId) convId else cur.currentConversationId,
+                activeRuns = nextRuns,
+                conversations = if (clearConvIdle) {
+                    cur.conversations.map { c ->
+                        if (c.id == convId && c.notFullyIdle) c.copy(notFullyIdle = false) else c
+                    }
+                } else cur.conversations,
+                messages = cur.messages.map { m ->
+                    if (m.id == "stream-$runId") {
+                        m.copy(
+                            content = if (fallbackContent != null) m.content.ifBlank { fallbackContent } else m.content,
+                            status = streamStatus,
+                            isStreaming = false,
+                            tokens = tokens ?: m.tokens,
+                        )
+                    } else m
+                },
+            )
+        }
+    }
+
     private fun handleStreamEvent(ev: StreamEvent) {
         when (ev.type) {
             "connected" -> {
-                if (ev.activeRuns.isNotEmpty() || _uiState.value.activeRuns.isNotEmpty()) {
-                    _uiState.update { it.copy(activeRuns = ev.activeRuns) }
+                ev.activeRuns?.let { remoteRuns ->
+                    val now = System.currentTimeMillis()
+                    val snapshot = _uiState.value
+                    val localRunId = snapshot.activeRunId
+                    val localStillAlive = localRunId == null ||
+                        remoteRuns.any { it.runId == localRunId } ||
+                        (now - (snapshot.activeRunStartedAtMs ?: now) < 5_000L)
+                    var completedTitle: String? = null
+                    if (localRunId != null && !localStillAlive && !handledTerminalRunIds.containsKey(localRunId)) {
+                        markRunHandled(localRunId, snapshot.currentConversationId)
+                        completedTitle = snapshot.currentConversationTitle
+                    }
+                    val clearedStreamId = localRunId?.let { "stream-$it" }
+                    _uiState.update { cur ->
+                        cur.copy(
+                            activeRuns = remoteRuns,
+                            activeRunId = if (localStillAlive) cur.activeRunId else null,
+                            activeRunStartedAtMs = if (localStillAlive) cur.activeRunStartedAtMs else null,
+                            activeRunPhase = if (localStillAlive) cur.activeRunPhase else "",
+                            activeRunLastTool = if (localStillAlive) cur.activeRunLastTool else null,
+                            messages = if (localStillAlive || clearedStreamId == null) cur.messages else cur.messages.map { m ->
+                                if (m.id == clearedStreamId && m.isStreaming) {
+                                    m.copy(isStreaming = false, status = "DONE")
+                                } else m
+                            },
+                        )
+                    }
+                    if (completedTitle != null) {
+                        notifyTaskCompleted(completedTitle)
+                    }
                 }
             }
             "init" -> {
+                ev.conversationId?.takeIf { it.isNotBlank() }?.let {
+                    recentlyCompletedConvAtMs.remove(it)
+                }
                 _uiState.update { cur ->
                     cur.copy(
                         currentConversationId = ev.conversationId ?: cur.currentConversationId,
@@ -1314,71 +1862,64 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             "result" -> {
-                val convId = ev.conversationId ?: _uiState.value.currentConversationId
-                _uiState.update { cur ->
-                    val isLocal = cur.activeRunId == ev.runId
-                    cur.copy(
-                        activeRunId = if (isLocal) null else cur.activeRunId,
-                        activeRunStartedAtMs = if (isLocal) null else cur.activeRunStartedAtMs,
-                        activeRunPhase = if (isLocal) "" else cur.activeRunPhase,
-                        activeRunLastTool = if (isLocal) null else cur.activeRunLastTool,
-                        currentConversationId = convId,
-                        messages = cur.messages.map { m ->
-                            if (m.id == "stream-${ev.runId}") {
-                                m.copy(
-                                    content = m.content.ifBlank { ev.text.orEmpty() },
-                                    status = "DONE",
-                                    isStreaming = false,
-                                    tokens = ev.usage?.let {
-                                        TokenUsage(it.inputTokens, it.outputTokens, it.cacheReadTokens)
-                                    },
-                                )
-                            } else m
-                        },
-                    )
+                val before = _uiState.value
+                val convId = ev.conversationId ?: before.currentConversationId
+                val isLocal = before.activeRunId == ev.runId
+                val matchedRunTitle = before.activeRuns.firstOrNull { it.runId == ev.runId }?.title?.takeIf { it.isNotBlank() }
+                val completedTitle = when {
+                    isLocal -> before.currentConversationTitle.ifBlank { "当前对话" }
+                    matchedRunTitle != null -> matchedRunTitle
+                    !convId.isNullOrBlank() -> before.conversations.firstOrNull { it.id == convId }?.displayTitle?.ifBlank { "电脑端任务" } ?: "电脑端任务"
+                    else -> "电脑端任务"
                 }
-                if (!isAppInForeground) {
-                    showIslandNotice(
-                        title = "回复已生成",
-                        subtitle = _uiState.value.currentConversationTitle,
-                        chipText = "已完成",
-                        tone = IslandNoticeTone.SUCCESS,
-                        durationMs = 4000L,
-                        pushToSystemIsland = true,
-                    )
+                val alreadyHandled = handledTerminalRunIds.containsKey(ev.runId)
+
+                finalizeRunState(
+                    runId = ev.runId,
+                    conversationId = convId,
+                    streamStatus = "DONE",
+                    fallbackContent = ev.text.orEmpty(),
+                    tokens = ev.usage?.let { TokenUsage(it.inputTokens, it.outputTokens, it.cacheReadTokens) },
+                    remoteActiveRuns = ev.activeRuns,
+                    updateCurrentConvId = true,
+                )
+                if (!alreadyHandled) {
+                    notifyTaskCompleted(completedTitle)
                 }
-                refreshActiveRuns()
-                refreshQuota(userInitiated = false)
+                if (ev.activeRuns == null) {
+                    refreshActiveRuns()
+                }
+                refreshQuota(userInitiated = false, forceRefresh = true)
                 if (!convId.isNullOrBlank()) {
                     viewModelScope.launch {
                         client.fetchArtifacts(convId).onSuccess { res ->
                             _uiState.update { it.copy(artifacts = res.artifacts) }
                         }
                         refreshContextUsage(convId, userInitiated = false)
+                        // Allow PC conversation_summaries.db a brief window to flush IDLE before reading
+                        delay(650L)
                         refreshConversations()
                     }
                 }
             }
             "error" -> {
-                _uiState.update { cur ->
-                    val isLocal = cur.activeRunId == ev.runId
-                    cur.copy(
-                        activeRunId = if (isLocal) null else cur.activeRunId,
-                        activeRunStartedAtMs = if (isLocal) null else cur.activeRunStartedAtMs,
-                        activeRunPhase = if (isLocal) "" else cur.activeRunPhase,
-                        activeRunLastTool = if (isLocal) null else cur.activeRunLastTool,
-                        messages = cur.messages.map { m ->
-                            if (m.id == "stream-${ev.runId}") {
-                                m.copy(
-                                    content = m.content.ifBlank { "执行出错：${ev.error ?: "Unknown error"}" },
-                                    status = "ERROR",
-                                    isStreaming = false,
-                                )
-                            } else m
-                        },
-                    )
+                val convId = ev.conversationId ?: _uiState.value.currentConversationId
+                finalizeRunState(
+                    runId = ev.runId,
+                    conversationId = convId,
+                    streamStatus = "ERROR",
+                    fallbackContent = "执行出错：${ev.error ?: "Unknown error"}",
+                    remoteActiveRuns = ev.activeRuns,
+                )
+                if (ev.activeRuns == null) {
+                    refreshActiveRuns()
                 }
-                refreshActiveRuns()
+                if (!convId.isNullOrBlank()) {
+                    viewModelScope.launch {
+                        delay(650L)
+                        refreshConversations()
+                    }
+                }
                 showIslandNotice(
                     title = "任务执行失败",
                     subtitle = ev.error ?: "发生未知错误",
@@ -1389,19 +1930,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             "aborted" -> {
-                _uiState.update { cur ->
-                    val isLocal = cur.activeRunId == ev.runId
-                    cur.copy(
-                        activeRunId = if (isLocal) null else cur.activeRunId,
-                        activeRunStartedAtMs = if (isLocal) null else cur.activeRunStartedAtMs,
-                        activeRunPhase = if (isLocal) "" else cur.activeRunPhase,
-                        activeRunLastTool = if (isLocal) null else cur.activeRunLastTool,
-                        messages = cur.messages.map { m ->
-                            if (m.id == "stream-${ev.runId}") m.copy(isStreaming = false, status = "ABORTED") else m
-                        },
-                    )
+                val convId = ev.conversationId ?: _uiState.value.currentConversationId
+                finalizeRunState(
+                    runId = ev.runId,
+                    conversationId = convId,
+                    streamStatus = "ABORTED",
+                    remoteActiveRuns = ev.activeRuns,
+                )
+                if (ev.activeRuns == null) {
+                    refreshActiveRuns()
                 }
-                refreshActiveRuns()
+                if (!convId.isNullOrBlank()) {
+                    viewModelScope.launch {
+                        delay(650L)
+                        refreshConversations()
+                    }
+                }
             }
         }
     }
@@ -1439,7 +1983,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(isLoadingConversations = true) }
             client.fetchConversations(query = query).fold(
                 onSuccess = { res ->
-                    _uiState.update { it.copy(conversations = res.conversations, isLoadingConversations = false) }
+                    val activeRuns = _uiState.value.activeRuns
+                    val sanitized = sanitizeConversations(res.conversations, activeRuns)
+                    _uiState.update { it.copy(conversations = sanitized, isLoadingConversations = false) }
+                    scheduleIdleRecheckIfNeeded(sanitized, activeRuns)
                 },
                 onFailure = {
                     _uiState.update { it.copy(isLoadingConversations = false) }
@@ -1696,25 +2243,156 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             coroutineScope {
                 val statusDef = async { client.fetchStatus() }
-                val quotaDef = async { client.fetchQuota(forceRefresh = true) }
+                val quotaDef = async { client.fetchQuota(forceRefresh = false) }
                 val mcpDef = async { client.fetchMcpServers() }
                 val pluginsDef = async { client.fetchPlugins() }
                 val skillsDef = async { client.fetchSkills() }
 
                 statusDef.await().onSuccess { st ->
+                    val currentActive = _uiState.value.prefs.activeHost
+                    if (currentActive != null) {
+                        val synced = mergeProfileWithStatus(currentActive, st)
+                        if (synced.host != currentActive.host || synced.tunnelUrl != currentActive.tunnelUrl || synced.name != currentActive.name) {
+                            hostStore.saveHost(synced, setActive = true)
+                        }
+                    }
                     _uiState.update {
                         it.copy(
                             status = st,
-                            quotaSummary = st.quota ?: it.quotaSummary,
+                            quotaSummary = mergeQuotaSummary(it.quotaSummary, st.quota),
                             activeRuns = st.activeRuns,
                         )
                     }
                 }
-                quotaDef.await().onSuccess { q -> _uiState.update { it.copy(quotaSummary = q) } }
+                quotaDef.await().onSuccess { q -> _uiState.update { it.copy(quotaSummary = mergeQuotaSummary(it.quotaSummary, q)) } }
                 mcpDef.await().onSuccess { res -> _uiState.update { it.copy(mcpServers = res.servers) } }
                 pluginsDef.await().onSuccess { res -> _uiState.update { it.copy(plugins = res.plugins) } }
                 skillsDef.await().onSuccess { res -> _uiState.update { it.copy(skills = res.skills) } }
             }
+        }
+    }
+
+    fun startCloudflaredTunnel(
+        mode: String? = null,
+        token: String? = null,
+        customUrl: String? = null,
+        protocol: String? = null,
+    ) {
+        if (_uiState.value.isUpdatingTunnel) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isUpdatingTunnel = true) }
+            client.startCloudflared(mode = mode, tunnelToken = token, customUrl = customUrl, protocol = protocol).fold(
+                onSuccess = { res ->
+                    val cf = res.cloudflared
+                    _uiState.update { cur ->
+                        cur.copy(
+                            isUpdatingTunnel = false,
+                            status = cur.status?.copy(cloudflared = cf),
+                        )
+                    }
+                    val currentActive = _uiState.value.prefs.activeHost
+                    val newTunnelUrl = normalizeTunnelBaseUrl(cf.publicUrl)
+                    if (currentActive != null && newTunnelUrl != null && newTunnelUrl != currentActive.tunnelUrl) {
+                        hostStore.saveHost(currentActive.copy(tunnelUrl = newTunnelUrl), setActive = true)
+                    }
+                    showIslandNotice(
+                        title = if (cf.publicUrl != null) "Cloudflared 隧道已开启" else "正在建立隧道连接",
+                        subtitle = cf.publicUrl ?: cf.lastError ?: "请稍候刷新状态",
+                        chipText = "Cloudflared",
+                        tone = if (cf.lastError != null) IslandNoticeTone.WARNING else IslandNoticeTone.SUCCESS,
+                        durationMs = 3400L,
+                    )
+                },
+                onFailure = { err ->
+                    _uiState.update { it.copy(isUpdatingTunnel = false) }
+                    showIslandNotice(
+                        title = "开启 Cloudflared 失败",
+                        subtitle = err.message.orEmpty(),
+                        chipText = "失败",
+                        tone = IslandNoticeTone.ERROR,
+                    )
+                },
+            )
+        }
+    }
+
+    fun stopCloudflaredTunnel() {
+        if (_uiState.value.isUpdatingTunnel) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isUpdatingTunnel = true) }
+            client.stopCloudflared().fold(
+                onSuccess = { res ->
+                    _uiState.update { cur ->
+                        cur.copy(
+                            isUpdatingTunnel = false,
+                            status = cur.status?.copy(cloudflared = res.cloudflared),
+                        )
+                    }
+                    showIslandNotice(
+                        title = "已停止 Cloudflared 隧道",
+                        subtitle = "公网隧道通道已关闭",
+                        chipText = "已停止",
+                        tone = IslandNoticeTone.INFO,
+                    )
+                },
+                onFailure = { err ->
+                    _uiState.update { it.copy(isUpdatingTunnel = false) }
+                    showIslandNotice(
+                        title = "停止 Cloudflared 失败",
+                        subtitle = err.message.orEmpty(),
+                        chipText = "失败",
+                        tone = IslandNoticeTone.ERROR,
+                    )
+                },
+            )
+        }
+    }
+
+    fun updateCloudflaredConfig(
+        mode: String,
+        token: String?,
+        customUrl: String?,
+        protocol: String,
+    ) {
+        if (_uiState.value.isUpdatingTunnel) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isUpdatingTunnel = true) }
+            client.updateCloudflaredConfig(
+                mode = mode,
+                tunnelToken = token?.takeIf { it.isNotBlank() },
+                customUrl = customUrl?.trim(),
+                protocol = protocol,
+            ).fold(
+                onSuccess = { res ->
+                    val cf = res.cloudflared
+                    _uiState.update { cur ->
+                        cur.copy(
+                            isUpdatingTunnel = false,
+                            status = cur.status?.copy(cloudflared = cf),
+                        )
+                    }
+                    val currentActive = _uiState.value.prefs.activeHost
+                    val newTunnelUrl = normalizeTunnelBaseUrl(cf.publicUrl)
+                    if (currentActive != null && newTunnelUrl != null) {
+                        hostStore.saveHost(currentActive.copy(tunnelUrl = newTunnelUrl), setActive = true)
+                    }
+                    showIslandNotice(
+                        title = "隧道配置已更新",
+                        subtitle = cf.publicUrl ?: "${cf.mode} · ${cf.protocol}",
+                        chipText = "已保存",
+                        tone = IslandNoticeTone.SUCCESS,
+                    )
+                },
+                onFailure = { err ->
+                    _uiState.update { it.copy(isUpdatingTunnel = false) }
+                    showIslandNotice(
+                        title = "更新隧道配置失败",
+                        subtitle = err.message.orEmpty(),
+                        chipText = "失败",
+                        tone = IslandNoticeTone.ERROR,
+                    )
+                },
+            )
         }
     }
 

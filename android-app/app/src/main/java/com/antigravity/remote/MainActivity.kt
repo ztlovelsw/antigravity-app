@@ -47,8 +47,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.antigravity.remote.data.ConversationSummary
-import com.antigravity.remote.data.WsConnectionState
-import com.antigravity.remote.service.ActiveSessionIslandService
+import com.antigravity.remote.data.TransportChannel
 import com.antigravity.remote.ui.MainTab
 import com.antigravity.remote.ui.MainViewModel
 import com.antigravity.remote.ui.components.AntigravitySparkle
@@ -191,13 +190,8 @@ private fun MainShell(
         activeIslandSessions,
         state.prefs.dynamicIslandEnabled,
         state.prefs.keepConnectedInBackground,
-        state.islandDiagnostics.isSystemIslandReady,
-        state.wsState,
-        state.status?.hostName,
-        state.latencyMs,
     ) {
         val primary = activeIslandSessions.firstOrNull()
-        val useSystemIsland = state.shouldUseSystemIsland
         val needsNotifPermission = (state.prefs.dynamicIslandEnabled && Build.VERSION.SDK_INT >= 36) ||
             (state.prefs.dynamicIslandEnabled && primary != null) ||
             state.prefs.keepConnectedInBackground
@@ -212,31 +206,6 @@ private fun MainShell(
                 notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
-
-        val hostName = state.status?.hostName ?: state.prefs.activeHost?.name.orEmpty()
-        val keepAliveStatus = when (state.wsState) {
-            WsConnectionState.CONNECTED -> {
-                val ms = state.latencyMs?.let { " · ${it}ms" }.orEmpty()
-                "已实时连接$ms · 后台同步中"
-            }
-            WsConnectionState.CONNECTING -> "正在重连电脑端 Bridge…"
-            WsConnectionState.ERROR, WsConnectionState.DISCONNECTED -> "连接波动，后台自动重连中…"
-        }
-
-        ActiveSessionIslandService.syncState(
-            context = context,
-            useSystemIsland = useSystemIsland,
-            hasSession = primary != null && (state.prefs.dynamicIslandEnabled || state.prefs.keepConnectedInBackground),
-            title = primary?.title,
-            status = primary?.let { "${it.statusText}  ${it.workspace}" },
-            chipText = primary?.chipText,
-            count = activeIslandSessions.size,
-            startedAtMs = primary?.startedAtMs ?: System.currentTimeMillis(),
-            progress = primary?.progress ?: 30,
-            keepAliveEnabled = state.prefs.keepConnectedInBackground,
-            keepAliveHost = hostName,
-            keepAliveStatus = keepAliveStatus,
-        )
     }
 
     ModalNavigationDrawer(
@@ -329,6 +298,10 @@ private fun MainShell(
                             onRefresh = { vm.syncAllData(syncCurrentChat = true, showNotice = true) },
                             onRefreshQuota = { vm.refreshQuota(userInitiated = true) },
                             onOpenHostManager = vm::openConnectScreen,
+                            onSelectTransportChannel = vm::selectTransportChannel,
+                            onStartCloudflared = vm::startCloudflaredTunnel,
+                            onStopCloudflared = vm::stopCloudflaredTunnel,
+                            onUpdateCloudflaredConfig = vm::updateCloudflaredConfig,
                             onSelectMode = vm::selectMode,
                             onUpdateToolPermission = vm::updateToolPermission,
                             onToggleMcp = vm::toggleMcp,
@@ -581,7 +554,7 @@ private fun MainNavigationDrawerSheet(
                             }
                             Spacer(Modifier.width(10.dp))
                             Text(
-                                text = conv.title.ifBlank { "未命名对话" },
+                                text = conv.displayTitle,
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
                                 color = if (isCurrent) MaterialTheme.colorScheme.onSecondaryContainer
@@ -624,10 +597,24 @@ private fun MainNavigationDrawerSheet(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    val hostAddr = state.status?.tailscale?.selfIp ?: state.prefs.activeHost?.host.orEmpty()
-                    if (hostAddr.isNotBlank()) {
+                    val channelTag = when (state.activeChannel) {
+                        TransportChannel.CLOUDFLARED -> "Cloudflared"
+                        TransportChannel.TAILSCALE -> "Tailscale"
+                        else -> null
+                    }
+                    val hostAddr = when (state.activeChannel) {
+                        TransportChannel.CLOUDFLARED ->
+                            state.status?.cloudflared?.publicUrl ?: state.prefs.activeHost?.normalizedTunnelUrl
+                        else ->
+                            state.status?.tailscale?.selfIp ?: state.prefs.activeHost?.displayAddress
+                    }.orEmpty()
+                    val footerSub = listOfNotNull(
+                        channelTag,
+                        hostAddr.takeIf { it.isNotBlank() },
+                    ).joinToString(" · ")
+                    if (footerSub.isNotBlank()) {
                         Text(
-                            text = hostAddr,
+                            text = footerSub,
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,

@@ -23,6 +23,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.antigravity.remote.data.HostProfile
+import com.antigravity.remote.data.TransportChannel
 import com.antigravity.remote.ui.MainUiState
 import com.antigravity.remote.ui.components.AntigravitySparkle
 import com.antigravity.remote.ui.components.GoogleSectionCard
@@ -36,15 +37,24 @@ import com.antigravity.remote.ui.theme.GeminiTeal
 fun ConnectScreen(
     state: MainUiState,
     onPairQr: (String) -> Unit,
-    onPairCode: (String, String, String) -> Unit,
-    onPairToken: (String, String, String, String) -> Unit,
+    onPairCode: (String, String, String, Boolean) -> Unit,
+    onPairToken: (String, String, String, String, Boolean) -> Unit,
     onConnectSaved: (HostProfile) -> Unit,
     onRemoveSaved: (String) -> Unit,
     onClose: (() -> Unit)?,
 ) {
+    val active = state.prefs.activeHost
+    var channelTab by remember {
+        mutableIntStateOf(
+            if (active?.preferredChannel == TransportChannel.CLOUDFLARED ||
+                (active != null && !active.hasDirectChannel && active.hasTunnelChannel)
+            ) 1 else 0
+        )
+    } // 0 = Tailscale / Direct, 1 = Cloudflared Tunnel
     var modeTab by remember { mutableIntStateOf(0) } // 0 = 6-digit code, 1 = Token
-    var hostInput by remember { mutableStateOf(state.prefs.activeHost?.host ?: "100.64.0.2") }
-    var portInput by remember { mutableStateOf((state.prefs.activeHost?.port ?: 18765).toString()) }
+    var hostInput by remember { mutableStateOf(active?.host?.ifBlank { null } ?: "100.64.0.2") }
+    var portInput by remember { mutableStateOf((active?.port ?: 18765).toString()) }
+    var tunnelInput by remember { mutableStateOf(active?.normalizedTunnelUrl.orEmpty()) }
     var codeInput by remember { mutableStateOf("") }
     var tokenInput by remember { mutableStateOf("") }
     var showQrScanner by remember { mutableStateOf(false) }
@@ -122,7 +132,7 @@ fun ConnectScreen(
             )
             Spacer(Modifier.height(6.dp))
             Text(
-                text = "通过 Tailscale 加密内网远程操控电脑端 Antigravity",
+                text = "通过 Tailscale 内网或 Cloudflared 隧道远程操控电脑端 Antigravity",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -177,6 +187,23 @@ fun ConnectScreen(
                 Column(modifier = Modifier.padding(16.dp)) {
                     SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                         SegmentedButton(
+                            selected = channelTab == 0,
+                            onClick = { channelTab = 0 },
+                            shape = SegmentedButtonDefaults.itemShape(0, 2),
+                            icon = {},
+                        ) { Text("Tailscale / 直连") }
+                        SegmentedButton(
+                            selected = channelTab == 1,
+                            onClick = { channelTab = 1 },
+                            shape = SegmentedButtonDefaults.itemShape(1, 2),
+                            icon = {},
+                        ) { Text("Cloudflared 隧道") }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        SegmentedButton(
                             selected = modeTab == 0,
                             onClick = { modeTab = 0 },
                             shape = SegmentedButtonDefaults.itemShape(0, 2),
@@ -192,24 +219,37 @@ fun ConnectScreen(
 
                     Spacer(Modifier.height(14.dp))
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (channelTab == 0) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            OutlinedTextField(
+                                value = hostInput,
+                                onValueChange = { hostInput = it },
+                                label = { Text("Tailscale IP / 域名") },
+                                placeholder = { Text("100.64.0.2") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(16.dp),
+                                modifier = Modifier.weight(1.7f),
+                            )
+                            OutlinedTextField(
+                                value = portInput,
+                                onValueChange = { portInput = it.filter(Char::isDigit) },
+                                label = { Text("端口") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                shape = RoundedCornerShape(16.dp),
+                                modifier = Modifier.weight(0.85f),
+                            )
+                        }
+                    } else {
                         OutlinedTextField(
-                            value = hostInput,
-                            onValueChange = { hostInput = it },
-                            label = { Text("Tailscale IP / 域名") },
-                            placeholder = { Text("100.64.0.2") },
+                            value = tunnelInput,
+                            onValueChange = { tunnelInput = it },
+                            label = { Text("Cloudflared 隧道地址") },
+                            placeholder = { Text("https://xxxx.trycloudflare.com 或自定义域名") },
+                            leadingIcon = { Icon(Icons.Rounded.CloudQueue, contentDescription = null) },
                             singleLine = true,
                             shape = RoundedCornerShape(16.dp),
-                            modifier = Modifier.weight(1.7f),
-                        )
-                        OutlinedTextField(
-                            value = portInput,
-                            onValueChange = { portInput = it.filter(Char::isDigit) },
-                            label = { Text("端口") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            shape = RoundedCornerShape(16.dp),
-                            modifier = Modifier.weight(0.85f),
+                            modifier = Modifier.fillMaxWidth(),
                         )
                     }
 
@@ -244,8 +284,10 @@ fun ConnectScreen(
 
                     FilledTonalButton(
                         onClick = {
-                            if (modeTab == 0) onPairCode(hostInput, portInput, codeInput)
-                            else onPairToken(hostInput, portInput, tokenInput, "")
+                            val isTunnel = channelTab == 1
+                            val endpoint = if (isTunnel) tunnelInput else hostInput
+                            if (modeTab == 0) onPairCode(endpoint, portInput, codeInput, isTunnel)
+                            else onPairToken(endpoint, portInput, tokenInput, "", isTunnel)
                         },
                         enabled = !state.isConnecting,
                         shape = CircleShape,
@@ -259,7 +301,7 @@ fun ConnectScreen(
                                 strokeWidth = 2.dp,
                             )
                             Spacer(Modifier.width(10.dp))
-                            Text("正在建立 Tailscale 连接…")
+                            Text("正在建立连接…")
                         } else {
                             Icon(Icons.Rounded.VpnKey, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
@@ -303,13 +345,33 @@ fun ConnectScreen(
                             }
                             Spacer(Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        text = host.name,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    val channelChip = when {
+                                        host.preferredChannel == TransportChannel.CLOUDFLARED -> "Cloudflared"
+                                        host.preferredChannel == TransportChannel.TAILSCALE -> "Tailscale"
+                                        host.hasMultipleChannels -> "双通道"
+                                        host.hasTunnelChannel -> "Cloudflared"
+                                        else -> "Tailscale"
+                                    }
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = MaterialTheme.colorScheme.secondaryContainer,
+                                    ) {
+                                        Text(
+                                            text = channelChip,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
                                 Text(
-                                    text = host.name,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                Text(
-                                    text = "${host.host}:${host.port}",
+                                    text = host.displayAddress,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -349,13 +411,13 @@ fun ConnectScreen(
                     Spacer(Modifier.width(12.dp))
                     Column {
                         Text(
-                            text = "Tailscale 零公网暴露直连",
+                            text = "Tailscale + Cloudflared 双通道安全直连",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            text = "在电脑运行 start-bridge.ps1，服务仅绑定 Tailscale 虚拟网卡并启用 Bearer Token 鉴权。打开电脑浏览器访问 http://127.0.0.1:18765/pair 即可扫码。",
+                            text = "在电脑运行 start-bridge.ps1（Tailscale）或 start-cloudflared.bat（Cloudflared 公网隧道），均启用 Bearer Token 鉴权。打开电脑浏览器访问 http://127.0.0.1:18765/pair 即可管理隧道并扫码。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

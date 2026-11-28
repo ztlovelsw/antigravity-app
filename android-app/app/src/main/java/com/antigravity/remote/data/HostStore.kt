@@ -61,7 +61,12 @@ class HostStore(private val context: Context) {
             val current = prefs[Keys.HOSTS]?.let {
                 runCatching { json.decodeFromString<List<HostProfile>>(it) }.getOrDefault(emptyList())
             } ?: emptyList()
-            val updated = current.filterNot { it.id == profile.id || (it.host == profile.host && it.port == profile.port) } + profile
+            val updated = current.filterNot { existing ->
+                existing.id == profile.id ||
+                    (profile.token.isNotBlank() && existing.token == profile.token) ||
+                    (profile.host.isNotBlank() && existing.host == profile.host && existing.port == profile.port && existing.useHttps == profile.useHttps) ||
+                    (!profile.normalizedTunnelUrl.isNullOrBlank() && existing.normalizedTunnelUrl.equals(profile.normalizedTunnelUrl, ignoreCase = true))
+            } + profile
             prefs[Keys.HOSTS] = json.encodeToString(updated)
             if (setActive) {
                 prefs[Keys.ACTIVE_HOST_ID] = profile.id

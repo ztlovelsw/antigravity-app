@@ -23,6 +23,7 @@ import com.antigravity.remote.R
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.atomic.AtomicLong
 
 enum class IslandRenderMode {
     SYSTEM_NATIVE,
@@ -58,32 +59,13 @@ data class SystemIslandDiagnostics(
 /**
  * System-level Live Updates / ColorOS Fluid Cloud (流体云) & Background Keep-Alive Foreground Service.
  *
- * - On Android 16+ (API 36+, including ColorOS 16 流体云) when system island is supported & permitted:
- *   Uses official Live Updates APIs (`Notification.ProgressStyle`, `setRequestPromotedOngoing(true)`,
- *   `setShortCriticalText(...)`, silent `IMPORTANCE_DEFAULT` channel, monochrome status icon) so the system
- *   renders active runs and transient events directly in the native Dynamic Island / Fluid Cloud capsule.
- * - On devices that do NOT support system Dynamic Island (or when permission is not granted):
- *   The app falls back to the in-app software Dynamic Island overlay, while this service only maintains a
- *   quiet low-priority keep-alive notification when needed for background connection / active stream survival.
+ * Uses separate notification IDs for promoted Live Updates ([NOTIFICATION_ID_ISLAND]) and silent
+ * background keep-alive ([NOTIFICATION_ID_KEEPALIVE]), and maintains authoritative desired state
+ * in-process so background completions always dismiss the island & status bar notification cleanly.
  */
 class ActiveSessionIslandService : Service() {
 
-    private data class PersistentState(
-        val useSystemIsland: Boolean = false,
-        val hasActiveSession: Boolean = false,
-        val sessionTitle: String = "",
-        val sessionStatus: String = "",
-        val sessionChip: String = "",
-        val sessionCount: Int = 0,
-        val sessionStartedAtMs: Long = 0L,
-        val sessionProgress: Int = 30,
-        val keepAliveEnabled: Boolean = false,
-        val keepAliveHost: String = "",
-        val keepAliveStatus: String = "",
-    )
-
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private var persistent = PersistentState()
+    private var activeNotificationId: Int = 0
     private var lastPostedPersistent: PersistentState? = null
     private var clearTransientRunnable: Runnable? = null
 
@@ -100,7 +82,12 @@ class ActiveSessionIslandService : Service() {
         clearTransientRunnable = null
         hasActiveTransient = false
         isRunning = false
+        activeNotificationId = 0
         lastPostedPersistent = null
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        if (!desiredPersistent.needsService()) {
+            cancelAllNotifications(this)
+        }
         super.onDestroy()
     }
 
@@ -112,31 +99,18 @@ class ActiveSessionIslandService : Service() {
                 clearTransientRunnable?.let { mainHandler.removeCallbacks(it) }
                 clearTransientRunnable = null
                 hasActiveTransient = false
-                persistent = PersistentState()
-                lastPostedPersistent = null
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                desiredPersistent = PersistentState()
+                stopAndClearNotifications()
                 return START_NOT_STICKY
             }
 
             ACTION_SYNC_STATE -> {
-                val next = PersistentState(
-                    useSystemIsland = intent.getBooleanExtra(EXTRA_USE_SYSTEM_ISLAND, false),
-                    hasActiveSession = intent.getBooleanExtra(EXTRA_HAS_SESSION, false),
-                    sessionTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty(),
-                    sessionStatus = intent.getStringExtra(EXTRA_STATUS).orEmpty(),
-                    sessionChip = intent.getStringExtra(EXTRA_CHIP).orEmpty(),
-                    sessionCount = intent.getIntExtra(EXTRA_COUNT, 0),
-                    sessionStartedAtMs = intent.getLongExtra(EXTRA_STARTED_AT, System.currentTimeMillis()),
-                    sessionProgress = intent.getIntExtra(EXTRA_PROGRESS, 35).coerceIn(5, 100),
-                    keepAliveEnabled = intent.getBooleanExtra(EXTRA_KEEP_ALIVE, false),
-                    keepAliveHost = intent.getStringExtra(EXTRA_KEEP_ALIVE_HOST).orEmpty(),
-                    keepAliveStatus = intent.getStringExtra(EXTRA_KEEP_ALIVE_STATUS).orEmpty(),
-                )
-                persistent = next
-                // Only update immediately if no transient event is actively displayed
-                if (clearTransientRunnable == null) {
-                    applyPersistentOrStop()
+                // desiredPersistent was already updated synchronously in syncState(); only update immediately
+                // when no transient notice is actively displayed or pending.
+                if (!hasActiveTransient && clearTransientRunnable == null) {
+                    applyPersistentOrStop(startedByForegroundCall = true)
+                } else if (activeNotificationId == 0 && desiredPersistent.needsService()) {
+                    applyPersistentOrStop(startedByForegroundCall = true)
                 }
             }
 
@@ -146,6 +120,12 @@ class ActiveSessionIslandService : Service() {
                 val chip = intent.getStringExtra(EXTRA_CHIP).orEmpty().ifBlank { "已更新" }
                 val accentColor = intent.getIntExtra(EXTRA_ACCENT_COLOR, COLOR_BLUE)
                 val durationMs = intent.getLongExtra(EXTRA_DURATION_MS, 3600L).coerceIn(1800L, 8000L)
+                val seq = intent.getLongExtra(EXTRA_TRANSIENT_SEQ, transientSeq.get())
+
+                if (transientSeq.get() != seq) {
+                    applyPersistentOrStop(startedByForegroundCall = true)
+                    return START_NOT_STICKY
+                }
 
                 clearTransientRunnable?.let { mainHandler.removeCallbacks(it) }
                 hasActiveTransient = true
@@ -157,38 +137,44 @@ class ActiveSessionIslandService : Service() {
                     status = subtitle,
                     chipText = chip,
                     promote = true,
+                    onlyAlertOnce = false,
                     showChronometer = false,
                     startedAtMs = System.currentTimeMillis(),
                     progress = 100,
                     accentColor = accentColor,
                     isMultiSegment = false,
                 )
-                postForeground(notification, isPromotedIsland = true)
+                postForeground(NOTIFICATION_ID_TRANSIENT, notification, isPromotedIsland = true)
+                // Dismiss any active "running" capsule so the OS animates the fresh completion island popup
+                cancelNotification(this, NOTIFICATION_ID_ISLAND)
 
                 val runnable = Runnable {
                     clearTransientRunnable = null
-                    hasActiveTransient = false
-                    applyPersistentOrStop()
+                    if (transientSeq.get() == seq) {
+                        hasActiveTransient = false
+                        applyPersistentOrStop(startedByForegroundCall = false)
+                    }
                 }
                 clearTransientRunnable = runnable
                 mainHandler.postDelayed(runnable, durationMs)
             }
         }
 
-        return if (persistent.keepAliveEnabled || persistent.hasActiveSession) {
+        val st = desiredPersistent
+        return if (st.keepAliveEnabled || st.hasActiveSession) {
             START_STICKY
         } else {
             START_NOT_STICKY
         }
     }
 
-    private fun applyPersistentOrStop() {
-        val st = persistent
+    private fun applyPersistentOrStop(startedByForegroundCall: Boolean) {
+        val st = desiredPersistent
         when {
-            st.useSystemIsland && st.hasActiveSession && st.sessionCount > 0 && st.sessionTitle.isNotBlank() -> {
+            st.isPromotedIslandActive() -> {
                 // Skip redundant notification updates that could flicker the system capsule
                 val comparable = st.copy(keepAliveStatus = "")
-                if (lastPostedPersistent == comparable) return
+                if (lastPostedPersistent == comparable && activeNotificationId == NOTIFICATION_ID_ISLAND) return
                 lastPostedPersistent = comparable
 
                 val displayTitle = if (st.sessionCount > 1) {
@@ -203,17 +189,18 @@ class ActiveSessionIslandService : Service() {
                     status = st.sessionStatus.ifBlank { "正在运行" },
                     chipText = st.sessionChip.ifBlank { "运行中" },
                     promote = true,
-                    showChronometer = true,
+                    showChronometer = st.sessionStartedAtMs > 0L,
                     startedAtMs = st.sessionStartedAtMs,
                     progress = st.sessionProgress,
                     accentColor = COLOR_BLUE,
                     isMultiSegment = true,
                 )
-                postForeground(notification, isPromotedIsland = true)
+                postForeground(NOTIFICATION_ID_ISLAND, notification, isPromotedIsland = true)
+                cancelNotification(this, NOTIFICATION_ID_TRANSIENT)
             }
 
             st.keepAliveEnabled || (!st.useSystemIsland && st.hasActiveSession && st.sessionCount > 0) -> {
-                if (lastPostedPersistent == st) return
+                if (lastPostedPersistent == st && activeNotificationId == NOTIFICATION_ID_KEEPALIVE) return
                 lastPostedPersistent = st
 
                 val title = when {
@@ -230,18 +217,35 @@ class ActiveSessionIslandService : Service() {
                     title = title,
                     status = status,
                 )
-                postForeground(notification, isPromotedIsland = false)
+                postForeground(NOTIFICATION_ID_KEEPALIVE, notification, isPromotedIsland = false)
+                // Ensure any previous promoted island or transient notification ID is explicitly dismissed
+                cancelNotification(this, NOTIFICATION_ID_ISLAND)
+                cancelNotification(this, NOTIFICATION_ID_TRANSIENT)
             }
 
             else -> {
-                lastPostedPersistent = null
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                if (startedByForegroundCall && activeNotificationId == 0) {
+                    // Fulfill Android's startForegroundService() contract before immediately tearing down
+                    postForeground(
+                        NOTIFICATION_ID_KEEPALIVE,
+                        buildKeepAliveNotification("Antigravity", "任务已结束"),
+                        isPromotedIsland = false,
+                    )
+                }
+                stopAndClearNotifications()
             }
         }
     }
 
-    private fun postForeground(notification: Notification, isPromotedIsland: Boolean) {
+    private fun stopAndClearNotifications() {
+        lastPostedPersistent = null
+        activeNotificationId = 0
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        cancelAllNotifications(this)
+        stopSelf()
+    }
+
+    private fun postForeground(notificationId: Int, notification: Notification, isPromotedIsland: Boolean) {
         if (isPromotedIsland && Build.VERSION.SDK_INT >= 36) {
             val promotable = runCatching { notification.hasPromotableCharacteristics() }.getOrNull()
             updateLastPromotable(this, promotable)
@@ -249,13 +253,14 @@ class ActiveSessionIslandService : Service() {
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
-                    NOTIFICATION_ID,
+                    notificationId,
                     notification,
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
                 )
             } else {
-                startForeground(NOTIFICATION_ID, notification)
+                startForeground(notificationId, notification)
             }
+            activeNotificationId = notificationId
         }
     }
 
@@ -277,10 +282,32 @@ class ActiveSessionIslandService : Service() {
     }
 
     companion object {
+        private data class PersistentState(
+            val useSystemIsland: Boolean = false,
+            val hasActiveSession: Boolean = false,
+            val sessionTitle: String = "",
+            val sessionStatus: String = "",
+            val sessionChip: String = "",
+            val sessionCount: Int = 0,
+            val sessionStartedAtMs: Long = 0L,
+            val sessionProgress: Int = 30,
+            val keepAliveEnabled: Boolean = false,
+            val keepAliveHost: String = "",
+            val keepAliveStatus: String = "",
+        ) {
+            fun isPromotedIslandActive(): Boolean =
+                useSystemIsland && hasActiveSession && sessionCount > 0 && sessionTitle.isNotBlank()
+
+            fun needsService(): Boolean =
+                isPromotedIslandActive() || keepAliveEnabled || (!useSystemIsland && hasActiveSession && sessionCount > 0)
+        }
+
         private const val LEGACY_CHANNEL_ID = "antigravity_live_island"
         private const val CHANNEL_ISLAND_ID = "antigravity_fluid_cloud_v2"
         private const val CHANNEL_KEEPALIVE_ID = "antigravity_bg_keepalive"
-        private const val NOTIFICATION_ID = 18765
+        private const val NOTIFICATION_ID_ISLAND = 18765
+        private const val NOTIFICATION_ID_KEEPALIVE = 18766
+        private const val NOTIFICATION_ID_TRANSIENT = 18767
 
         private const val ACTION_SYNC_STATE = "com.antigravity.remote.action.ISLAND_SYNC_STATE"
         private const val ACTION_TRANSIENT_EVENT = "com.antigravity.remote.action.ISLAND_TRANSIENT_EVENT"
@@ -299,6 +326,7 @@ class ActiveSessionIslandService : Service() {
         private const val EXTRA_KEEP_ALIVE_STATUS = "keep_alive_status"
         private const val EXTRA_ACCENT_COLOR = "accent_color"
         private const val EXTRA_DURATION_MS = "duration_ms"
+        private const val EXTRA_TRANSIENT_SEQ = "transient_seq"
 
         const val COLOR_BLUE = 0xFF1A73E8.toInt()
         const val COLOR_INDIGO = 0xFF5E60CE.toInt()
@@ -306,6 +334,12 @@ class ActiveSessionIslandService : Service() {
         const val COLOR_GREEN = 0xFF1EA362.toInt()
         const val COLOR_AMBER = 0xFFEF6C00.toInt()
         const val COLOR_RED = 0xFFD93025.toInt()
+
+        private val mainHandler = Handler(Looper.getMainLooper())
+        private val transientSeq = AtomicLong(0L)
+
+        @Volatile
+        private var desiredPersistent: PersistentState = PersistentState()
 
         @Volatile
         private var isRunning: Boolean = false
@@ -315,6 +349,22 @@ class ActiveSessionIslandService : Service() {
 
         private val _diagnostics = MutableStateFlow(SystemIslandDiagnostics())
         val diagnostics: StateFlow<SystemIslandDiagnostics> = _diagnostics.asStateFlow()
+
+        private fun cancelNotification(context: Context, id: Int) {
+            runCatching {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.cancel(id)
+            }
+        }
+
+        private fun cancelAllNotifications(context: Context) {
+            runCatching {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.cancel(NOTIFICATION_ID_ISLAND)
+                nm?.cancel(NOTIFICATION_ID_KEEPALIVE)
+                nm?.cancel(NOTIFICATION_ID_TRANSIENT)
+            }
+        }
 
         private fun contentPendingIntent(context: Context): PendingIntent {
             val openIntent = Intent(context, MainActivity::class.java).apply {
@@ -375,6 +425,7 @@ class ActiveSessionIslandService : Service() {
             status: String,
             chipText: String,
             promote: Boolean,
+            onlyAlertOnce: Boolean = true,
             showChronometer: Boolean,
             startedAtMs: Long,
             progress: Int,
@@ -411,7 +462,7 @@ class ActiveSessionIslandService : Service() {
                     .setSubText("Antigravity")
                     .setColor(accentColor)
                     .setOngoing(true)
-                    .setOnlyAlertOnce(true)
+                    .setOnlyAlertOnce(onlyAlertOnce)
                     .setVisibility(Notification.VISIBILITY_PUBLIC)
                     .setCategory(Notification.CATEGORY_PROGRESS)
                     .setStyle(style)
@@ -420,7 +471,7 @@ class ActiveSessionIslandService : Service() {
                     .addExtras(extras)
                     .setContentIntent(pending)
 
-                if (showChronometer) {
+                if (showChronometer && startedAtMs > 0L) {
                     builder.setUsesChronometer(true).setWhen(startedAtMs).setShowWhen(true)
                 } else {
                     builder.setWhen(System.currentTimeMillis()).setShowWhen(true)
@@ -436,14 +487,14 @@ class ActiveSessionIslandService : Service() {
                 .setSubText("Antigravity")
                 .setColor(accentColor)
                 .setOngoing(true)
-                .setOnlyAlertOnce(true)
+                .setOnlyAlertOnce(onlyAlertOnce)
                 .setSilent(true)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setCategory(NotificationCompat.CATEGORY_PROGRESS)
                 .setPriority(NotificationCompat.PRIORITY_DEFAULT)
                 .setContentIntent(pending)
 
-            if (showChronometer) {
+            if (showChronometer && startedAtMs > 0L) {
                 compat.setUsesChronometer(true)
                     .setWhen(startedAtMs)
                     .setProgress(100, progress.coerceIn(0, 100), false)
@@ -576,40 +627,52 @@ class ActiveSessionIslandService : Service() {
             keepAliveStatus: String,
         ) {
             val activeSession = hasSession && count > 0 && !title.isNullOrBlank()
-            val needsService = (useSystemIsland && activeSession) ||
-                keepAliveEnabled ||
-                (!useSystemIsland && activeSession)
+            val next = PersistentState(
+                useSystemIsland = useSystemIsland,
+                hasActiveSession = activeSession,
+                sessionTitle = title.orEmpty(),
+                sessionStatus = status.orEmpty(),
+                sessionChip = chipText.orEmpty(),
+                sessionCount = if (activeSession) count else 0,
+                sessionStartedAtMs = startedAtMs,
+                sessionProgress = progress.coerceIn(5, 100),
+                keepAliveEnabled = keepAliveEnabled,
+                keepAliveHost = keepAliveHost,
+                keepAliveStatus = keepAliveStatus,
+            )
+            desiredPersistent = next
 
+            val needsService = next.needsService()
             if (!needsService) {
-                if (!isRunning) return
-                if (hasActiveTransient) {
-                    // Preserve active transient capsule until its timer completes; just clear persistent state
-                    val clearIntent = Intent(context, ActiveSessionIslandService::class.java).apply {
-                        action = ACTION_SYNC_STATE
-                        putExtra(EXTRA_USE_SYSTEM_ISLAND, useSystemIsland)
-                        putExtra(EXTRA_HAS_SESSION, false)
-                        putExtra(EXTRA_KEEP_ALIVE, false)
-                    }
-                    runCatching { context.startService(clearIntent) }
+                if (hasActiveTransient && useSystemIsland) {
+                    // Desired persistent state is already cleared in memory; when the transient timer finishes,
+                    // applyPersistentOrStop() will immediately stop the service and dismiss notifications.
                     return
                 }
-                stop(context)
+                if (hasActiveTransient && !useSystemIsland) {
+                    transientSeq.incrementAndGet()
+                    hasActiveTransient = false
+                }
+                if (isRunning) {
+                    stop(context)
+                }
+                cancelAllNotifications(context)
                 return
             }
 
             val intent = Intent(context, ActiveSessionIslandService::class.java).apply {
                 action = ACTION_SYNC_STATE
-                putExtra(EXTRA_USE_SYSTEM_ISLAND, useSystemIsland)
-                putExtra(EXTRA_HAS_SESSION, activeSession)
-                putExtra(EXTRA_TITLE, title.orEmpty())
-                putExtra(EXTRA_STATUS, status.orEmpty())
-                putExtra(EXTRA_CHIP, chipText.orEmpty())
-                putExtra(EXTRA_COUNT, count)
-                putExtra(EXTRA_STARTED_AT, startedAtMs)
-                putExtra(EXTRA_PROGRESS, progress)
-                putExtra(EXTRA_KEEP_ALIVE, keepAliveEnabled)
-                putExtra(EXTRA_KEEP_ALIVE_HOST, keepAliveHost)
-                putExtra(EXTRA_KEEP_ALIVE_STATUS, keepAliveStatus)
+                putExtra(EXTRA_USE_SYSTEM_ISLAND, next.useSystemIsland)
+                putExtra(EXTRA_HAS_SESSION, next.hasActiveSession)
+                putExtra(EXTRA_TITLE, next.sessionTitle)
+                putExtra(EXTRA_STATUS, next.sessionStatus)
+                putExtra(EXTRA_CHIP, next.sessionChip)
+                putExtra(EXTRA_COUNT, next.sessionCount)
+                putExtra(EXTRA_STARTED_AT, next.sessionStartedAtMs)
+                putExtra(EXTRA_PROGRESS, next.sessionProgress)
+                putExtra(EXTRA_KEEP_ALIVE, next.keepAliveEnabled)
+                putExtra(EXTRA_KEEP_ALIVE_HOST, next.keepAliveHost)
+                putExtra(EXTRA_KEEP_ALIVE_STATUS, next.keepAliveStatus)
             }
             runCatching {
                 ContextCompat.startForegroundService(context, intent)
@@ -624,35 +687,57 @@ class ActiveSessionIslandService : Service() {
             accentColor: Int = COLOR_BLUE,
             durationMs: Long = 3600L,
         ) {
+            val safeDuration = durationMs.coerceIn(1800L, 8000L)
+            val mySeq = transientSeq.incrementAndGet()
+            hasActiveTransient = true
             val intent = Intent(context, ActiveSessionIslandService::class.java).apply {
                 action = ACTION_TRANSIENT_EVENT
                 putExtra(EXTRA_TITLE, title)
                 putExtra(EXTRA_STATUS, subtitle)
                 putExtra(EXTRA_CHIP, chipText)
                 putExtra(EXTRA_ACCENT_COLOR, accentColor)
-                putExtra(EXTRA_DURATION_MS, durationMs)
+                putExtra(EXTRA_DURATION_MS, safeDuration)
+                putExtra(EXTRA_TRANSIENT_SEQ, mySeq)
             }
             runCatching {
                 ContextCompat.startForegroundService(context, intent)
             }.onFailure {
                 // Fallback if background FGS launch is restricted: post directly via NotificationManager
+                // and schedule automatic dismissal so completed notices never remain stuck.
+                val appContext = context.applicationContext
                 runCatching {
-                    ensureChannels(context)
-                    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return@runCatching
+                    ensureChannels(appContext)
+                    val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                        ?: return@runCatching
                     val notif = buildPromotedNotification(
-                        context = context,
+                        context = appContext,
                         channelId = CHANNEL_ISLAND_ID,
                         title = title.ifBlank { "Antigravity" },
                         status = subtitle,
                         chipText = chipText.ifBlank { "已更新" },
                         promote = true,
+                        onlyAlertOnce = false,
                         showChronometer = false,
                         startedAtMs = System.currentTimeMillis(),
                         progress = 100,
                         accentColor = accentColor,
                         isMultiSegment = false,
                     )
-                    nm.notify(NOTIFICATION_ID, notif)
+                    nm.cancel(NOTIFICATION_ID_ISLAND)
+                    nm.notify(NOTIFICATION_ID_TRANSIENT, notif)
+                    mainHandler.postDelayed(
+                        {
+                            if (transientSeq.get() == mySeq) {
+                                hasActiveTransient = false
+                                cancelNotification(appContext, NOTIFICATION_ID_TRANSIENT)
+                            }
+                        },
+                        safeDuration,
+                    )
+                }.onFailure {
+                    if (transientSeq.get() == mySeq) {
+                        hasActiveTransient = false
+                    }
                 }
             }
         }
@@ -661,6 +746,7 @@ class ActiveSessionIslandService : Service() {
             runCatching {
                 context.stopService(Intent(context, ActiveSessionIslandService::class.java))
             }
+            cancelAllNotifications(context)
         }
     }
 }
