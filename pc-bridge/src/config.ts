@@ -59,15 +59,15 @@ export interface AgySettings {
 }
 
 const BUILTIN_SLASH_COMMANDS: SlashCommandItem[] = [
-  { command: '/plan', description: 'Step-by-step planning before execution', category: 'builtin' },
-  { command: '/goal', description: 'Autonomous long-running goal mode until complete', category: 'builtin' },
-  { command: '/boost', description: 'Deep thinking, multi-perspective planning & verification', category: 'builtin' },
-  { command: '/grill-me', description: 'Interactive design interview to align requirements', category: 'builtin' },
-  { command: '/teamwork', description: 'Coordinate a team of autonomous agents together', category: 'builtin' },
-  { command: '/compact', description: 'Summarize context to free up context window', category: 'builtin' },
-  { command: '/schedule', description: 'Create a recurring cron job or one-time timer', category: 'builtin' },
-  { command: '/browser', description: 'Web browsing, search, and browser interaction', category: 'builtin' },
-  { command: '/learn', description: 'Persist lessons or setup fixes for future tasks', category: 'builtin' },
+  { command: '/plan', description: '先制定分步实施方案，确认后再执行修改', category: 'builtin' },
+  { command: '/goal', description: '长时自主目标模式，持续推进直至完成', category: 'builtin' },
+  { command: '/boost', description: '深度思考、多视角规划与严格校验', category: 'builtin' },
+  { command: '/grill-me', description: '交互式需求访谈，快速对齐设计决策', category: 'builtin' },
+  { command: '/teamwork', description: '多智能体协同分工推进大型任务', category: 'builtin' },
+  { command: '/compact', description: '压缩总结上下文以释放窗口空间', category: 'builtin' },
+  { command: '/schedule', description: '创建定时周期任务或一次性提醒', category: 'builtin' },
+  { command: '/browser', description: '网页浏览、检索与交互操作', category: 'builtin' },
+  { command: '/learn', description: '沉淀复盘经验或环境配置以供后续复用', category: 'builtin' },
 ];
 
 let cachedModels: { items: ModelItem[]; at: number } | null = null;
@@ -261,15 +261,98 @@ export async function setPluginEnabled(name: string, enabled: boolean): Promise<
   return (stdout || stderr).trim();
 }
 
-function parseSkillFrontmatter(content: string): { name?: string; description?: string } {
+function stripYamlQuotes(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2) {
+    if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+      return trimmed.slice(1, -1).replace(/\\"/g, '"').replace(/\\n/g, ' ').replace(/\\\\/g, '\\').trim();
+    }
+    if (trimmed.startsWith("'") && trimmed.endsWith("'")) {
+      return trimmed.slice(1, -1).replace(/''/g, "'").trim();
+    }
+  }
+  return trimmed;
+}
+
+function extractYamlField(yaml: string, fieldName: string): string | undefined {
+  const lines = yaml.split(/\r?\n/);
+  const keyPrefix = new RegExp(`^${fieldName}\\s*:\\s*(.*)$`);
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const match = lines[i].match(keyPrefix);
+    if (!match) continue;
+
+    const rest = match[1].trim();
+    // YAML block scalar: >, >-, >+, |, |-, |+ (with optional indent indicator digit)
+    const blockMatch = rest.match(/^([>|])([+-]?\d*|\d*[+-]?)(?:\s+#.*)?$/);
+    if (blockMatch) {
+      const style = blockMatch[1];
+      const blockLines: string[] = [];
+      let blockIndent: number | null = null;
+
+      for (let j = i + 1; j < lines.length; j += 1) {
+        const line = lines[j];
+        if (/^\s*$/.test(line)) {
+          blockLines.push('');
+          continue;
+        }
+        const indentMatch = line.match(/^(\s+)/);
+        if (!indentMatch) break; // next top-level key
+        const indentLen = indentMatch[1].length;
+        if (blockIndent === null) blockIndent = indentLen;
+        if (indentLen < blockIndent) break;
+        blockLines.push(line.slice(blockIndent));
+      }
+
+      // Trim trailing blank lines
+      while (blockLines.length > 0 && blockLines[blockLines.length - 1] === '') {
+        blockLines.pop();
+      }
+
+      if (style === '>') {
+        // Folded scalar: join consecutive non-empty lines with a space; preserve paragraph breaks
+        const paragraphs: string[] = [];
+        let current: string[] = [];
+        for (const bl of blockLines) {
+          if (bl.trim() === '') {
+            if (current.length > 0) {
+              paragraphs.push(current.join(' '));
+              current = [];
+            }
+          } else {
+            current.push(bl.trim());
+          }
+        }
+        if (current.length > 0) paragraphs.push(current.join(' '));
+        return paragraphs.join('\n').trim() || undefined;
+      }
+
+      return blockLines.join('\n').trim() || undefined;
+    }
+
+    // Inline or multi-line plain/quoted scalar
+    const collected = [rest];
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const nextLine = lines[j];
+      if (/^\s*$/.test(nextLine)) break;
+      if (!/^\s+/.test(nextLine)) break; // next top-level key
+      collected.push(nextLine.trim());
+    }
+    const joined = collected.filter(Boolean).join(' ').trim();
+    const cleaned = stripYamlQuotes(joined);
+    return cleaned || undefined;
+  }
+
+  return undefined;
+}
+
+export function parseSkillFrontmatter(content: string): { name?: string; description?: string } {
   const m = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
   if (!m) return {};
   const yaml = m[1];
-  const nameMatch = yaml.match(/^name:\s*["']?([^\r\n"']+)["']?/m);
-  const descMatch = yaml.match(/^description:\s*["']?([^\r\n"']+)["']?/m);
   return {
-    name: nameMatch?.[1]?.trim(),
-    description: descMatch?.[1]?.trim(),
+    name: extractYamlField(yaml, 'name'),
+    description: extractYamlField(yaml, 'description'),
   };
 }
 

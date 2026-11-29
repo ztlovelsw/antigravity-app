@@ -10,7 +10,8 @@ import {
   isBufferLikelyBinary,
   parseByteRange,
 } from '../src/file-types.js';
-import { inspectWorkspaceFile, listWorkspaceFiles, readWorkspaceFile } from '../src/workspace.js';
+import { parseSkillFrontmatter } from '../src/config.js';
+import { getGitOverview, inspectWorkspaceFile, listWorkspaceFiles, readWorkspaceFile } from '../src/workspace.js';
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -109,4 +110,71 @@ test('inspectWorkspaceFile, readWorkspaceFile & listWorkspaceFiles: metadata, bi
   } finally {
     fs.rmSync(ws, { recursive: true, force: true });
   }
+});
+
+test('parseSkillFrontmatter: handles YAML folded/literal multiline blocks and quoted apostrophes', () => {
+  const foldedDash = `---
+name: agy-customizations
+description: >-
+  Comprehensive guide and reference for the Antigravity
+  Customization System.
+---
+# Body`;
+  assert.deepEqual(parseSkillFrontmatter(foldedDash), {
+    name: 'agy-customizations',
+    description: 'Comprehensive guide and reference for the Antigravity Customization System.',
+  });
+
+  const foldedPlain = `---
+name: easyslides
+description: >
+  Use EasySlides to create, distill, edit, review, and export editable academic PPTX presentations.
+
+  Integrates SVG-to-DrawingML pipeline.
+---`;
+  assert.deepEqual(parseSkillFrontmatter(foldedPlain), {
+    name: 'easyslides',
+    description:
+      'Use EasySlides to create, distill, edit, review, and export editable academic PPTX presentations.\nIntegrates SVG-to-DrawingML pipeline.',
+  });
+
+  const literalBlock = `---
+name: literal-skill
+description: |-
+  Line one
+  Line two
+---`;
+  assert.deepEqual(parseSkillFrontmatter(literalBlock), {
+    name: 'literal-skill',
+    description: 'Line one\nLine two',
+  });
+
+  const apostropheInQuotes = `---
+name: migrate-agent-settings
+description: "Migrates the user's legacy settings and rules cleanly."
+---`;
+  assert.deepEqual(parseSkillFrontmatter(apostropheInQuotes), {
+    name: 'migrate-agent-settings',
+    description: "Migrates the user's legacy settings and rules cleanly.",
+  });
+
+  const unquotedApostrophe = `---
+name: plain-skill
+description: Migrates the user's settings without truncation
+---`;
+  assert.deepEqual(parseSkillFrontmatter(unquotedApostrophe), {
+    name: 'plain-skill',
+    description: "Migrates the user's settings without truncation",
+  });
+});
+
+test('getGitOverview: returns recentCommits for the current git repository', async () => {
+  const repoRoot = path.resolve(process.cwd(), '..');
+  const overview = await getGitOverview(repoRoot);
+  assert.equal(overview.isRepo, true);
+  assert.ok(overview.branch.length > 0);
+  assert.ok(Array.isArray(overview.recentCommits));
+  assert.ok((overview.recentCommits?.length ?? 0) > 0);
+  assert.ok(overview.recentCommits![0].hash.length >= 4);
+  assert.ok(overview.recentCommits![0].subject.length > 0);
 });

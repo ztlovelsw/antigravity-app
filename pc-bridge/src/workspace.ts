@@ -85,6 +85,13 @@ export interface GitChange {
   path: string;
 }
 
+export interface GitCommitSummary {
+  hash: string;
+  subject: string;
+  relativeTime: string;
+  author: string;
+}
+
 export interface GitOverview {
   isRepo: boolean;
   branch: string;
@@ -92,6 +99,7 @@ export interface GitOverview {
   diff: string;
   diffTruncated?: boolean;
   diffError?: string;
+  recentCommits?: GitCommitSummary[];
 }
 
 const IGNORED_DIRS = new Set([
@@ -810,8 +818,8 @@ export async function getGitOverview(workspace: string): Promise<GitOverview> {
     return { isRepo: false, branch: '', changes: [], diff: '' };
   }
 
-  // Step 2: load branch, status, and diff independently so partial timeouts/overflows don't flip isRepo
-  const [branchRes, statusRes, diffRes] = await Promise.allSettled([
+  // Step 2: load branch, status, diff, and recent commits independently so partial timeouts/overflows don't flip isRepo
+  const [branchRes, statusRes, diffRes, logRes] = await Promise.allSettled([
     execFileAsync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
       cwd,
       timeout: 5000,
@@ -829,6 +837,11 @@ export async function getGitOverview(workspace: string): Promise<GitOverview> {
       maxBuffer: 1024 * 1024,
       windowsHide: true,
     }),
+    execFileAsync('git', ['log', '-n', '5', '--pretty=format:%h%x1f%s%x1f%cr%x1f%an'], {
+      cwd,
+      timeout: 5000,
+      windowsHide: true,
+    }),
   ]);
 
   const branch = branchRes.status === 'fulfilled' ? branchRes.value.stdout.trim() : 'HEAD';
@@ -841,6 +854,19 @@ export async function getGitOverview(workspace: string): Promise<GitOverview> {
             status: l.slice(0, 2).trim() || 'M',
             path: l.slice(3).trim(),
           }))
+      : [];
+
+  const recentCommits: GitCommitSummary[] =
+    logRes.status === 'fulfilled'
+      ? logRes.value.stdout
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter(Boolean)
+          .map((line) => {
+            const [hash = '', subject = '', relativeTime = '', author = ''] = line.split('\x1f');
+            return { hash, subject, relativeTime, author };
+          })
+          .filter((c) => c.hash.length > 0)
       : [];
 
   let diff = '';
@@ -876,6 +902,7 @@ export async function getGitOverview(workspace: string): Promise<GitOverview> {
     branch,
     changes,
     diff,
+    recentCommits,
     ...(diffTruncated ? { diffTruncated } : {}),
     ...(diffError ? { diffError } : {}),
   };
