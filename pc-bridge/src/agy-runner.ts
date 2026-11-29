@@ -507,7 +507,7 @@ export class AgyRunner extends EventEmitter {
 
   public abortRun(runId: string): boolean {
     const active = this.activeRuns.get(runId);
-    if (!active) return false;
+    if (!active || active.finalized || active.terminalEmitted) return false;
     active.terminalEmitted = true;
     active.finalized = true;
     this.clearRunTimers(active);

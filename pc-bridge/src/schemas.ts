@@ -27,7 +27,7 @@ const VALID_EFFORTS = new Set<RunEffort>(['low', 'medium', 'high', 'xhigh', 'max
 const SAFE_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
 
 export function validatePromptRequest(raw: unknown): { ok: true; value: ValidatedPromptRequest } | { ok: false; error: string } {
-  if (!raw || typeof raw !== 'object') {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { ok: false, error: 'Request payload must be a JSON object' };
   }
   const obj = raw as Record<string, unknown>;
@@ -128,6 +128,33 @@ export function validatePromptRequest(raw: unknown): { ok: true; value: Validate
       sandbox: Boolean(obj.sandbox),
       skipPermissions: Boolean(obj.skipPermissions),
       attachments,
+    },
+  };
+}
+
+export type ParsedWsClientFrame =
+  | { ok: true; value: Record<string, unknown> & { type: string } }
+  | { ok: false; error: string };
+
+export function parseWsClientFrame(rawText: string): ParsedWsClientFrame {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return { ok: false, error: 'Malformed JSON frame' };
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, error: 'WebSocket frame must be a JSON object' };
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (typeof obj.type !== 'string' || !obj.type.trim()) {
+    return { ok: false, error: 'WebSocket frame must include a non-empty string type' };
+  }
+  return {
+    ok: true,
+    value: {
+      ...obj,
+      type: obj.type.trim(),
     },
   };
 }

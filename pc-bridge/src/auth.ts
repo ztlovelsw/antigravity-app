@@ -37,6 +37,7 @@ export interface AuthState {
   token?: string;
   createdAt: string;
   devices?: DeviceCredentialRecord[];
+  revokedLegacyTokenHashes?: string[];
 }
 
 export interface PairingCode {
@@ -79,15 +80,22 @@ function timingSafeStringEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+export type AuthRevocationEvent =
+  | { kind: 'device'; deviceId: string }
+  | { kind: 'legacy' };
+
 export class AuthManager {
   private readonly stateDir: string;
   private readonly authFile: string;
   private legacyToken: string | null = null;
   private devices: DeviceCredentialRecord[] = [];
+  private revokedLegacyTokenHashes = new Set<string>();
   private createdAt: string = new Date().toISOString();
   private pairing: PairingCode;
   private pairingAttempts = new Map<string, PairingAttemptRecord>();
   private consecutiveGlobalFailures = 0;
+  private revocationListeners = new Set<(event: AuthRevocationEvent) => void>();
+  private storeLoadFailed = false;
 
   constructor(options: { stateDir?: string; legacyEnvToken?: string } = {}) {
     this.stateDir = options.stateDir ?? DEFAULT_STATE_DIR;
@@ -97,23 +105,68 @@ export class AuthManager {
     this.pairing = this.generatePairingCode();
   }
 
+  public onRevoked(listener: (event: AuthRevocationEvent) => void): () => void {
+    this.revocationListeners.add(listener);
+    return () => {
+      this.revocationListeners.delete(listener);
+    };
+  }
+
+  private emitRevoked(event: AuthRevocationEvent): void {
+    for (const listener of this.revocationListeners) {
+      try {
+        listener(event);
+      } catch {
+        // ignore listener failures
+      }
+    }
+  }
+
   private loadState(envToken: string | undefined): void {
     const cleanEnv = envToken?.trim();
-    if (cleanEnv && cleanEnv.length >= 16) {
-      this.legacyToken = cleanEnv;
-    }
+    let persistedToken: string | undefined;
+    let rawContent: string | null = null;
 
     try {
-      if (fs.existsSync(this.authFile)) {
-        const parsed = JSON.parse(fs.readFileSync(this.authFile, 'utf8')) as AuthState;
-        if (typeof parsed.createdAt === 'string' && parsed.createdAt) {
-          this.createdAt = parsed.createdAt;
+      rawContent = fs.readFileSync(this.authFile, 'utf8');
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'ENOENT') {
+        console.error(`[AuthManager] Failed to read ${this.authFile}; refusing env token fallback:`, err);
+        this.storeLoadFailed = true;
+        this.devices = [];
+        this.legacyToken = null;
+        this.revokedLegacyTokenHashes.clear();
+        return;
+      }
+    }
+
+    if (rawContent !== null) {
+      try {
+        const parsed = JSON.parse(rawContent) as unknown;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('Auth state JSON is not an object');
         }
-        if (!this.legacyToken && typeof parsed.token === 'string' && parsed.token.length >= 24) {
-          this.legacyToken = parsed.token;
+        const stateObj = parsed as AuthState;
+        if (typeof stateObj.createdAt === 'string' && stateObj.createdAt) {
+          this.createdAt = stateObj.createdAt;
         }
-        if (Array.isArray(parsed.devices)) {
-          this.devices = parsed.devices.filter(
+        if (stateObj.revokedLegacyTokenHashes !== undefined) {
+          if (!Array.isArray(stateObj.revokedLegacyTokenHashes)) {
+            throw new Error('Malformed revokedLegacyTokenHashes in auth store');
+          }
+          for (const h of stateObj.revokedLegacyTokenHashes) {
+            if (typeof h !== 'string' || !/^[0-9a-f]{64}$/i.test(h)) {
+              throw new Error('Malformed hash entry in revokedLegacyTokenHashes');
+            }
+            this.revokedLegacyTokenHashes.add(h.toLowerCase());
+          }
+        }
+        if (typeof stateObj.token === 'string' && stateObj.token.length >= 24) {
+          persistedToken = stateObj.token;
+        }
+        if (Array.isArray(stateObj.devices)) {
+          this.devices = stateObj.devices.filter(
             (d): d is DeviceCredentialRecord =>
               Boolean(d) &&
               typeof d.id === 'string' &&
@@ -121,25 +174,75 @@ export class AuthManager {
               d.tokenHash.length === 64
           );
         }
+      } catch (err: unknown) {
+        console.error(`[AuthManager] Corrupted ${this.authFile}; refusing env token fallback:`, err);
+        this.storeLoadFailed = true;
+        this.devices = [];
+        this.legacyToken = null;
+        this.revokedLegacyTokenHashes.clear();
+        return;
       }
-    } catch {
-      this.devices = [];
+    }
+
+    if (cleanEnv && cleanEnv.length >= 16) {
+      const envHash = sha256Hex(cleanEnv);
+      if (!this.revokedLegacyTokenHashes.has(envHash)) {
+        this.legacyToken = cleanEnv;
+      }
+    } else if (persistedToken && !this.revokedLegacyTokenHashes.has(sha256Hex(persistedToken))) {
+      this.legacyToken = persistedToken;
     }
 
     this.persist();
   }
 
-  private persist(): void {
-    const state: AuthState = {
-      ...(this.legacyToken ? { token: this.legacyToken } : {}),
+  private buildState(overrides: {
+    legacyToken?: string | null;
+    devices?: DeviceCredentialRecord[];
+    revokedLegacyTokenHashes?: Set<string>;
+  } = {}): AuthState {
+    const legacy = overrides.legacyToken !== undefined ? overrides.legacyToken : this.legacyToken;
+    const devices = overrides.devices ?? this.devices;
+    const revokedSet = overrides.revokedLegacyTokenHashes ?? this.revokedLegacyTokenHashes;
+    return {
+      ...(legacy ? { token: legacy } : {}),
       createdAt: this.createdAt,
-      devices: this.devices,
+      devices,
+      ...(revokedSet.size > 0
+        ? { revokedLegacyTokenHashes: Array.from(revokedSet) }
+        : {}),
     };
+  }
+
+  private persistState(state: AuthState): void {
+    if (this.storeLoadFailed) {
+      throw new Error(
+        `Refusing to overwrite corrupted auth store at ${this.authFile}; inspect or remove it manually before mutating credentials`
+      );
+    }
     fs.mkdirSync(this.stateDir, { recursive: true });
-    fs.writeFileSync(this.authFile, JSON.stringify(state, null, 2) + '\n', {
-      encoding: 'utf8',
-      mode: 0o600,
-    });
+    const tmpFile = path.join(
+      this.stateDir,
+      `.bridge-auth.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`
+    );
+    try {
+      fs.writeFileSync(tmpFile, JSON.stringify(state, null, 2) + '\n', {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      fs.renameSync(tmpFile, this.authFile);
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+      } catch {
+        // ignore cleanup error
+      }
+      throw err;
+    }
+  }
+
+  private persist(): void {
+    this.persistState(this.buildState());
   }
 
   /**
@@ -159,8 +262,9 @@ export class AuthManager {
       scopes: Array.from(new Set(scopes)),
       createdAt: new Date().toISOString(),
     };
-    this.devices.push(record);
-    this.persist();
+    const nextDevices = [...this.devices, record];
+    this.persistState(this.buildState({ devices: nextDevices }));
+    this.devices = nextDevices;
     return { deviceId, token, scopes: record.scopes };
   }
 
@@ -177,16 +281,28 @@ export class AuthManager {
   }
 
   public revokeDevice(deviceId: string): boolean {
-    const target = this.devices.find((d) => d.id === deviceId && !d.revoked);
-    if (!target) return false;
-    target.revoked = true;
-    this.persist();
+    const idx = this.devices.findIndex((d) => d.id === deviceId && !d.revoked);
+    if (idx < 0) return false;
+    const nextDevices = this.devices.map((d, i) => (i === idx ? { ...d, revoked: true } : d));
+    this.persistState(this.buildState({ devices: nextDevices }));
+    this.devices = nextDevices;
+    this.emitRevoked({ kind: 'device', deviceId });
     return true;
   }
 
-  public revokeLegacyToken(): void {
+  public revokeLegacyToken(): boolean {
+    const hadToken = Boolean(this.legacyToken);
+    const nextRevoked = new Set(this.revokedLegacyTokenHashes);
+    if (this.legacyToken) {
+      nextRevoked.add(sha256Hex(this.legacyToken));
+    }
+    this.persistState(this.buildState({ legacyToken: null, revokedLegacyTokenHashes: nextRevoked }));
+    this.revokedLegacyTokenHashes = nextRevoked;
     this.legacyToken = null;
-    this.persist();
+    if (hadToken) {
+      this.emitRevoked({ kind: 'legacy' });
+    }
+    return hadToken;
   }
 
   public hasLegacyToken(): boolean {

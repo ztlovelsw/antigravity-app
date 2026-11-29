@@ -2,10 +2,17 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import QRCode from 'qrcode';
 import { WebSocketServer, WebSocket } from 'ws';
-import { AuthManager, type AuthenticatedPrincipal, type AuthenticatedRequest } from './auth.js';
+import {
+  AuthManager,
+  type AuthenticatedPrincipal,
+  type AuthenticatedRequest,
+  type AuthRevocationEvent,
+} from './auth.js';
 import { AgyRunner, type StreamEvent } from './agy-runner.js';
 import {
   CloudflaredManager,
@@ -34,7 +41,7 @@ import {
   listConversations,
   readArtifact,
 } from './conversations.js';
-import { validatePromptRequest } from './schemas.js';
+import { parseWsClientFrame, validatePromptRequest } from './schemas.js';
 import { SecurityPolicyManager, type BridgeSecurityPolicyPatch } from './security.js';
 import { getTailscaleInfo, type TailscaleInfo } from './tailscale.js';
 import {
@@ -45,14 +52,15 @@ import {
 } from './telemetry.js';
 import { buildContentDisposition, parseByteRange } from './file-types.js';
 import {
-  attachmentStore,
+  AttachmentStore,
+  getDefaultAttachmentStore,
   browseHostDirectories,
   createHostDirectory,
   getGitOverview,
   getTrustedWorkspaceDescriptors,
-  getTrustedWorkspaces,
   inspectWorkspaceFile,
   listWorkspaceFiles,
+  openWorkspaceFileForStreaming,
   readWorkspaceFile,
   resolveTrustedWorkspace,
   runQuickCommand,
@@ -150,22 +158,68 @@ Options:
 }
 
 const cli = parseCliArgs(process.argv.slice(2));
-const PORT = cli.port ?? Number(process.env.AGY_BRIDGE_PORT || 18765);
+
+export interface BridgeRuntimeDeps {
+  port?: number;
+  auth?: AuthManager;
+  security?: SecurityPolicyManager;
+  runner?: AgyRunner;
+  cloudflared?: CloudflaredManager;
+  attachmentStore?: AttachmentStore;
+  resolveWorkspace?: typeof resolveTrustedWorkspace;
+  openFileForStreaming?: typeof openWorkspaceFileForStreaming;
+  desktopHostToken?: string;
+}
+
+export function createBridgeRuntime(deps: BridgeRuntimeDeps = {}) {
+const PORT = deps.port ?? cli.port ?? Number(process.env.AGY_BRIDGE_PORT || 18765);
 const PAIR_CSRF_TOKEN = crypto.randomBytes(24).toString('base64url');
-const DESKTOP_HOST_TOKEN = (process.env.AGY_BRIDGE_DESKTOP_TOKEN || '').trim();
+const DESKTOP_HOST_TOKEN = (deps.desktopHostToken ?? process.env.AGY_BRIDGE_DESKTOP_TOKEN ?? '').trim();
 const BRIDGE_STARTED_AT_MS = Date.now();
 const activeWsServers: WebSocketServer[] = [];
+const wsPrincipalMap = new WeakMap<WebSocket, AuthenticatedPrincipal>();
 let activeBoundAddresses: string[] = [];
 let requestGracefulShutdown: (() => void) | null = null;
-const auth = new AuthManager();
-const security = new SecurityPolicyManager({ cliOverrides: cli.security });
-const runner = new AgyRunner();
+const auth = deps.auth ?? new AuthManager();
+const security = deps.security ?? new SecurityPolicyManager({ cliOverrides: cli.security });
+const runner = deps.runner ?? new AgyRunner();
+const store = deps.attachmentStore ?? getDefaultAttachmentStore();
+const resolveWorkspaceFn = deps.resolveWorkspace ?? resolveTrustedWorkspace;
+const openFileForStreamingFn = deps.openFileForStreaming ?? openWorkspaceFileForStreaming;
+
+function closeRevokedWsConnections(event: AuthRevocationEvent): void {
+  const reason = event.kind === 'legacy' ? 'Legacy token revoked' : 'Device token revoked';
+  for (const wss of activeWsServers) {
+    for (const client of wss.clients) {
+      const principal = wsPrincipalMap.get(client);
+      if (!principal) continue;
+      const matches =
+        event.kind === 'legacy'
+          ? principal.isLegacy
+          : !principal.isLegacy && principal.deviceId === event.deviceId;
+      if (!matches) continue;
+      wsPrincipalMap.delete(client);
+      try {
+        if (client.readyState === WebSocket.OPEN) {
+          client.close(4001, reason);
+        } else if (client.readyState === WebSocket.CONNECTING) {
+          client.terminate();
+        }
+      } catch {
+        // ignore close failure
+      }
+    }
+  }
+}
+
+auth.onRevoked(closeRevokedWsConnections);
+
 runner.on('stream', (ev: StreamEvent) => {
   if (ev.type === 'result' || ev.type === 'error' || ev.type === 'aborted') {
     invalidateQuotaCache(true);
   }
 });
-const cloudflared = new CloudflaredManager(PORT, cli.cloudflared);
+const cloudflared = deps.cloudflared ?? new CloudflaredManager(PORT, cli.cloudflared);
 const app = express();
 app.disable('x-powered-by');
 
@@ -366,15 +420,26 @@ function buildPairingQrPayload(
   };
 }
 
-function parseCloudflaredPatch(body: unknown): CloudflaredConfigPatch {
-  const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+function hasForbiddenRemoteBinaryPath(body: unknown): boolean {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
+  const rec = body as Record<string, unknown>;
+  return Object.prototype.hasOwnProperty.call(rec, 'binaryPath') && rec.binaryPath !== undefined && rec.binaryPath !== null;
+}
+
+function parseCloudflaredPatch(
+  body: unknown,
+  options: { allowBinaryPath?: boolean } = {}
+): CloudflaredConfigPatch {
+  const b = (body && typeof body === 'object' && !Array.isArray(body) ? body : {}) as Record<string, unknown>;
   const patch: CloudflaredConfigPatch = {};
   if (typeof b.enabled === 'boolean') patch.enabled = b.enabled;
   if (b.mode === 'quick' || b.mode === 'token' || b.mode === 'external') patch.mode = b.mode;
   if (typeof b.tunnelToken === 'string') patch.tunnelToken = b.tunnelToken;
   if (typeof b.customUrl === 'string') patch.customUrl = b.customUrl;
   if (b.protocol === 'auto' || b.protocol === 'http2' || b.protocol === 'quic') patch.protocol = b.protocol;
-  if (typeof b.binaryPath === 'string') patch.binaryPath = b.binaryPath;
+  if (options.allowBinaryPath !== false && typeof b.binaryPath === 'string') {
+    patch.binaryPath = b.binaryPath;
+  }
   return patch;
 }
 
@@ -1048,7 +1113,7 @@ app.post('/api/uploads/stream', auth.requireScope('chat'), async (req, res) => {
       (typeof req.query.workspaceId === 'string' && req.query.workspaceId) ||
       (typeof req.query.workspace === 'string' && req.query.workspace) ||
       undefined;
-    const ws = resolveTrustedWorkspace(rawWs);
+    const ws = resolveWorkspaceFn(rawWs);
 
     const rawNameHeader = typeof req.headers['x-file-name'] === 'string' ? req.headers['x-file-name'] : '';
     let fileName = 'attachment';
@@ -1064,16 +1129,31 @@ app.post('/api/uploads/stream', auth.requireScope('chat'), async (req, res) => {
       (typeof req.headers['content-type'] === 'string' && req.headers['content-type']) ||
       'application/octet-stream';
 
-    const saved = await attachmentStore.saveStream({
+    const expectedBytesHeader = Number(req.headers['content-length']);
+    const expectedBytes =
+      Number.isFinite(expectedBytesHeader) && expectedBytesHeader > 0 ? expectedBytesHeader : undefined;
+
+    const saved = await store.saveStream({
       deviceId: principal.deviceId,
       workspaceId: ws.id,
       fileName,
       mimeType,
       stream: req,
+      expectedBytes,
     });
     res.json({ ok: true, attachment: toPublicAttachment(saved) });
   } catch (err: unknown) {
-    res.status(400).json({ error: String((err as Error).message || err) });
+    const statusCode =
+      typeof (err as { statusCode?: unknown })?.statusCode === 'number'
+        ? (err as { statusCode: number }).statusCode
+        : 400;
+    if (!res.headersSent && !res.destroyed) {
+      if (!req.readableEnded && !req.destroyed) {
+        res.setHeader('Connection', 'close');
+        req.resume();
+      }
+      res.status(statusCode).json({ error: String((err as Error).message || err) });
+    }
   }
 });
 
@@ -1090,8 +1170,8 @@ app.post('/api/uploads', auth.requireScope('chat'), uploadJsonParser, (req, res)
         : typeof req.body?.workspace === 'string'
           ? req.body.workspace
           : undefined;
-    const ws = resolveTrustedWorkspace(workspaceArg);
-    const saved = attachmentStore.saveBase64({
+    const ws = resolveWorkspaceFn(workspaceArg);
+    const saved = store.saveBase64({
       deviceId: principal.deviceId,
       workspaceId: ws.id,
       fileName,
@@ -1100,7 +1180,11 @@ app.post('/api/uploads', auth.requireScope('chat'), uploadJsonParser, (req, res)
     });
     res.json({ ok: true, attachment: toPublicAttachment(saved) });
   } catch (err: unknown) {
-    res.status(400).json({ error: String((err as Error).message || err) });
+    const statusCode =
+      typeof (err as { statusCode?: unknown })?.statusCode === 'number'
+        ? (err as { statusCode: number }).statusCode
+        : 400;
+    res.status(statusCode).json({ error: String((err as Error).message || err) });
   }
 });
 
@@ -1115,9 +1199,20 @@ app.get('/api/channels/cloudflared', auth.requireScope('config'), async (_req, r
 });
 
 app.post('/api/channels/cloudflared/start', auth.requireScope('config'), async (req, res) => {
+  if (hasForbiddenRemoteBinaryPath(req.body)) {
+    res.status(403).json({
+      error: 'Forbidden',
+      message: 'Modifying cloudflared binaryPath is restricted to local PC management.',
+    });
+    return;
+  }
   try {
-    const patch = parseCloudflaredPatch(req.body);
-    const info = await cloudflared.start(Object.keys(patch).length > 0 ? patch : undefined, 8000);
+    const patch = parseCloudflaredPatch(req.body, { allowBinaryPath: false });
+    const info = await cloudflared.start(
+      Object.keys(patch).length > 0 ? patch : undefined,
+      8000,
+      { allowBinaryPath: false }
+    );
     res.json({ ok: true, cloudflared: info });
   } catch (err: unknown) {
     res.status(500).json({ error: String((err as Error).message || err) });
@@ -1134,9 +1229,16 @@ app.post('/api/channels/cloudflared/stop', auth.requireScope('config'), async (_
 });
 
 app.patch('/api/channels/cloudflared/config', auth.requireScope('config'), async (req, res) => {
+  if (hasForbiddenRemoteBinaryPath(req.body)) {
+    res.status(403).json({
+      error: 'Forbidden',
+      message: 'Modifying cloudflared binaryPath is restricted to local PC management.',
+    });
+    return;
+  }
   try {
-    const patch = parseCloudflaredPatch(req.body);
-    const info = await cloudflared.updateConfig(patch, true);
+    const patch = parseCloudflaredPatch(req.body, { allowBinaryPath: false });
+    const info = await cloudflared.updateConfig(patch, true, { allowBinaryPath: false });
     res.json({ ok: true, cloudflared: info });
   } catch (err: unknown) {
     res.status(400).json({ error: String((err as Error).message || err) });
@@ -1201,7 +1303,7 @@ function executePromptRequest(
     throw new Error(validated.error);
   }
   const req = validated.value;
-  const ws = resolveTrustedWorkspace(req.workspace);
+  const ws = resolveWorkspaceFn(req.workspace);
 
   const policy = security.getPolicy();
   if (req.skipPermissions && !policy.allowSkipPermissions) {
@@ -1235,7 +1337,7 @@ function executePromptRequest(
 
   const verifiedAttachments =
     attachmentIds.length > 0
-      ? attachmentStore.resolveForRun({
+      ? store.resolveForRun({
           deviceId: principal.deviceId,
           workspaceId: ws.id,
           attachmentIds,
@@ -1451,22 +1553,33 @@ app.post('/api/host/mkdir', auth.requireScope('config'), (req, res) => {
   }
 });
 
-app.get('/api/workspace/files', auth.requireScope('files'), (req, res) => {
+app.get('/api/workspace/files', auth.requireScope('files'), async (req, res) => {
+  const ac = new AbortController();
+  const onAbort = () => {
+    if (!res.writableEnded) ac.abort();
+  };
+  req.on('aborted', onAbort);
+  res.on('close', onAbort);
   try {
     const wsArg =
       (typeof req.query.workspaceId === 'string' && req.query.workspaceId) ||
       (typeof req.query.workspace === 'string' && req.query.workspace) ||
       undefined;
-    const ws = resolveTrustedWorkspace(wsArg);
+    const ws = resolveWorkspaceFn(wsArg);
     const relPath = typeof req.query.path === 'string' ? req.query.path : '';
     const q = typeof req.query.q === 'string' ? req.query.q : '';
     const includeIgnored = req.query.showAll === '1' || req.query.showAll === 'true';
     const entries = q
-      ? searchWorkspaceFiles(ws.path, q, 60, { includeIgnored })
+      ? await searchWorkspaceFiles(ws.path, q, 60, { includeIgnored, signal: ac.signal })
       : listWorkspaceFiles(ws.path, relPath, { includeIgnored });
+    if (ac.signal.aborted || res.writableEnded) return;
     res.json({ workspace: ws.path, workspaceId: ws.id, path: relPath, entries });
   } catch (err: unknown) {
+    if (ac.signal.aborted || res.writableEnded || (err as Error)?.name === 'AbortError') return;
     res.status(400).json({ error: String((err as Error).message || err) });
+  } finally {
+    req.off('aborted', onAbort);
+    res.off('close', onAbort);
   }
 });
 
@@ -1476,7 +1589,7 @@ app.get('/api/workspace/file', auth.requireScope('files'), (req, res) => {
       (typeof req.query.workspaceId === 'string' && req.query.workspaceId) ||
       (typeof req.query.workspace === 'string' && req.query.workspace) ||
       undefined;
-    const ws = resolveTrustedWorkspace(wsArg);
+    const ws = resolveWorkspaceFn(wsArg);
     const relPath = String(req.query.path || '');
     const rawMax = typeof req.query.maxBytes === 'string' ? Number(req.query.maxBytes) : undefined;
     const maxBytes = Number.isFinite(rawMax) && rawMax! > 0 ? rawMax : undefined;
@@ -1492,7 +1605,7 @@ app.get('/api/workspace/file/info', auth.requireScope('files'), (req, res) => {
       (typeof req.query.workspaceId === 'string' && req.query.workspaceId) ||
       (typeof req.query.workspace === 'string' && req.query.workspace) ||
       undefined;
-    const ws = resolveTrustedWorkspace(wsArg);
+    const ws = resolveWorkspaceFn(wsArg);
     const relPath = String(req.query.path || '');
     const meta = inspectWorkspaceFile(ws.path, relPath);
     res.json({
@@ -1510,15 +1623,45 @@ app.get('/api/workspace/file/info', auth.requireScope('files'), (req, res) => {
   }
 });
 
-app.get('/api/workspace/file/raw', auth.requireScope('files'), (req, res) => {
+app.get('/api/workspace/file/raw', auth.requireScope('files'), async (req, res) => {
+  let opened: Awaited<ReturnType<typeof openWorkspaceFileForStreaming>> | null = null;
+  let handleClosed = false;
+  let clientDisconnected = false;
+  let activeReadStream: fs.ReadStream | null = null;
+  const closeOpenedHandle = () => {
+    if (handleClosed || !opened) return;
+    handleClosed = true;
+    void opened.handle.close().catch(() => {});
+  };
+  const onEarlyDisconnect = () => {
+    clientDisconnected = true;
+    if (activeReadStream && !activeReadStream.destroyed) {
+      activeReadStream.destroy();
+    }
+    closeOpenedHandle();
+  };
+  const onResClose = () => {
+    if (!res.writableFinished) {
+      onEarlyDisconnect();
+    }
+  };
+  req.once('aborted', onEarlyDisconnect);
+  res.once('close', onResClose);
+  let streamingStarted = false;
+
   try {
     const wsArg =
       (typeof req.query.workspaceId === 'string' && req.query.workspaceId) ||
       (typeof req.query.workspace === 'string' && req.query.workspace) ||
       undefined;
-    const ws = resolveTrustedWorkspace(wsArg);
+    const ws = resolveWorkspaceFn(wsArg);
     const relPath = String(req.query.path || '');
-    const meta = inspectWorkspaceFile(ws.path, relPath);
+    opened = await openFileForStreamingFn(ws.path, relPath);
+    if (clientDisconnected || res.destroyed || res.writableEnded || res.closed || req.destroyed || req.socket?.destroyed) {
+      closeOpenedHandle();
+      return;
+    }
+    const meta = opened.meta;
     const isDownload = req.query.download === '1' || req.query.download === 'true';
 
     res.setHeader('Content-Type', meta.mimeType);
@@ -1560,11 +1703,16 @@ app.get('/api/workspace/file/raw', auth.requireScope('files'), (req, res) => {
       return;
     }
 
-    const stream = fs.createReadStream(meta.fullPath, { start, end });
-    res.on('close', () => {
+    streamingStarted = true;
+    const stream = opened.handle.createReadStream({ start, end, autoClose: false });
+    activeReadStream = stream;
+    stream.once('close', closeOpenedHandle);
+    stream.once('end', () => {
       if (!stream.destroyed) stream.destroy();
+      closeOpenedHandle();
     });
-    stream.on('error', (streamErr) => {
+    stream.once('error', (streamErr) => {
+      closeOpenedHandle();
       if (!res.headersSent) {
         res.status(500).json({ error: String(streamErr.message || streamErr) });
       } else {
@@ -1573,7 +1721,16 @@ app.get('/api/workspace/file/raw', auth.requireScope('files'), (req, res) => {
     });
     stream.pipe(res);
   } catch (err: unknown) {
-    res.status(400).json({ error: String((err as Error).message || err) });
+    closeOpenedHandle();
+    if (!res.headersSent && !res.destroyed) {
+      res.status(400).json({ error: String((err as Error).message || err) });
+    }
+  } finally {
+    req.off('aborted', onEarlyDisconnect);
+    if (!streamingStarted) {
+      res.off('close', onResClose);
+      closeOpenedHandle();
+    }
   }
 });
 
@@ -1583,7 +1740,7 @@ app.get('/api/workspace/git', auth.requireScope('files'), async (req, res) => {
       (typeof req.query.workspaceId === 'string' && req.query.workspaceId) ||
       (typeof req.query.workspace === 'string' && req.query.workspace) ||
       undefined;
-    const ws = resolveTrustedWorkspace(wsArg);
+    const ws = resolveWorkspaceFn(wsArg);
     res.json(await getGitOverview(ws.path));
   } catch (err: unknown) {
     res.status(400).json({ error: String((err as Error).message || err) });
@@ -1618,7 +1775,7 @@ app.post('/api/workspace/terminal', auth.requireScope('terminal'), async (req, r
   }
 
   try {
-    const ws = resolveTrustedWorkspace(wsArg);
+    const ws = resolveWorkspaceFn(wsArg);
     security.recordAudit({
       action: 'workspace_terminal',
       deviceId: principal.deviceId,
@@ -1641,9 +1798,27 @@ const WS_HARD_BACKPRESSURE_BYTES = 4 * 1024 * 1024;
 function attachWebSocket(server: http.Server): WebSocketServer {
   const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 1024 * 1024 });
   const aliveMap = new WeakMap<WebSocket, boolean>();
-  const principalMap = new WeakMap<WebSocket, AuthenticatedPrincipal>();
+  activeWsServers.push(wss);
+
+  const sendJson = (ws: WebSocket, payload: Record<string, unknown>) => {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+    }
+  };
 
   wss.on('connection', (ws, req) => {
+    ws.on('error', (err) => {
+      console.warn('[WS] Socket error:', err?.message || err);
+      wsPrincipalMap.delete(ws);
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
+      }
+    });
+
     const authHeader = req.headers.authorization;
     const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
     const principal = auth.authenticateToken(bearer);
@@ -1654,108 +1829,126 @@ function attachWebSocket(server: http.Server): WebSocketServer {
     }
 
     aliveMap.set(ws, true);
-    principalMap.set(ws, principal);
+    wsPrincipalMap.set(ws, principal);
     ws.on('pong', () => {
       aliveMap.set(ws, true);
     });
+    ws.on('close', () => {
+      wsPrincipalMap.delete(ws);
+    });
 
-    ws.send(
-      JSON.stringify({
-        type: 'connected',
-        activeRuns: runner.getActiveRuns(),
-        timestamp: new Date().toISOString(),
-      })
-    );
+    const canChat = auth.hasScope(principal, 'chat');
+    sendJson(ws, {
+      type: 'connected',
+      activeRuns: canChat ? runner.getActiveRuns() : [],
+      timestamp: new Date().toISOString(),
+    });
 
     ws.on('message', (raw) => {
-      let msg: Record<string, unknown>;
       try {
-        msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
-      } catch {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(
-            JSON.stringify({
-              type: 'error',
-              error: 'Malformed JSON frame',
+        const parsed = parseWsClientFrame(raw.toString('utf8'));
+        if (!parsed.ok) {
+          sendJson(ws, {
+            type: 'error',
+            error: parsed.error,
+            timestamp: new Date().toISOString(),
+          });
+          return;
+        }
+        const msg = parsed.value;
+
+        const clientPrincipal = wsPrincipalMap.get(ws);
+        if (!clientPrincipal) {
+          ws.close(4001, 'Unauthorized');
+          return;
+        }
+
+        if (msg.type === 'ping') {
+          aliveMap.set(ws, true);
+          sendJson(ws, { type: 'pong', ts: msg.ts ?? Date.now() });
+          return;
+        }
+
+        if (msg.type === 'send_prompt') {
+          const reqRunId = typeof msg.runId === 'string' ? msg.runId : '';
+          if (!auth.hasScope(clientPrincipal, 'chat')) {
+            sendJson(ws, {
+              type: 'run_ack',
+              runId: reqRunId,
+              accepted: false,
+              error: 'Current device lacks chat scope',
               timestamp: new Date().toISOString(),
-            })
-          );
-        }
-        return;
-      }
-
-      const clientPrincipal = principalMap.get(ws);
-      if (!clientPrincipal) {
-        ws.close(4001, 'Unauthorized');
-        return;
-      }
-
-      if (msg.type === 'ping') {
-        aliveMap.set(ws, true);
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'pong', ts: msg.ts ?? Date.now() }));
-        }
-        return;
-      }
-
-      if (msg.type === 'send_prompt') {
-        const reqRunId = typeof msg.runId === 'string' ? msg.runId : '';
-        if (!auth.hasScope(clientPrincipal, 'chat')) {
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(
-              JSON.stringify({
-                type: 'run_ack',
-                runId: reqRunId,
-                accepted: false,
-                error: 'Current device lacks chat scope',
-                timestamp: new Date().toISOString(),
-              })
-            );
+            });
+            return;
+          }
+          try {
+            const result = executePromptRequest(msg, clientPrincipal);
+            sendJson(ws, {
+              type: 'run_ack',
+              runId: result.runId,
+              accepted: true,
+              deduplicated: result.deduplicated,
+              state: result.status,
+              timestamp: new Date().toISOString(),
+            });
+          } catch (err: unknown) {
+            sendJson(ws, {
+              type: 'run_ack',
+              runId: reqRunId,
+              accepted: false,
+              error: String((err as Error).message || err),
+              timestamp: new Date().toISOString(),
+            });
           }
           return;
         }
-        try {
-          const result = executePromptRequest(msg, clientPrincipal);
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(
-              JSON.stringify({
-                type: 'run_ack',
-                runId: result.runId,
-                accepted: true,
-                deduplicated: result.deduplicated,
-                state: result.status,
-                timestamp: new Date().toISOString(),
-              })
-            );
-          }
-        } catch (err: unknown) {
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(
-              JSON.stringify({
-                type: 'run_ack',
-                runId: reqRunId,
-                accepted: false,
-                error: String((err as Error).message || err),
-                timestamp: new Date().toISOString(),
-              })
-            );
-          }
-        }
-        return;
-      }
 
-      if (msg.type === 'abort' && typeof msg.runId === 'string') {
-        const ok = runner.abortRun(msg.runId);
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(
-            JSON.stringify({
+        if (msg.type === 'abort') {
+          const reqRunId = typeof msg.runId === 'string' ? msg.runId.trim() : '';
+          if (!auth.hasScope(clientPrincipal, 'chat')) {
+            sendJson(ws, {
               type: 'abort_ack',
-              runId: msg.runId,
-              accepted: ok,
+              runId: reqRunId,
+              ok: false,
+              accepted: false,
+              error: 'Current device lacks chat scope',
               timestamp: new Date().toISOString(),
-            })
-          );
+            });
+            return;
+          }
+          if (!reqRunId) {
+            sendJson(ws, {
+              type: 'abort_ack',
+              runId: '',
+              ok: false,
+              accepted: false,
+              error: 'runId is required',
+              timestamp: new Date().toISOString(),
+            });
+            return;
+          }
+          const ok = runner.abortRun(reqRunId);
+          sendJson(ws, {
+            type: 'abort_ack',
+            runId: reqRunId,
+            ok,
+            accepted: ok,
+            timestamp: new Date().toISOString(),
+          });
+          return;
         }
+
+        sendJson(ws, {
+          type: 'error',
+          error: `Unsupported message type: ${msg.type}`,
+          timestamp: new Date().toISOString(),
+        });
+      } catch (err: unknown) {
+        sendJson(ws, {
+          type: 'error',
+          error: String((err as Error).message || err || 'Invalid WebSocket message'),
+          timestamp: new Date().toISOString(),
+        });
       }
     });
   });
@@ -1780,6 +1973,10 @@ function attachWebSocket(server: http.Server): WebSocketServer {
     const isCoalescableDelta = ev.type === 'text_delta' || ev.type === 'thought_delta';
     for (const client of wss.clients) {
       if (client.readyState !== WebSocket.OPEN) continue;
+      const clientPrincipal = wsPrincipalMap.get(client);
+      if (!clientPrincipal || !auth.hasScope(clientPrincipal, 'chat')) {
+        continue;
+      }
       if (client.bufferedAmount > WS_HARD_BACKPRESSURE_BYTES) {
         client.terminate();
         continue;
@@ -1796,9 +1993,31 @@ function attachWebSocket(server: http.Server): WebSocketServer {
   wss.on('close', () => {
     clearInterval(heartbeat);
     runner.off('stream', onStream);
+    const idx = activeWsServers.indexOf(wss);
+    if (idx >= 0) activeWsServers.splice(idx, 1);
   });
 
   return wss;
+}
+
+return {
+  port: PORT,
+  app,
+  auth,
+  security,
+  runner,
+  cloudflared,
+  pairCsrfToken: PAIR_CSRF_TOKEN,
+  attachWebSocket,
+  activeWsServers,
+  setBoundAddresses: (addrs: string[]) => {
+    activeBoundAddresses = addrs;
+  },
+  setShutdownHandler: (fn: () => void) => {
+    requestGracefulShutdown = fn;
+  },
+  buildPairingQrPayload,
+};
 }
 
 // ---------- Startup: Bind Localhost + Tailscale, Optional Cloudflared Tunnel ----------
@@ -1816,6 +2035,9 @@ async function start() {
     return;
   }
 
+  const runtime = createBridgeRuntime();
+  const { app, auth, security, runner, cloudflared, attachWebSocket, buildPairingQrPayload, port: PORT } = runtime;
+
   const ts = await getTailscaleInfo();
   const bindHosts: string[] = ['127.0.0.1'];
   if (ts.selfIp && !bindHosts.includes(ts.selfIp)) {
@@ -1827,8 +2049,7 @@ async function start() {
 
   const servers: http.Server[] = [];
   const wsServers: WebSocketServer[] = [];
-  activeWsServers.length = 0;
-  activeBoundAddresses = [];
+  const boundAddresses: string[] = [];
   for (const host of bindHosts) {
     const server = http.createServer(app);
     const wss = attachWebSocket(server);
@@ -1838,9 +2059,9 @@ async function start() {
     });
     servers.push(server);
     wsServers.push(wss);
-    activeWsServers.push(wss);
-    activeBoundAddresses.push(`${host}:${PORT}`);
+    boundAddresses.push(`${host}:${PORT}`);
   }
+  runtime.setBoundAddresses(boundAddresses);
 
   let startupBannerPrinted = false;
   let lastLoggedTunnelUrl: string | null = null;
@@ -1949,12 +2170,28 @@ async function start() {
     }
   };
 
-  requestGracefulShutdown = () => void shutdown();
+  runtime.setShutdownHandler(() => void shutdown());
   process.once('SIGINT', () => void shutdown());
   process.once('SIGTERM', () => void shutdown());
 }
 
-start().catch((err) => {
-  console.error('Fatal startup error:', err);
-  process.exit(1);
-});
+function isMainEntry(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    const selfPath = fs.realpathSync(fileURLToPath(import.meta.url));
+    const argPath = fs.realpathSync(path.resolve(entry));
+    return process.platform === 'win32'
+      ? selfPath.toLowerCase() === argPath.toLowerCase()
+      : selfPath === argPath;
+  } catch {
+    return false;
+  }
+}
+
+if (isMainEntry()) {
+  start().catch((err) => {
+    console.error('Fatal startup error:', err);
+    process.exit(1);
+  });
+}

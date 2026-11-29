@@ -11,6 +11,14 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
+export type ExecFileFn = (
+  file: string,
+  args: readonly string[],
+  options?: { timeout?: number; windowsHide?: boolean }
+) => Promise<{ stdout: string; stderr: string }>;
+
+export type SpawnFn = typeof spawn;
+
 export type CloudflaredMode = 'quick' | 'token' | 'external';
 export type CloudflaredProtocol = 'auto' | 'http2' | 'quic';
 export type CloudflaredState =
@@ -22,6 +30,8 @@ export type CloudflaredState =
   | 'error'
   | 'unavailable';
 
+export type CloudflaredBinarySource = 'local' | 'managed';
+
 export interface CloudflaredConfig {
   enabled: boolean;
   mode: CloudflaredMode;
@@ -29,6 +39,7 @@ export interface CloudflaredConfig {
   customUrl?: string;
   protocol: CloudflaredProtocol;
   binaryPath?: string;
+  binaryPathSource?: CloudflaredBinarySource;
 }
 
 export interface CloudflaredInfo {
@@ -118,28 +129,34 @@ function getCandidateBinaryPaths(configuredPath?: string): string[] {
   return Array.from(new Set(candidates.filter(Boolean)));
 }
 
-async function probeCloudflaredBinary(bin: string): Promise<string | null> {
+export async function probeCloudflaredBinary(
+  bin: string,
+  execFileFn: ExecFileFn = execFileAsync
+): Promise<string | null> {
   try {
-    const { stdout, stderr } = await execFileAsync(bin, ['--version'], {
+    const { stdout, stderr } = await execFileFn(bin, ['--version'], {
       timeout: 4000,
       windowsHide: true,
     });
     const combined = `${stdout}\n${stderr}`.trim();
-    const match = combined.match(/cloudflared\s+version\s+([^\r\n]+)/i);
-    return match ? match[1].trim() : combined.split(/\r?\n/)[0]?.trim() || 'installed';
+    const match = combined.match(/\bcloudflared\s+version\s+([^\r\n]+)/i);
+    return match ? match[1].trim() : null;
   } catch {
     return null;
   }
 }
 
-export async function detectCloudflaredBinary(configuredPath?: string): Promise<{
+export async function detectCloudflaredBinary(
+  configuredPath?: string,
+  execFileFn: ExecFileFn = execFileAsync
+): Promise<{
   installed: boolean;
   binaryPath: string | null;
   version: string | null;
 }> {
   for (const candidate of getCandidateBinaryPaths(configuredPath)) {
     if (!fs.existsSync(candidate)) continue;
-    const version = await probeCloudflaredBinary(candidate);
+    const version = await probeCloudflaredBinary(candidate, execFileFn);
     if (version !== null) {
       return { installed: true, binaryPath: candidate, version };
     }
@@ -147,12 +164,12 @@ export async function detectCloudflaredBinary(configuredPath?: string): Promise<
 
   // Try PATH lookup directly
   const pathBin = process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared';
-  const pathVersion = await probeCloudflaredBinary(pathBin);
+  const pathVersion = await probeCloudflaredBinary(pathBin, execFileFn);
   if (pathVersion !== null) {
     let resolvedPath = pathBin;
     try {
       const locator = process.platform === 'win32' ? 'where.exe' : 'which';
-      const { stdout } = await execFileAsync(locator, ['cloudflared'], {
+      const { stdout } = await execFileFn(locator, ['cloudflared'], {
         timeout: 3000,
         windowsHide: true,
       });
@@ -369,34 +386,48 @@ function defaultConfig(): CloudflaredConfig {
   };
 }
 
-function readSavedConfig(): CloudflaredConfig {
+function readSavedConfig(configFile = CONFIG_FILE): CloudflaredConfig {
   try {
-    if (!fs.existsSync(CONFIG_FILE)) return defaultConfig();
-    const parsed = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')) as Partial<CloudflaredConfig>;
+    if (!fs.existsSync(configFile)) return defaultConfig();
+    const parsed = JSON.parse(fs.readFileSync(configFile, 'utf8')) as Partial<
+      CloudflaredConfig & { binaryPathTrustedLocal?: boolean }
+    >;
+    const rawBinaryPath =
+      typeof parsed.binaryPath === 'string' && parsed.binaryPath.trim() ? parsed.binaryPath.trim() : undefined;
+    const hasTrustedLocalProvenance =
+      parsed.binaryPathSource === 'local' || parsed.binaryPathTrustedLocal === true;
+    if (rawBinaryPath && !hasTrustedLocalProvenance) {
+      console.warn(
+        '[Cloudflared] Ignoring persisted custom binaryPath without trusted local provenance; configure locally via /pair, CLI, or AGY_CLOUDFLARED_BIN.'
+      );
+    }
     return {
       enabled: Boolean(parsed.enabled),
       mode: parsed.mode === 'token' || parsed.mode === 'external' ? parsed.mode : 'quick',
       tunnelToken: typeof parsed.tunnelToken === 'string' && parsed.tunnelToken.trim() ? parsed.tunnelToken.trim() : undefined,
       customUrl: normalizePublicUrl(parsed.customUrl),
       protocol: parsed.protocol === 'http2' || parsed.protocol === 'quic' ? parsed.protocol : 'auto',
-      binaryPath: typeof parsed.binaryPath === 'string' && parsed.binaryPath.trim() ? parsed.binaryPath.trim() : undefined,
+      ...(rawBinaryPath && hasTrustedLocalProvenance
+        ? { binaryPath: rawBinaryPath, binaryPathSource: 'local' as const }
+        : {}),
     };
   } catch {
     return defaultConfig();
   }
 }
 
-function saveConfig(config: CloudflaredConfig): void {
-  fs.mkdirSync(STATE_DIR, { recursive: true });
+function saveConfig(config: CloudflaredConfig, stateDir = STATE_DIR, configFile = CONFIG_FILE): void {
+  fs.mkdirSync(stateDir, { recursive: true });
+  const hasTrustedBinary = Boolean(config.binaryPath && config.binaryPathSource === 'local');
   const payload: CloudflaredConfig = {
     enabled: Boolean(config.enabled),
     mode: config.mode,
     protocol: config.protocol,
     ...(config.tunnelToken ? { tunnelToken: config.tunnelToken } : {}),
     ...(config.customUrl ? { customUrl: config.customUrl } : {}),
-    ...(config.binaryPath ? { binaryPath: config.binaryPath } : {}),
+    ...(hasTrustedBinary ? { binaryPath: config.binaryPath, binaryPathSource: 'local' as const } : {}),
   };
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(payload, null, 2) + '\n', {
+  fs.writeFileSync(configFile, JSON.stringify(payload, null, 2) + '\n', {
     encoding: 'utf8',
     mode: 0o600,
   });
@@ -410,10 +441,26 @@ function parseBoolEnv(val: string | undefined): boolean | undefined {
   return undefined;
 }
 
+export interface CloudflaredManagerDeps {
+  execFileFn?: ExecFileFn;
+  spawnFn?: SpawnFn;
+  stateDir?: string;
+  configFile?: string;
+  detectBinaryFn?: (
+    configuredPath?: string
+  ) => Promise<{ installed: boolean; binaryPath: string | null; version: string | null }>;
+}
+
 export class CloudflaredManager extends EventEmitter {
   private readonly port: number;
+  private readonly execFileFn: ExecFileFn;
+  private readonly spawnFn: SpawnFn;
+  private readonly stateDir: string;
+  private readonly configFile: string;
+  private readonly detectBinaryFn?: CloudflaredManagerDeps['detectBinaryFn'];
   private config: CloudflaredConfig;
   private proc: ChildProcessWithoutNullStreams | null = null;
+  private procExitPromises = new Map<ChildProcessWithoutNullStreams, Promise<void>>();
   private binaryPath: string | null = null;
   private version: string | null = null;
   private installed = false;
@@ -432,10 +479,17 @@ export class CloudflaredManager extends EventEmitter {
   private stopRequested = false;
   private fatalConfigError = false;
   private activeProtocolOverride: CloudflaredProtocol | null = null;
+  private operationEpoch = 0;
+  private transitionChain: Promise<void> = Promise.resolve();
 
-  constructor(port: number, cliOverrides: CloudflaredConfigPatch = {}) {
+  constructor(port: number, cliOverrides: CloudflaredConfigPatch = {}, deps: CloudflaredManagerDeps = {}) {
     super();
     this.port = port;
+    this.execFileFn = deps.execFileFn ?? execFileAsync;
+    this.spawnFn = deps.spawnFn ?? spawn;
+    this.stateDir = deps.stateDir ?? STATE_DIR;
+    this.configFile = deps.configFile ?? path.join(this.stateDir, 'cloudflared.json');
+    this.detectBinaryFn = deps.detectBinaryFn;
     this.config = this.buildInitialConfig(cliOverrides);
     if (this.config.mode === 'external' && this.config.enabled && this.config.customUrl) {
       this.state = 'external';
@@ -443,8 +497,17 @@ export class CloudflaredManager extends EventEmitter {
     }
   }
 
+  private enqueueTransition<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.transitionChain.then(fn, fn);
+    this.transitionChain = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
+
   private buildInitialConfig(cliOverrides: CloudflaredConfigPatch): CloudflaredConfig {
-    const saved = readSavedConfig();
+    const saved = readSavedConfig(this.configFile);
     const envEnabled = parseBoolEnv(process.env.AGY_CLOUDFLARED_ENABLED ?? process.env.AGY_CLOUDFLARED);
     const envMode = process.env.AGY_CLOUDFLARED_MODE?.trim().toLowerCase();
     const envToken = process.env.AGY_CLOUDFLARED_TOKEN?.trim();
@@ -454,7 +517,10 @@ export class CloudflaredManager extends EventEmitter {
 
     const merged: CloudflaredConfig = { ...saved };
 
-    if (envBin) merged.binaryPath = envBin;
+    if (envBin) {
+      merged.binaryPath = envBin;
+      merged.binaryPathSource = 'local';
+    }
     if (envToken) {
       merged.tunnelToken = envToken;
       if (!envMode) merged.mode = 'token';
@@ -472,7 +538,11 @@ export class CloudflaredManager extends EventEmitter {
       merged.enabled = true;
     }
 
-    if (cliOverrides.binaryPath) merged.binaryPath = cliOverrides.binaryPath;
+    if (cliOverrides.binaryPath !== undefined) {
+      const cleanCliBin = cliOverrides.binaryPath.trim();
+      merged.binaryPath = cleanCliBin || undefined;
+      merged.binaryPathSource = cleanCliBin ? 'local' : undefined;
+    }
     if (cliOverrides.tunnelToken) {
       merged.tunnelToken = cliOverrides.tunnelToken.trim();
       if (!cliOverrides.mode) merged.mode = 'token';
@@ -492,10 +562,15 @@ export class CloudflaredManager extends EventEmitter {
     binaryPath: string | null;
     version: string | null;
   }> {
-    const detected = await detectCloudflaredBinary(this.config.binaryPath);
-    this.installed = detected.installed;
-    this.binaryPath = detected.binaryPath;
-    this.version = detected.version;
+    const configuredPath = this.config.binaryPath;
+    const detected = this.detectBinaryFn
+      ? await this.detectBinaryFn(configuredPath)
+      : await detectCloudflaredBinary(configuredPath, this.execFileFn);
+    if (this.config.binaryPath === configuredPath) {
+      this.installed = detected.installed;
+      this.binaryPath = detected.binaryPath;
+      this.version = detected.version;
+    }
     return detected;
   }
 
@@ -530,20 +605,59 @@ export class CloudflaredManager extends EventEmitter {
   }
 
   public async startIfEnabled(waitForUrlMs = 10000): Promise<CloudflaredInfo> {
-    await this.refreshBinary();
-    if (!this.config.enabled) {
-      this.state = this.installed ? 'disabled' : 'unavailable';
-      return this.getInfo();
+    const epoch = ++this.operationEpoch;
+    let shouldWait = false;
+    await this.enqueueTransition(async () => {
+      if (epoch !== this.operationEpoch) return;
+      await this.refreshBinary();
+      if (epoch !== this.operationEpoch) return;
+      if (!this.config.enabled) {
+        this.state = this.installed ? 'disabled' : 'unavailable';
+        return;
+      }
+      shouldWait = await this.startLocked(epoch, undefined);
+    });
+    if (shouldWait && waitForUrlMs > 0 && epoch === this.operationEpoch) {
+      await this.waitUntilReady(waitForUrlMs, epoch);
     }
-    return this.start(undefined, waitForUrlMs);
+    return this.getInfo();
   }
 
-  public async start(patch?: CloudflaredConfigPatch, waitForReadyMs = 8000): Promise<CloudflaredInfo> {
+  public async start(
+    patch?: CloudflaredConfigPatch,
+    waitForReadyMs = 8000,
+    options: { allowBinaryPath?: boolean } = {}
+  ): Promise<CloudflaredInfo> {
+    if (options.allowBinaryPath === false && patch && patch.binaryPath !== undefined) {
+      throw new Error('Modifying cloudflared binaryPath is restricted to local PC management.');
+    }
+    const epoch = ++this.operationEpoch;
+    let shouldWait = false;
+    await this.enqueueTransition(async () => {
+      shouldWait = await this.startLocked(epoch, patch, options);
+    });
+    if (shouldWait && waitForReadyMs > 0 && epoch === this.operationEpoch) {
+      await this.waitUntilReady(waitForReadyMs, epoch);
+    }
+    return this.getInfo();
+  }
+
+  private async startLocked(
+    epoch: number,
+    patch?: CloudflaredConfigPatch,
+    options: { allowBinaryPath?: boolean } = {}
+  ): Promise<boolean> {
+    if (epoch !== this.operationEpoch) {
+      if (patch) {
+        this.applyConfigPatch(patch, true, options);
+      }
+      return false;
+    }
     if (patch) {
-      this.applyConfigPatch(patch, false);
+      this.applyConfigPatch(patch, false, options);
     }
     this.config.enabled = true;
-    saveConfig(this.config);
+    saveConfig(this.config, this.stateDir, this.configFile);
 
     if (this.restartTimer) {
       clearTimeout(this.restartTimer);
@@ -552,7 +666,9 @@ export class CloudflaredManager extends EventEmitter {
 
     if (this.config.mode === 'external') {
       await this.stopChildProcess();
+      if (epoch !== this.operationEpoch) return false;
       await this.refreshBinary();
+      if (epoch !== this.operationEpoch) return false;
       if (!this.config.customUrl) {
         this.state = 'error';
         this.lastError = 'External tunnel mode requires a valid customUrl (e.g. https://agy.example.com)';
@@ -563,42 +679,57 @@ export class CloudflaredManager extends EventEmitter {
         this.lastError = null;
       }
       this.emit('status', this.getInfo());
-      return this.getInfo();
+      return false;
     }
 
     const detected = await this.refreshBinary();
+    if (epoch !== this.operationEpoch) {
+      return false;
+    }
     if (!detected.installed || !detected.binaryPath) {
+      await this.stopChildProcess();
+      if (epoch !== this.operationEpoch) return false;
       this.desiredRunning = false;
       this.state = 'unavailable';
       this.lastError = 'cloudflared executable not found. Install cloudflared or use the install helper.';
       this.emit('status', this.getInfo());
-      return this.getInfo();
+      return false;
     }
+    const resolvedBinaryPath = detected.binaryPath;
 
     if (this.config.mode === 'token' && !this.config.tunnelToken) {
+      await this.stopChildProcess();
+      if (epoch !== this.operationEpoch) return false;
       this.desiredRunning = false;
       this.state = 'error';
       this.lastError = 'Named tunnel mode requires a Cloudflare Tunnel Token.';
       this.emit('status', this.getInfo());
-      return this.getInfo();
+      return false;
     }
 
     await this.stopChildProcess();
+    if (epoch !== this.operationEpoch) {
+      return false;
+    }
+    this.installed = detected.installed;
+    this.binaryPath = resolvedBinaryPath;
+    this.version = detected.version;
     this.desiredRunning = true;
     this.stopRequested = false;
     this.fatalConfigError = false;
     this.restartAttempt = 0;
     this.activeProtocolOverride = null;
 
-    this.spawnTunnelProcess();
-
-    if (waitForReadyMs > 0) {
-      await this.waitUntilReady(waitForReadyMs);
-    }
-    return this.getInfo();
+    this.spawnTunnelProcess(resolvedBinaryPath);
+    return true;
   }
 
   public async stop(persistDisabled = true): Promise<CloudflaredInfo> {
+    const epoch = ++this.operationEpoch;
+    return this.enqueueTransition(() => this.stopLocked(epoch, persistDisabled));
+  }
+
+  private async stopLocked(_epoch: number, persistDisabled: boolean): Promise<CloudflaredInfo> {
     this.desiredRunning = false;
     this.stopRequested = true;
     if (this.restartTimer) {
@@ -607,7 +738,7 @@ export class CloudflaredManager extends EventEmitter {
     }
     if (persistDisabled) {
       this.config.enabled = false;
-      saveConfig(this.config);
+      saveConfig(this.config, this.stateDir, this.configFile);
     }
     await this.stopChildProcess();
     this.publicUrl = null;
@@ -620,22 +751,42 @@ export class CloudflaredManager extends EventEmitter {
     return this.getInfo();
   }
 
-  public async updateConfig(patch: CloudflaredConfigPatch, restartIfActive = true): Promise<CloudflaredInfo> {
-    const wasEnabled = this.config.enabled || Boolean(this.proc);
-    this.applyConfigPatch(patch, true);
+  public async updateConfig(
+    patch: CloudflaredConfigPatch,
+    restartIfActive = true,
+    options: { allowBinaryPath?: boolean } = {}
+  ): Promise<CloudflaredInfo> {
+    if (options.allowBinaryPath === false && patch.binaryPath !== undefined) {
+      throw new Error('Modifying cloudflared binaryPath is restricted to local PC management.');
+    }
+    const affectsLifecycle = patch.enabled !== undefined || restartIfActive;
+    const epoch = affectsLifecycle ? ++this.operationEpoch : this.operationEpoch;
+    let shouldWait = false;
+    await this.enqueueTransition(async () => {
+      const wasEnabled = this.config.enabled || Boolean(this.proc);
+      this.applyConfigPatch(patch, true, options);
 
-    if (patch.enabled === false) {
-      return this.stop(true);
-    }
-    if (patch.enabled === true || (restartIfActive && wasEnabled)) {
-      return this.start(undefined, 6000);
-    }
+      if (patch.enabled === false) {
+        await this.stopLocked(epoch, true);
+        return;
+      }
+      if (patch.enabled === true || (restartIfActive && wasEnabled)) {
+        if (epoch !== this.operationEpoch) return;
+        shouldWait = await this.startLocked(epoch, undefined, options);
+        return;
+      }
 
-    await this.refreshBinary();
-    if (!this.config.enabled) {
-      this.state = this.installed ? 'disabled' : 'unavailable';
+      if (epoch !== this.operationEpoch) return;
+      await this.refreshBinary();
+      if (epoch !== this.operationEpoch) return;
+      if (!this.config.enabled) {
+        this.state = this.installed ? 'disabled' : 'unavailable';
+      }
+      this.emit('status', this.getInfo());
+    });
+    if (shouldWait && epoch === this.operationEpoch) {
+      await this.waitUntilReady(6000, epoch);
     }
-    this.emit('status', this.getInfo());
     return this.getInfo();
   }
 
@@ -653,7 +804,11 @@ export class CloudflaredManager extends EventEmitter {
     return this.getInfo();
   }
 
-  private applyConfigPatch(patch: CloudflaredConfigPatch, persist: boolean): void {
+  private applyConfigPatch(
+    patch: CloudflaredConfigPatch,
+    persist: boolean,
+    options: { allowBinaryPath?: boolean } = {}
+  ): void {
     if (patch.mode === 'quick' || patch.mode === 'token' || patch.mode === 'external') {
       this.config.mode = patch.mode;
     }
@@ -667,19 +822,21 @@ export class CloudflaredManager extends EventEmitter {
     if (patch.protocol === 'auto' || patch.protocol === 'http2' || patch.protocol === 'quic') {
       this.config.protocol = patch.protocol;
     }
-    if (typeof patch.binaryPath === 'string') {
-      this.config.binaryPath = patch.binaryPath.trim() || undefined;
+    if (options.allowBinaryPath !== false && typeof patch.binaryPath === 'string') {
+      const cleanBin = patch.binaryPath.trim();
+      this.config.binaryPath = cleanBin || undefined;
+      this.config.binaryPathSource = cleanBin ? 'local' : undefined;
     }
     if (typeof patch.enabled === 'boolean') {
       this.config.enabled = patch.enabled;
     }
     if (persist) {
-      saveConfig(this.config);
+      saveConfig(this.config, this.stateDir, this.configFile);
     }
   }
 
-  private async waitUntilReady(timeoutMs: number): Promise<void> {
-    if (this.isReadyForTraffic()) return;
+  private async waitUntilReady(timeoutMs: number, expectedEpoch = this.operationEpoch): Promise<void> {
+    if (this.isReadyForTraffic() || expectedEpoch !== this.operationEpoch) return;
     await new Promise<void>((resolve) => {
       let settled = false;
       let graceTimer: NodeJS.Timeout | null = null;
@@ -692,7 +849,12 @@ export class CloudflaredManager extends EventEmitter {
         resolve();
       };
       const check = () => {
-        if (this.state === 'error' || this.state === 'unavailable' || this.state === 'disabled') {
+        if (
+          expectedEpoch !== this.operationEpoch ||
+          this.state === 'error' ||
+          this.state === 'unavailable' ||
+          this.state === 'disabled'
+        ) {
           done();
           return;
         }
@@ -721,8 +883,8 @@ export class CloudflaredManager extends EventEmitter {
     return this.edgeConnected;
   }
 
-  private spawnTunnelProcess(): void {
-    if (!this.binaryPath) return;
+  private spawnTunnelProcess(resolvedBinaryPath = this.binaryPath): void {
+    if (!resolvedBinaryPath) return;
 
     const effectiveProtocol = this.activeProtocolOverride ?? this.config.protocol;
     const args: string[] = ['tunnel', '--no-autoupdate'];
@@ -745,11 +907,28 @@ export class CloudflaredManager extends EventEmitter {
     this.lastError = null;
     this.appendLog(`Starting cloudflared (${this.config.mode}, protocol=${effectiveProtocol}) -> http://127.0.0.1:${this.port}`);
 
-    const proc = spawn(this.binaryPath, args, {
+    const proc = this.spawnFn(resolvedBinaryPath, args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
     this.proc = proc;
+    const exitPromise = new Promise<void>((resolve) => {
+      let finished = false;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        this.procExitPromises.delete(proc);
+        resolve();
+      };
+      proc.once('close', finish);
+      proc.once('exit', finish);
+      proc.once('error', () => {
+        if (proc.pid === undefined) {
+          finish();
+        }
+      });
+    });
+    this.procExitPromises.set(proc, exitPromise);
     this.emit('status', this.getInfo());
 
     let stdoutBuf = '';
@@ -775,12 +954,17 @@ export class CloudflaredManager extends EventEmitter {
 
     proc.on('error', (err) => {
       if (this.proc !== proc) return;
-      this.proc = null;
       this.state = 'error';
       this.lastError = err.message;
       this.appendLog(`Process error: ${err.message}`);
-      this.emit('status', this.getInfo());
-      this.scheduleRestart();
+      if (proc.pid === undefined) {
+        this.proc = null;
+        this.emit('status', this.getInfo());
+        this.scheduleRestart();
+      } else {
+        // Running child emitted an error (e.g. failed signal delivery); keep tracking until exit/close.
+        this.emit('status', this.getInfo());
+      }
     });
 
     proc.on('close', (code, signal) => {
@@ -879,55 +1063,77 @@ export class CloudflaredManager extends EventEmitter {
   }
 
   private async restartWithHttp2Fallback(): Promise<void> {
-    if (!this.desiredRunning) return;
-    await this.stopChildProcess();
-    if (this.desiredRunning) {
+    const epoch = this.operationEpoch;
+    await this.enqueueTransition(async () => {
+      if (epoch !== this.operationEpoch || !this.desiredRunning || this.stopRequested) return;
+      await this.stopChildProcess();
+      if (epoch !== this.operationEpoch || !this.desiredRunning || this.stopRequested) return;
       this.spawnTunnelProcess();
-    }
+    });
   }
 
   private scheduleRestart(): void {
     if (!this.desiredRunning || this.stopRequested || this.fatalConfigError) return;
     if (this.restartTimer) return;
     const delay = RESTART_DELAYS_MS[Math.min(this.restartAttempt, RESTART_DELAYS_MS.length - 1)];
+    const scheduledEpoch = this.operationEpoch;
     this.restartAttempt += 1;
     this.appendLog(`Scheduling cloudflared restart in ${Math.round(delay / 1000)}s...`);
     this.restartTimer = setTimeout(() => {
       this.restartTimer = null;
-      if (this.desiredRunning && !this.stopRequested && !this.proc) {
+      void this.enqueueTransition(async () => {
+        if (
+          scheduledEpoch !== this.operationEpoch ||
+          !this.desiredRunning ||
+          this.stopRequested ||
+          this.fatalConfigError ||
+          this.proc
+        ) {
+          return;
+        }
+        await this.stopChildProcess();
+        if (scheduledEpoch !== this.operationEpoch || !this.desiredRunning || this.stopRequested) {
+          return;
+        }
         this.spawnTunnelProcess();
-      }
+      });
     }, delay);
   }
 
   private async stopChildProcess(): Promise<void> {
     const proc = this.proc;
     this.proc = null;
-    if (!proc) return;
+    const pendingExits = Array.from(this.procExitPromises.values());
+    if (!proc && pendingExits.length === 0) return;
 
-    await new Promise<void>((resolve) => {
-      let finished = false;
-      const done = () => {
-        if (finished) return;
-        finished = true;
-        clearTimeout(forceTimer);
-        resolve();
-      };
-      proc.once('close', done);
-      try {
-        proc.kill('SIGTERM');
-      } catch {
-        done();
-      }
+    if (proc) {
       const forceTimer = setTimeout(() => {
         try {
           proc.kill('SIGKILL');
         } catch {
           // already closed
         }
-        done();
       }, 1500);
-    });
+      try {
+        try {
+          proc.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+        await Promise.all(pendingExits);
+      } finally {
+        clearTimeout(forceTimer);
+        this.edgeConnected = false;
+        this.connections = 0;
+      }
+    } else {
+      try {
+        await Promise.all(pendingExits);
+      } finally {
+        this.edgeConnected = false;
+        this.connections = 0;
+      }
+    }
   }
 
   private appendLog(raw: string): void {

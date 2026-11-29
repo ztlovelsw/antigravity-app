@@ -459,6 +459,31 @@ export interface TranscriptPage {
   totalCount: number;
 }
 
+interface CachedTranscript {
+  mtimeMs: number;
+  size: number;
+  messages: ChatMessageItem[];
+}
+
+const TRANSCRIPT_CACHE_MAX = 64;
+const transcriptCache = new Map<string, CachedTranscript>();
+let transcriptCacheHits = 0;
+let transcriptCacheMisses = 0;
+
+export function clearTranscriptCache(): void {
+  transcriptCache.clear();
+  transcriptCacheHits = 0;
+  transcriptCacheMisses = 0;
+}
+
+export function getTranscriptCacheStats(): { hits: number; misses: number; size: number } {
+  return {
+    hits: transcriptCacheHits,
+    misses: transcriptCacheMisses,
+    size: transcriptCache.size,
+  };
+}
+
 function parseTranscriptLines(conversationId: string, rawLines: string[]): ChatMessageItem[] {
   const messages: ChatMessageItem[] = [];
 
@@ -556,7 +581,7 @@ function parseTranscriptLines(conversationId: string, rawLines: string[]): ChatM
   return messages;
 }
 
-function paginateMessages(
+export function paginateMessages(
   allMessages: ChatMessageItem[],
   options: { limit?: number; beforeStep?: number } = {}
 ): TranscriptPage {
@@ -567,7 +592,14 @@ function paginateMessages(
   }
   if (typeof options.limit === 'number' && Number.isFinite(options.limit) && options.limit > 0) {
     const clamped = Math.min(Math.max(Math.floor(options.limit), 1), 500);
-    const startIdx = Math.max(0, filtered.length - clamped);
+    let startIdx = Math.max(0, filtered.length - clamped);
+    // Align page boundary to complete steps so multi-row steps sharing stepIndex are never split or skipped
+    if (startIdx > 0 && filtered[startIdx].stepIndex === filtered[startIdx - 1].stepIndex) {
+      const boundaryStep = filtered[startIdx].stepIndex;
+      while (startIdx > 0 && filtered[startIdx - 1].stepIndex === boundaryStep) {
+        startIdx -= 1;
+      }
+    }
     const page = filtered.slice(startIdx);
     const hasMore = startIdx > 0;
     const nextBeforeStep = hasMore && page.length > 0 ? page[0].stepIndex : null;
@@ -576,14 +608,41 @@ function paginateMessages(
   return { messages: filtered, hasMore: false, nextBeforeStep: null, totalCount };
 }
 
+async function getParsedTranscriptCached(conversationId: string, filePath: string): Promise<ChatMessageItem[]> {
+  const st = await fsp.stat(filePath);
+  const cached = transcriptCache.get(filePath);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    transcriptCacheHits += 1;
+    transcriptCache.delete(filePath);
+    transcriptCache.set(filePath, cached);
+    return cached.messages;
+  }
+  transcriptCacheMisses += 1;
+  const raw = await fsp.readFile(filePath, 'utf8');
+  const rawLines = raw.split(/\r?\n/).filter((l) => l.trim());
+  const allMessages = parseTranscriptLines(conversationId, rawLines);
+  transcriptCache.delete(filePath);
+  transcriptCache.set(filePath, {
+    mtimeMs: st.mtimeMs,
+    size: st.size,
+    messages: allMessages,
+  });
+  if (transcriptCache.size > TRANSCRIPT_CACHE_MAX) {
+    const oldestKey = transcriptCache.keys().next().value;
+    if (oldestKey) transcriptCache.delete(oldestKey);
+  }
+  return allMessages;
+}
+
 export async function getConversationTranscriptPage(
   conversationId: string,
-  options: { limit?: number; beforeStep?: number } = {}
+  options: { limit?: number; beforeStep?: number; brainDir?: string } = {}
 ): Promise<TranscriptPage> {
   if (!/^[a-zA-Z0-9_-]+$/.test(conversationId)) {
     return { messages: [], hasMore: false, nextBeforeStep: null, totalCount: 0 };
   }
-  const logDir = path.join(BRAIN_DIR, conversationId, '.system_generated', 'logs');
+  const brainRoot = options.brainDir ?? BRAIN_DIR;
+  const logDir = path.join(brainRoot, conversationId, '.system_generated', 'logs');
   const compactPath = path.join(logDir, 'transcript.jsonl');
   const fullPath = path.join(logDir, 'transcript_full.jsonl');
   const filePath = fs.existsSync(compactPath) ? compactPath : fullPath;
@@ -592,9 +651,7 @@ export async function getConversationTranscriptPage(
   }
 
   try {
-    const raw = await fsp.readFile(filePath, 'utf8');
-    const rawLines = raw.split(/\r?\n/).filter((l) => l.trim());
-    const allMessages = parseTranscriptLines(conversationId, rawLines);
+    const allMessages = await getParsedTranscriptCached(conversationId, filePath);
     return paginateMessages(allMessages, options);
   } catch {
     return { messages: [], hasMore: false, nextBeforeStep: null, totalCount: 0 };

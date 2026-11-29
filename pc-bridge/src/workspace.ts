@@ -1,9 +1,11 @@
 import { exec, execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import type { Readable } from 'node:stream';
+import { PassThrough, Transform, type Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import { readSettings, updateSettings } from './config.js';
 import {
@@ -493,68 +495,202 @@ export function listWorkspaceFiles(
   return entries.sort((a, b) => Number(b.isDirectory) - Number(a.isDirectory) || a.name.localeCompare(b.name));
 }
 
-export function searchWorkspaceFiles(
+function createAbortError(message = 'Operation aborted'): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+export async function searchWorkspaceFiles(
   workspace: string,
   query: string,
   maxResults = 60,
-  options: { includeIgnored?: boolean } = {}
-): FileEntry[] {
-  const baseReal = fs.realpathSync(path.resolve(workspace));
+  options: { includeIgnored?: boolean; maxVisitedEntries?: number; signal?: AbortSignal } = {}
+): Promise<FileEntry[]> {
+  if (options.signal?.aborted) {
+    throw createAbortError('Workspace search aborted');
+  }
+  const baseReal = await fsp.realpath(path.resolve(workspace));
   const q = query.trim().toLowerCase();
   const results: FileEntry[] = [];
   const visitedDirs = new Set<string>([normalizePathForCompare(baseReal)]);
+  const maxVisitedEntries = options.maxVisitedEntries ?? 10_000;
+  let visitedEntries = 0;
 
-  const walk = (dir: string, relBase: string, depth: number) => {
-    if (depth > 6 || results.length >= maxResults) return;
-    let items: fs.Dirent[];
+  const walk = async (dir: string, relBase: string, depth: number): Promise<void> => {
+    if (options.signal?.aborted) {
+      throw createAbortError('Workspace search aborted');
+    }
+    if (depth > 6 || results.length >= maxResults || visitedEntries >= maxVisitedEntries) return;
+    let dirHandle: fs.Dir;
     try {
-      items = fs.readdirSync(dir, { withFileTypes: true });
+      dirHandle = await fsp.opendir(dir);
     } catch {
       return;
     }
-    for (const d of items) {
-      if (results.length >= maxResults) return;
-      if (!options.includeIgnored && IGNORED_DIRS.has(d.name)) continue;
-      const full = path.join(dir, d.name);
-      let realFull: string;
-      let st: fs.Stats;
+    try {
+      for await (const d of dirHandle) {
+        if (options.signal?.aborted) {
+          throw createAbortError('Workspace search aborted');
+        }
+        if (results.length >= maxResults || visitedEntries >= maxVisitedEntries) break;
+        if (!options.includeIgnored && IGNORED_DIRS.has(d.name)) continue;
+        visitedEntries += 1;
+
+        const full = path.join(dir, d.name);
+        let realFull: string;
+        let st: fs.Stats;
+        try {
+          realFull = await fsp.realpath(full);
+          if (!isPathWithinRoot(baseReal, realFull)) continue;
+          st = await fsp.stat(realFull);
+        } catch {
+          continue;
+        }
+        const rel = relBase ? `${relBase}/${d.name}` : d.name;
+        if (!q || rel.toLowerCase().includes(q)) {
+          const isDir = st.isDirectory();
+          const descriptor = isDir ? undefined : detectFileDescriptor(d.name);
+          results.push({
+            name: d.name,
+            relativePath: rel,
+            isDirectory: isDir,
+            size: st.size,
+            modifiedAt: st.mtime.toISOString(),
+            ...(descriptor
+              ? {
+                  mimeType: descriptor.mimeType,
+                  extension: descriptor.extension,
+                  category: descriptor.category,
+                }
+              : {}),
+          });
+        }
+        if (st.isDirectory()) {
+          const dirKey = normalizePathForCompare(realFull);
+          if (!visitedDirs.has(dirKey)) {
+            visitedDirs.add(dirKey);
+            await walk(realFull, rel, depth + 1);
+          }
+        }
+      }
+    } finally {
+      await dirHandle.close().catch(() => {});
+    }
+  };
+  await walk(baseReal, '', 0);
+  return results;
+}
+
+export interface OpenedWorkspaceFile {
+  meta: WorkspaceFileMeta;
+  handle: fsp.FileHandle;
+}
+
+export async function openWorkspaceFileForStreaming(
+  workspace: string,
+  relPath: string
+): Promise<OpenedWorkspaceFile> {
+  const cleanRel = relPath.trim();
+  if (!cleanRel) throw new Error('File path is required');
+  const resolvedWorkspace = path.resolve(workspace);
+  const baseReal = await fsp.realpath(resolvedWorkspace);
+  const target = resolveSafePath(baseReal, cleanRel);
+  const realTarget = await fsp.realpath(target);
+  if (!isPathWithinRoot(baseReal, realTarget)) {
+    throw new Error('Symlink path traversal blocked');
+  }
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  const handle = await fsp.open(realTarget, openFlags);
+  try {
+    const baseRealAfterOpen = await fsp.realpath(resolvedWorkspace);
+    if (normalizePathForCompare(baseRealAfterOpen) !== normalizePathForCompare(baseReal)) {
+      throw new Error('Workspace root changed during inspection');
+    }
+
+    const relFromBase = path.relative(baseReal, realTarget);
+    if (!relFromBase || relFromBase === '.' || relFromBase.startsWith('..') || path.isAbsolute(relFromBase)) {
+      throw new Error('Target is not a file inside workspace');
+    }
+    const segments = relFromBase.split(path.sep).filter(Boolean);
+    let walkPath = baseReal;
+    let pathStat: fs.BigIntStats | null = null;
+    for (const seg of segments) {
+      walkPath = path.join(walkPath, seg);
+      const st = await fsp.lstat(walkPath, { bigint: true });
+      if (st.isSymbolicLink()) {
+        throw new Error('Symlink path component blocked');
+      }
+      pathStat = st;
+    }
+    if (!pathStat) {
+      throw new Error('Target is not a file');
+    }
+
+    // On Linux, when /proc/self/fd exists, verify the open descriptor's kernel path BEFORE
+    // sampling handle.stat() so any unlink before or between readlink and fstat is caught by
+    // fdStat.nlink === 0n while valid filenames ending in " (deleted)" still pass.
+    if (process.platform === 'linux') {
+      let hasProcSelfFd = false;
       try {
-        realFull = fs.realpathSync(full);
-        if (!isPathWithinRoot(baseReal, realFull)) continue;
-        st = fs.statSync(realFull);
+        const procStat = await fsp.stat('/proc/self/fd');
+        hasProcSelfFd = procStat.isDirectory();
       } catch {
-        continue;
+        hasProcSelfFd = false;
       }
-      const rel = relBase ? `${relBase}/${d.name}` : d.name;
-      if (!q || rel.toLowerCase().includes(q)) {
-        const isDir = st.isDirectory();
-        const descriptor = isDir ? undefined : detectFileDescriptor(d.name);
-        results.push({
-          name: d.name,
-          relativePath: rel,
-          isDirectory: isDir,
-          size: st.size,
-          modifiedAt: st.mtime.toISOString(),
-          ...(descriptor
-            ? {
-                mimeType: descriptor.mimeType,
-                extension: descriptor.extension,
-                category: descriptor.category,
-              }
-            : {}),
-        });
-      }
-      if (st.isDirectory()) {
-        const dirKey = normalizePathForCompare(realFull);
-        if (!visitedDirs.has(dirKey)) {
-          visitedDirs.add(dirKey);
-          walk(realFull, rel, depth + 1);
+      if (hasProcSelfFd) {
+        const fdTarget = await fsp.readlink(`/proc/self/fd/${handle.fd}`);
+        if (!isPathWithinRoot(baseReal, fdTarget)) {
+          throw new Error('Opened file descriptor escaped workspace root');
         }
       }
     }
-  };
-  walk(baseReal, '', 0);
-  return results;
+
+    const fdStat = await handle.stat({ bigint: true });
+    if (!fdStat.isFile() || !pathStat.isFile()) {
+      throw new Error('Target is not a file');
+    }
+    if (fdStat.nlink === 0n) {
+      throw new Error('Opened file was unlinked during inspection');
+    }
+    // Never skip identity verification when ino === 0n (e.g. FAT/virtual FS): verify dev, ino,
+    // size, timestamps, and mode across the opened handle and canonical post-open lstat.
+    if (
+      fdStat.dev !== pathStat.dev ||
+      fdStat.ino !== pathStat.ino ||
+      fdStat.size !== pathStat.size ||
+      fdStat.mtimeNs !== pathStat.mtimeNs ||
+      fdStat.ctimeNs !== pathStat.ctimeNs ||
+      (fdStat.ino === 0n && (fdStat.birthtimeNs !== pathStat.birthtimeNs || fdStat.mode !== pathStat.mode))
+    ) {
+      throw new Error('File changed during inspection');
+    }
+
+    const sizeNum = Number(fdStat.size);
+    const sampleSize = Math.min(sizeNum, 8192);
+    const sampleBuf = Buffer.alloc(sampleSize);
+    const readRes = sampleSize > 0 ? await handle.read(sampleBuf, 0, sampleSize, 0) : { bytesRead: 0 };
+    const name = path.basename(realTarget);
+    const descriptor = detectFileDescriptor(name, sampleBuf.subarray(0, readRes.bytesRead));
+
+    return {
+      meta: {
+        name,
+        path: cleanRel.replace(/\\/g, '/'),
+        fullPath: realTarget,
+        size: sizeNum,
+        modifiedAt: fdStat.mtime.toISOString(),
+        mimeType: descriptor.mimeType,
+        extension: descriptor.extension,
+        category: descriptor.category,
+        isBinary: descriptor.isBinary,
+      },
+      handle,
+    };
+  } catch (err) {
+    await handle.close().catch(() => {});
+    throw err;
+  }
 }
 
 export function inspectWorkspaceFile(workspace: string, relPath: string): WorkspaceFileMeta {
@@ -807,12 +943,27 @@ function sanitizeSegment(raw: string, fallback: string): string {
   return clean || fallback;
 }
 
+interface PreexistingDiskFile {
+  fullPath: string;
+  size: number;
+  mtimeMs: number;
+}
+
+function createUploadError(message: string, statusCode: number): Error & { statusCode: number } {
+  const err = new Error(message) as Error & { statusCode: number };
+  err.statusCode = statusCode;
+  return err;
+}
+
 export class AttachmentStore {
   private readonly rootDir: string;
+  private readonly stagingDir: string;
   private readonly records = new Map<string, ManagedAttachmentRecord>();
+  private readonly preexistingFiles = new Map<string, PreexistingDiskFile>();
   private readonly maxFileBytes: number;
   private readonly maxTotalBytes: number;
   private readonly ttlMs: number;
+  private inFlightBytes = 0;
 
   constructor(
     options: {
@@ -823,15 +974,28 @@ export class AttachmentStore {
     } = {}
   ) {
     this.rootDir = options.rootDir ?? MANAGED_UPLOADS_ROOT;
+    this.stagingDir = path.join(this.rootDir, '.staging');
     this.maxFileBytes = options.maxFileBytes ?? MAX_UPLOAD_BYTES;
     this.maxTotalBytes = options.maxTotalBytes ?? MAX_TOTAL_UPLOADS_BYTES;
     this.ttlMs = options.ttlMs ?? ATTACHMENT_TTL_MS;
     fs.mkdirSync(this.rootDir, { recursive: true });
-    this.cleanupExpiredFilesOnDisk();
+    fs.mkdirSync(this.stagingDir, { recursive: true });
+    this.reconcileFilesOnDisk();
   }
 
   public getRootDir(): string {
     return this.rootDir;
+  }
+
+  public getInFlightReservedBytes(): number {
+    return this.inFlightBytes;
+  }
+
+  public getTrackedDiskBytes(): number {
+    let total = 0;
+    for (const r of this.records.values()) total += r.size;
+    for (const p of this.preexistingFiles.values()) total += p.size;
+    return total;
   }
 
   private getScopedDir(deviceId: string, workspaceId: string): string {
@@ -840,6 +1004,70 @@ export class AttachmentStore {
     const dir = path.join(this.rootDir, devSeg, wsSeg);
     fs.mkdirSync(dir, { recursive: true });
     return dir;
+  }
+
+  private evictOldestCommitted(excludeRecordId?: string): boolean {
+    const candidates: Array<{
+      kind: 'record' | 'preexisting';
+      key: string;
+      ts: number;
+      fullPath: string;
+    }> = [];
+
+    for (const [id, rec] of this.records.entries()) {
+      if (excludeRecordId && id === excludeRecordId) continue;
+      candidates.push({
+        kind: 'record',
+        key: id,
+        ts: rec.createdAtMs,
+        fullPath: rec.fullPath,
+      });
+    }
+    for (const [fullPath, entry] of this.preexistingFiles.entries()) {
+      candidates.push({
+        kind: 'preexisting',
+        key: fullPath,
+        ts: entry.mtimeMs,
+        fullPath,
+      });
+    }
+
+    candidates.sort((a, b) => a.ts - b.ts);
+
+    for (const candidate of candidates) {
+      let unlinked = false;
+      try {
+        fs.unlinkSync(candidate.fullPath);
+        unlinked = true;
+      } catch (err: unknown) {
+        if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          unlinked = true;
+        }
+      }
+      if (!unlinked) {
+        continue;
+      }
+      if (candidate.kind === 'record') {
+        this.records.delete(candidate.key);
+      } else {
+        this.preexistingFiles.delete(candidate.key);
+      }
+      return true;
+    }
+
+    return false;
+  }
+
+  private reserveCapacity(additionalBytes: number): void {
+    this.cleanup();
+    if (this.inFlightBytes + additionalBytes > this.maxTotalBytes) {
+      throw createUploadError('附件上传总配额已满，请稍后重试', 413);
+    }
+    this.inFlightBytes += additionalBytes;
+  }
+
+  private releaseReservedCapacity(bytes: number): void {
+    this.inFlightBytes = Math.max(0, this.inFlightBytes - bytes);
   }
 
   private createRecord(params: {
@@ -883,37 +1111,57 @@ export class AttachmentStore {
     const safeBase = sanitizeUploadFileName(options.fileName);
     const cleanB64 = options.dataBase64.replace(/^data:[^;]+;base64,/, '').trim();
     if (!cleanB64) {
-      throw new Error('附件内容为空');
+      throw createUploadError('附件内容为空', 400);
     }
     const approxBytes = Math.floor((cleanB64.length * 3) / 4);
     if (approxBytes > this.maxFileBytes + 1024) {
-      throw new Error(`单个附件不能超过 ${Math.round(this.maxFileBytes / (1024 * 1024))} MB`);
+      throw createUploadError(`单个附件不能超过 ${Math.round(this.maxFileBytes / (1024 * 1024))} MB`, 413);
     }
     const buffer = Buffer.from(cleanB64, 'base64');
     if (buffer.length === 0) {
-      throw new Error('附件内容为空');
+      throw createUploadError('附件内容为空', 400);
     }
     if (buffer.length > this.maxFileBytes) {
-      throw new Error(`单个附件不能超过 ${Math.round(this.maxFileBytes / (1024 * 1024))} MB`);
+      throw createUploadError(`单个附件不能超过 ${Math.round(this.maxFileBytes / (1024 * 1024))} MB`, 413);
     }
 
-    const uploadDir = this.getScopedDir(options.deviceId, options.workspaceId);
-    const rand = crypto.randomBytes(4).toString('hex');
-    const storedName = `${Date.now()}-${rand}-${safeBase}`;
-    const fullPath = path.join(uploadDir, storedName);
-    fs.writeFileSync(fullPath, buffer);
-
-    const rec = this.createRecord({
-      deviceId: options.deviceId,
-      workspaceId: options.workspaceId,
-      fileName: safeBase,
-      mimeType: options.mimeType,
-      size: buffer.length,
-      fullPath,
-      uploadDir,
-    });
-    this.enforceDiskQuota();
-    return rec;
+    let reserved = 0;
+    let fullPath: string | null = null;
+    try {
+      this.reserveCapacity(buffer.length);
+      reserved = buffer.length;
+      const uploadDir = this.getScopedDir(options.deviceId, options.workspaceId);
+      const rand = crypto.randomBytes(4).toString('hex');
+      const storedName = `${Date.now()}-${rand}-${safeBase}`;
+      fullPath = path.join(uploadDir, storedName);
+      fs.writeFileSync(fullPath, buffer);
+      this.enforceDiskQuota(buffer.length, true);
+      const rec = this.createRecord({
+        deviceId: options.deviceId,
+        workspaceId: options.workspaceId,
+        fileName: safeBase,
+        mimeType: options.mimeType,
+        size: buffer.length,
+        fullPath,
+        uploadDir,
+      });
+      this.releaseReservedCapacity(reserved);
+      reserved = 0;
+      return rec;
+    } catch (err) {
+      if (fullPath) {
+        try {
+          if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath);
+        } catch {
+          // ignore
+        }
+      }
+      throw err;
+    } finally {
+      if (reserved > 0) {
+        this.releaseReservedCapacity(reserved);
+      }
+    }
   }
 
   public async saveStream(options: {
@@ -922,58 +1170,101 @@ export class AttachmentStore {
     fileName: string;
     mimeType?: string;
     stream: Readable;
+    expectedBytes?: number;
   }): Promise<ManagedAttachmentRecord> {
     this.cleanup();
     const safeBase = sanitizeUploadFileName(options.fileName);
-    const uploadDir = this.getScopedDir(options.deviceId, options.workspaceId);
-    const rand = crypto.randomBytes(4).toString('hex');
-    const storedName = `${Date.now()}-${rand}-${safeBase}`;
-    const fullPath = path.join(uploadDir, storedName);
+    const expected =
+      typeof options.expectedBytes === 'number' && Number.isFinite(options.expectedBytes) && options.expectedBytes > 0
+        ? Math.floor(options.expectedBytes)
+        : 0;
+    if (expected > this.maxFileBytes) {
+      throw createUploadError(`单个附件不能超过 ${Math.round(this.maxFileBytes / (1024 * 1024))} MB`, 413);
+    }
 
+    let reservedForUpload = 0;
     let totalBytes = 0;
-    const writeStream = fs.createWriteStream(fullPath, { flags: 'wx' });
+    let stagingPath: string | null = null;
+    let fullPath: string | null = null;
+    const inputRelay = new PassThrough();
+    const ac = new AbortController();
+
+    const onStreamAborted = () => {
+      ac.abort(createUploadError('附件上传连接已中断', 400));
+    };
+    const onStreamClose = () => {
+      if (!options.stream.readableEnded) {
+        ac.abort(createUploadError('附件上传流提前关闭', 400));
+      }
+    };
+    const onData = (chunk: Buffer | string) => {
+      if (!inputRelay.destroyed && !inputRelay.write(chunk)) {
+        options.stream.pause();
+      }
+    };
+    const onDrain = () => {
+      options.stream.resume();
+    };
+    const onEnd = () => {
+      if (!inputRelay.destroyed) inputRelay.end();
+    };
+    const onInputError = (err: Error) => {
+      if (!inputRelay.destroyed) inputRelay.destroy(err);
+    };
 
     try {
-      await new Promise<void>((resolve, reject) => {
-        let settled = false;
-        const fail = (err: Error) => {
-          if (settled) return;
-          settled = true;
-          options.stream.unpipe?.();
-          writeStream.destroy();
-          reject(err);
-        };
-
-        options.stream.on('data', (chunk: Buffer | string) => {
-          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-          totalBytes += buf.length;
-          if (totalBytes > this.maxFileBytes) {
-            fail(new Error(`单个附件不能超过 ${Math.round(this.maxFileBytes / (1024 * 1024))} MB`));
-            return;
-          }
-          if (!writeStream.write(buf)) {
-            options.stream.pause();
-            writeStream.once('drain', () => options.stream.resume());
-          }
-        });
-
-        options.stream.once('end', () => {
-          if (!settled) writeStream.end();
-        });
-        options.stream.once('error', (err) => fail(err));
-        writeStream.once('error', (err) => fail(err));
-        writeStream.once('finish', () => {
-          if (!settled) {
-            settled = true;
-            resolve();
-          }
-        });
-      });
-
-      if (totalBytes === 0) {
-        throw new Error('附件内容为空');
+      if (expected > 0) {
+        this.reserveCapacity(expected);
+        reservedForUpload = expected;
       }
 
+      const uploadDir = this.getScopedDir(options.deviceId, options.workspaceId);
+      fs.mkdirSync(this.stagingDir, { recursive: true });
+      const rand = crypto.randomBytes(4).toString('hex');
+      const storedName = `${Date.now()}-${rand}-${safeBase}`;
+      fullPath = path.join(uploadDir, storedName);
+      stagingPath = path.join(this.stagingDir, `${storedName}.part`);
+
+      options.stream.once('aborted', onStreamAborted);
+      options.stream.once('close', onStreamClose);
+      options.stream.on('data', onData);
+      options.stream.once('end', onEnd);
+      options.stream.once('error', onInputError);
+      inputRelay.on('drain', onDrain);
+
+      const writeStream = fs.createWriteStream(stagingPath, { flags: 'wx' });
+      const limiter = new Transform({
+        transform: (chunk: Buffer | string, _encoding, callback) => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          const nextTotal = totalBytes + buf.length;
+          if (nextTotal > this.maxFileBytes) {
+            callback(createUploadError(`单个附件不能超过 ${Math.round(this.maxFileBytes / (1024 * 1024))} MB`, 413));
+            return;
+          }
+          if (nextTotal > reservedForUpload) {
+            const needed = nextTotal - reservedForUpload;
+            try {
+              this.reserveCapacity(needed);
+              reservedForUpload += needed;
+            } catch (err) {
+              callback(err as Error);
+              return;
+            }
+          }
+          totalBytes = nextTotal;
+          callback(null, buf);
+        },
+      });
+
+      await pipeline(inputRelay, limiter, writeStream, { signal: ac.signal });
+
+      if (totalBytes === 0) {
+        throw createUploadError('附件内容为空', 400);
+      }
+
+      this.enforceDiskQuota(totalBytes, true);
+      fs.renameSync(stagingPath, fullPath);
+      stagingPath = null;
       const rec = this.createRecord({
         deviceId: options.deviceId,
         workspaceId: options.workspaceId,
@@ -983,15 +1274,38 @@ export class AttachmentStore {
         fullPath,
         uploadDir,
       });
-      this.enforceDiskQuota();
+      this.releaseReservedCapacity(reservedForUpload);
+      reservedForUpload = 0;
       return rec;
     } catch (err) {
-      try {
-        if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath);
-      } catch {
-        // ignore cleanup failure
+      if (stagingPath) {
+        try {
+          if (fs.existsSync(stagingPath)) fs.unlinkSync(stagingPath);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+      if (fullPath) {
+        try {
+          if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath);
+        } catch {
+          // ignore cleanup failure
+        }
       }
       throw err;
+    } finally {
+      if (reservedForUpload > 0) {
+        this.releaseReservedCapacity(reservedForUpload);
+      }
+      options.stream.off('aborted', onStreamAborted);
+      options.stream.off('close', onStreamClose);
+      options.stream.off('data', onData);
+      options.stream.off('end', onEnd);
+      options.stream.off('error', onInputError);
+      inputRelay.off('drain', onDrain);
+      if (!inputRelay.destroyed) {
+        inputRelay.destroy();
+      }
     }
   }
 
@@ -1029,32 +1343,54 @@ export class AttachmentStore {
     const now = Date.now();
     for (const [id, rec] of this.records.entries()) {
       if (now - rec.createdAtMs > this.ttlMs || !fs.existsSync(rec.fullPath)) {
-        this.records.delete(id);
-        try {
-          if (fs.existsSync(rec.fullPath)) fs.unlinkSync(rec.fullPath);
-        } catch {
-          // ignore
+        let removed = !fs.existsSync(rec.fullPath);
+        if (!removed) {
+          try {
+            fs.unlinkSync(rec.fullPath);
+            removed = true;
+          } catch (err: unknown) {
+            if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+              removed = true;
+            }
+          }
+        }
+        if (removed) {
+          this.records.delete(id);
+        }
+      }
+    }
+    for (const [fullPath, entry] of this.preexistingFiles.entries()) {
+      if (now - entry.mtimeMs > this.ttlMs || !fs.existsSync(fullPath)) {
+        let removed = !fs.existsSync(fullPath);
+        if (!removed) {
+          try {
+            fs.unlinkSync(fullPath);
+            removed = true;
+          } catch (err: unknown) {
+            if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+              removed = true;
+            }
+          }
+        }
+        if (removed) {
+          this.preexistingFiles.delete(fullPath);
         }
       }
     }
   }
 
-  private enforceDiskQuota(): void {
-    const sorted = Array.from(this.records.values()).sort((a, b) => a.createdAtMs - b.createdAtMs);
-    let total = sorted.reduce((acc, r) => acc + r.size, 0);
-    while (total > this.maxTotalBytes && sorted.length > 1) {
-      const oldest = sorted.shift()!;
-      this.records.delete(oldest.id);
-      total -= oldest.size;
-      try {
-        if (fs.existsSync(oldest.fullPath)) fs.unlinkSync(oldest.fullPath);
-      } catch {
-        // ignore
+  private enforceDiskQuota(requiredHeadroomBytes = 0, throwOnFailure = false): void {
+    while (this.getTrackedDiskBytes() + requiredHeadroomBytes > this.maxTotalBytes) {
+      if (!this.evictOldestCommitted()) {
+        if (throwOnFailure) {
+          throw createUploadError('附件上传总配额已满且无法清理旧文件，请稍后重试', 413);
+        }
+        break;
       }
     }
   }
 
-  private cleanupExpiredFilesOnDisk(): void {
+  private reconcileFilesOnDisk(): void {
     const now = Date.now();
     const walk = (dir: string) => {
       let entries: fs.Dirent[];
@@ -1066,12 +1402,27 @@ export class AttachmentStore {
       for (const entry of entries) {
         const full = path.join(dir, entry.name);
         if (entry.isDirectory()) {
+          if (dir === this.rootDir && entry.name === '.staging') {
+            try {
+              fs.rmSync(full, { recursive: true, force: true });
+              fs.mkdirSync(full, { recursive: true });
+            } catch {
+              // ignore staging cleanup failure
+            }
+            continue;
+          }
           walk(full);
         } else if (entry.isFile()) {
           try {
             const st = fs.statSync(full);
             if (now - st.mtimeMs > this.ttlMs) {
               fs.unlinkSync(full);
+            } else {
+              this.preexistingFiles.set(full, {
+                fullPath: full,
+                size: st.size,
+                mtimeMs: st.mtimeMs,
+              });
             }
           } catch {
             // ignore
@@ -1080,10 +1431,18 @@ export class AttachmentStore {
       }
     };
     walk(this.rootDir);
+    this.enforceDiskQuota();
   }
 }
 
-export const attachmentStore = new AttachmentStore();
+let defaultAttachmentStoreInstance: AttachmentStore | null = null;
+
+export function getDefaultAttachmentStore(): AttachmentStore {
+  if (!defaultAttachmentStoreInstance) {
+    defaultAttachmentStoreInstance = new AttachmentStore();
+  }
+  return defaultAttachmentStoreInstance;
+}
 
 export function toPublicAttachment(rec: ManagedAttachmentRecord): UploadedAttachment {
   return {
