@@ -1,6 +1,5 @@
 package com.antigravity.remote.ui.components
 
-import android.util.LruCache
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -28,6 +27,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -48,7 +48,7 @@ import com.antigravity.remote.ui.theme.AppSurfaces
 import com.antigravity.remote.ui.theme.CodeTextStyle
 import kotlinx.coroutines.delay
 
-private sealed class MdBlock {
+internal sealed class MdBlock {
     data class Paragraph(val text: String) : MdBlock()
     data class Heading(val level: Int, val text: String) : MdBlock()
     data class CodeBlock(val language: String, val code: String) : MdBlock()
@@ -56,7 +56,7 @@ private sealed class MdBlock {
     data class Quote(val text: String) : MdBlock()
 }
 
-private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
+internal fun parseMarkdownBlocks(raw: String): List<MdBlock> {
     val lines = raw.replace("\r\n", "\n").split("\n")
     val blocks = mutableListOf<MdBlock>()
     var i = 0
@@ -120,15 +120,44 @@ private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
     return blocks
 }
 
-private val markdownBlockCache = LruCache<String, List<MdBlock>>(128)
-
-private fun getCachedMarkdownBlocks(markdown: String): List<MdBlock> {
-    if (markdown.length > 32_768) {
-        return parseMarkdownBlocks(markdown)
+internal class MarkdownBlockLruCache(private val maxEntries: Int = 128) {
+    private val map = object : LinkedHashMap<String, List<MdBlock>>(maxEntries, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<MdBlock>>?): Boolean {
+            return size > maxEntries
+        }
     }
-    markdownBlockCache.get(markdown)?.let { return it }
+
+    @Synchronized
+    fun get(key: String): List<MdBlock>? = map[key]
+
+    @Synchronized
+    fun put(key: String, value: List<MdBlock>) {
+        map[key] = value
+    }
+
+    @Synchronized
+    fun size(): Int = map.size
+
+    @Synchronized
+    fun clear() {
+        map.clear()
+    }
+}
+
+internal val markdownBlockCache = MarkdownBlockLruCache(128)
+
+internal fun getCachedMarkdownBlocks(
+    markdown: String,
+    isStreaming: Boolean = false,
+    cache: MarkdownBlockLruCache = markdownBlockCache,
+): List<MdBlock> {
+    if (isStreaming || markdown.length > 32_768) {
+        // Never pollute or evict the 128-entry LRU cache with transient streaming prefixes
+        return cache.get(markdown) ?: parseMarkdownBlocks(markdown)
+    }
+    cache.get(markdown)?.let { return it }
     val parsed = parseMarkdownBlocks(markdown)
-    markdownBlockCache.put(markdown, parsed)
+    cache.put(markdown, parsed)
     return parsed
 }
 
@@ -136,8 +165,28 @@ private fun getCachedMarkdownBlocks(markdown: String): List<MdBlock> {
 fun MarkdownContent(
     markdown: String,
     modifier: Modifier = Modifier,
+    isStreaming: Boolean = false,
 ) {
-    val blocks = remember(markdown) { getCachedMarkdownBlocks(markdown) }
+    var renderedMarkdown by remember { mutableStateOf(markdown) }
+    var lastStreamParseAtMs by remember { mutableLongStateOf(0L) }
+
+    if (!isStreaming) {
+        renderedMarkdown = markdown
+    } else {
+        LaunchedEffect(markdown, isStreaming) {
+            val now = System.currentTimeMillis()
+            val elapsed = now - lastStreamParseAtMs
+            if (elapsed < 90L && renderedMarkdown.isNotEmpty()) {
+                delay(90L - elapsed)
+            }
+            renderedMarkdown = markdown
+            lastStreamParseAtMs = System.currentTimeMillis()
+        }
+    }
+
+    val blocks = remember(renderedMarkdown, isStreaming) {
+        getCachedMarkdownBlocks(renderedMarkdown, isStreaming = isStreaming)
+    }
     val codeBg = MaterialTheme.colorScheme.surfaceContainerHigh
     val codeFg = MaterialTheme.colorScheme.primary
 

@@ -5,16 +5,22 @@ import android.net.Uri
 import android.os.Build
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -61,6 +67,7 @@ class BridgeClient {
     companion object {
         private const val MAX_UPLOAD_BYTES = 20L * 1024L * 1024L
         private const val PONG_DEADLINE_MS = 10_000L
+        private const val CONNECT_HANDSHAKE_TIMEOUT_MS = 12_000L
         private val CRITICAL_EVENT_TYPES = setOf("run_ack", "abort_ack", "result", "error", "aborted", "connected")
     }
 
@@ -110,21 +117,11 @@ class BridgeClient {
         .build()
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
-    private val connectionGeneration = AtomicLong(0L)
 
-    @Volatile
-    private var activeWebSocket: WebSocket? = null
     @Volatile
     private var currentProfile: HostProfile? = null
     @Volatile
     private var resolvedBaseUrl: String? = null
-    @Volatile
-    private var lastPongAtMs: Long = 0L
-    @Volatile
-    private var pendingPingSentAtMs: Long = 0L
-
-    private val _wsState = MutableStateFlow(WsConnectionState.DISCONNECTED)
-    val wsState: StateFlow<WsConnectionState> = _wsState.asStateFlow()
 
     private val _activeChannel = MutableStateFlow<TransportChannel?>(null)
     val activeChannel: StateFlow<TransportChannel?> = _activeChannel.asStateFlow()
@@ -132,10 +129,56 @@ class BridgeClient {
     private val _latencyMs = MutableStateFlow<Long?>(null)
     val latencyMs: StateFlow<Long?> = _latencyMs.asStateFlow()
 
-    private val _events = MutableSharedFlow<StreamEvent>(extraBufferCapacity = 512)
-    val events: SharedFlow<StreamEvent> = _events.asSharedFlow()
+    private val _events = MutableSharedFlow<WsEventEnvelope>(extraBufferCapacity = 512)
+    val events: SharedFlow<WsEventEnvelope> = _events.asSharedFlow()
 
-    fun currentGeneration(): Long = connectionGeneration.get()
+    private val wsMachine = WsConnectionStateMachine(
+        scope = eventScope,
+        json = json,
+        handshakeTimeoutMs = CONNECT_HANDSHAKE_TIMEOUT_MS,
+        pongDeadlineMs = PONG_DEADLINE_MS,
+        onEvent = ::emitEventReliably,
+        onLatency = { _latencyMs.value = it },
+        connector = { url, token, callbacks ->
+            val req = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $token")
+                .build()
+            val socket = httpClient.newWebSocket(req, object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    callbacks.onOpen()
+                }
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    callbacks.onMessage(text)
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    callbacks.onClosing(code, reason)
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    callbacks.onClosed(code, reason)
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    callbacks.onFailure(t)
+                }
+            })
+            object : WebSocketHandle {
+                override fun send(text: String): Boolean = socket.send(text)
+                override fun close(code: Int, reason: String?): Boolean = socket.close(code, reason)
+                override fun cancel() = socket.cancel()
+            }
+        },
+    )
+
+    val wsState: StateFlow<WsConnectionState> = wsMachine.wsState
+
+    fun currentGeneration(): Long = wsMachine.currentGeneration()
+
+    fun isCurrentConnectionGeneration(generation: Long): Boolean =
+        wsMachine.isCurrentGeneration(generation)
 
     fun setProfile(profile: HostProfile?) {
         currentProfile = profile
@@ -183,21 +226,24 @@ class BridgeClient {
     /**
      * Checks both stale traffic timeout and explicit application-level pong deadline.
      */
-    fun isSocketHealthy(maxStaleMs: Long = 35_000L): Boolean {
-        if (_wsState.value != WsConnectionState.CONNECTED || activeWebSocket == null) return false
-        val now = System.currentTimeMillis()
-        val pendingPing = pendingPingSentAtMs
-        if (pendingPing > 0L && (now - pendingPing) > PONG_DEADLINE_MS) {
-            return false
-        }
-        val last = lastPongAtMs
-        return last > 0L && (now - last) <= maxStaleMs
-    }
+    fun isSocketHealthy(maxStaleMs: Long = 35_000L): Boolean =
+        wsMachine.isSocketHealthy(maxStaleMs)
 
-    private fun emitEventReliably(ev: StreamEvent) {
-        if (_events.tryEmit(ev)) return
-        if (ev.type in CRITICAL_EVENT_TYPES) {
-            eventScope.launch { _events.emit(ev) }
+    fun isHandshakeTimedOut(timeoutMs: Long = CONNECT_HANDSHAKE_TIMEOUT_MS): Boolean =
+        wsMachine.isHandshakeTimedOut(timeoutMs)
+
+    fun failStuckHandshake(): Boolean =
+        wsMachine.failStuckHandshake()
+
+    private fun emitEventReliably(envelope: WsEventEnvelope) {
+        if (!wsMachine.isCurrentGeneration(envelope.generation)) return
+        if (_events.tryEmit(envelope)) return
+        if (envelope.event.type in CRITICAL_EVENT_TYPES) {
+            eventScope.launch {
+                if (wsMachine.isCurrentGeneration(envelope.generation)) {
+                    _events.emit(envelope)
+                }
+            }
         }
     }
 
@@ -212,108 +258,30 @@ class BridgeClient {
             }
         val targetWsUrl = toWsUrl(targetBaseUrl)
         if (targetWsUrl.isBlank()) {
-            _wsState.value = WsConnectionState.ERROR
+            wsMachine.markError()
             return
         }
         if (runCatching { validateTransportUrl(targetBaseUrl) }.isFailure) {
-            _wsState.value = WsConnectionState.ERROR
+            wsMachine.markError()
             return
         }
 
         if (!force && currentProfile?.id == profile.id && resolvedBaseUrl == targetBaseUrl &&
-            (_wsState.value == WsConnectionState.CONNECTED || _wsState.value == WsConnectionState.CONNECTING)
+            (wsState.value == WsConnectionState.CONNECTED || wsState.value == WsConnectionState.CONNECTING)
         ) {
             return
         }
-        val gen = connectionGeneration.incrementAndGet()
         currentProfile = profile
         resolvedBaseUrl = targetBaseUrl
         _activeChannel.value = inferChannelForUrl(profile, targetBaseUrl)
-        pendingPingSentAtMs = 0L
-
-        val prev = activeWebSocket
-        activeWebSocket = null
-        runCatching { prev?.close(1000, "Reconnecting") }
-
-        _wsState.value = WsConnectionState.CONNECTING
-
-        val request = Request.Builder()
-            .url(targetWsUrl)
-            .header("Authorization", "Bearer ${profile.token}")
-            .build()
-
-        var createdSocket: WebSocket? = null
-        createdSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                if (webSocket !== activeWebSocket || connectionGeneration.get() != gen) return
-                lastPongAtMs = System.currentTimeMillis()
-                pendingPingSentAtMs = 0L
-                _wsState.value = WsConnectionState.CONNECTED
-                sendPing()
-            }
-
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                if (webSocket !== activeWebSocket || connectionGeneration.get() != gen) return
-                runCatching {
-                    val ev = json.decodeFromString<StreamEvent>(text)
-                    val now = System.currentTimeMillis()
-                    lastPongAtMs = now
-                    pendingPingSentAtMs = 0L
-                    if (ev.type == "pong" && ev.ts != null) {
-                        _latencyMs.value = (now - ev.ts).coerceAtLeast(1L)
-                    } else {
-                        emitEventReliably(ev)
-                    }
-                }
-            }
-
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                webSocket.close(1000, null)
-                if (webSocket !== activeWebSocket || connectionGeneration.get() != gen) return
-                activeWebSocket = null
-                pendingPingSentAtMs = 0L
-                _wsState.value = WsConnectionState.DISCONNECTED
-            }
-
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (webSocket !== activeWebSocket || connectionGeneration.get() != gen) return
-                activeWebSocket = null
-                pendingPingSentAtMs = 0L
-                _wsState.value = WsConnectionState.DISCONNECTED
-            }
-
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (webSocket !== activeWebSocket || connectionGeneration.get() != gen) return
-                activeWebSocket = null
-                pendingPingSentAtMs = 0L
-                _wsState.value = WsConnectionState.ERROR
-            }
-        })
-        activeWebSocket = createdSocket
+        wsMachine.connect(targetWsUrl, profile.token)
     }
 
     fun disconnectWebSocket() {
-        connectionGeneration.incrementAndGet()
-        pendingPingSentAtMs = 0L
-        val prev = activeWebSocket
-        activeWebSocket = null
-        runCatching { prev?.close(1000, "Client closed") }
-        _wsState.value = WsConnectionState.DISCONNECTED
+        wsMachine.disconnect()
     }
 
-    fun sendPing(): Boolean {
-        val ws = activeWebSocket ?: return false
-        val now = System.currentTimeMillis()
-        val payload = buildJsonObject {
-            put("type", "ping")
-            put("ts", now)
-        }.toString()
-        val ok = ws.send(payload)
-        if (ok && pendingPingSentAtMs == 0L) {
-            pendingPingSentAtMs = now
-        }
-        return ok
-    }
+    fun sendPing(): Boolean = wsMachine.sendPing()
 
     fun sendPromptWs(
         runId: String,
@@ -326,7 +294,6 @@ class BridgeClient {
         sandbox: Boolean,
         attachments: List<UploadedAttachment> = emptyList(),
     ): Boolean {
-        val ws = activeWebSocket ?: return false
         val payload = buildJsonObject {
             put("type", "send_prompt")
             put("runId", runId)
@@ -350,17 +317,23 @@ class BridgeClient {
                 }
             }
         }.toString()
-        return ws.send(payload)
+        return wsMachine.send(payload)
     }
 
     fun abortRunWs(runId: String): Boolean {
-        val ws = activeWebSocket ?: return false
         val payload = buildJsonObject {
             put("type", "abort")
             put("runId", runId)
         }.toString()
-        return ws.send(payload)
+        return wsMachine.send(payload)
     }
+
+    suspend fun abortRunHttp(runId: String): Result<Boolean> =
+        sendJsonApi<AbortRunResponse>(
+            "POST",
+            "/api/chat/abort",
+            buildJsonObject { put("runId", runId) },
+        ).map { it.ok }
 
     // ---------- Cancellable OkHttp Execution ----------
 
@@ -803,49 +776,72 @@ class BridgeClient {
             reqBuilder.header("Range", rangeHeader)
         }
 
-        try {
-            val result = downloadHttpClient.newCall(reqBuilder.build()).awaitResponse().use { res ->
-                if (!res.isSuccessful) {
-                    val raw = res.body?.string().orEmpty()
-                    throw IOException(extractErrorMessage(res.code, raw))
-                }
-                val body = res.body ?: throw IOException("Empty response body")
-                val totalBytes = body.contentLength().coerceAtLeast(0L)
-                val contentType = res.header("Content-Type")
-                    ?.substringBefore(';')
-                    ?.trim()
-                    ?.ifBlank { "application/octet-stream" }
-                    ?: "application/octet-stream"
-
-                val buffer = ByteArray(16 * 1024)
-                var downloaded = 0L
-                var lastProgressAt = 0L
-                body.byteStream().use { input ->
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read <= 0) break
-                        outputStream.write(buffer, 0, read)
-                        downloaded += read
-                        val now = System.currentTimeMillis()
-                        if (onProgress != null && (now - lastProgressAt >= 80L || downloaded == totalBytes)) {
-                            lastProgressAt = now
-                            onProgress(downloaded, totalBytes)
-                        }
+        val call = downloadHttpClient.newCall(reqBuilder.build())
+        var transferCompleted = false
+        coroutineScope {
+            val cancelWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    awaitCancellation()
+                } finally {
+                    if (!transferCompleted) {
+                        runCatching { call.cancel() }
                     }
                 }
-                outputStream.flush()
-                onProgress?.invoke(downloaded, if (totalBytes > 0L) totalBytes else downloaded)
-                StreamDownloadResult(
-                    bytesWritten = downloaded,
-                    totalBytes = if (totalBytes > 0L) totalBytes else downloaded,
-                    mimeType = contentType,
-                )
             }
-            Result.success(result)
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            Result.failure(t)
+            try {
+                val result = call.awaitResponse().use { res ->
+                    if (!res.isSuccessful) {
+                        val raw = res.body?.string().orEmpty()
+                        throw IOException(extractErrorMessage(res.code, raw))
+                    }
+                    val body = res.body ?: throw IOException("Empty response body")
+                    val totalBytes = body.contentLength().coerceAtLeast(0L)
+                    val contentType = res.header("Content-Type")
+                        ?.substringBefore(';')
+                        ?.trim()
+                        ?.ifBlank { "application/octet-stream" }
+                        ?: "application/octet-stream"
+
+                    val buffer = ByteArray(16 * 1024)
+                    var downloaded = 0L
+                    var lastProgressAt = 0L
+                    val jobContext = currentCoroutineContext()
+                    body.byteStream().use { input ->
+                        while (true) {
+                            jobContext.ensureActive()
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            jobContext.ensureActive()
+                            outputStream.write(buffer, 0, read)
+                            downloaded += read
+                            val now = System.currentTimeMillis()
+                            if (onProgress != null && (now - lastProgressAt >= 80L || downloaded == totalBytes)) {
+                                lastProgressAt = now
+                                onProgress(downloaded, totalBytes)
+                            }
+                        }
+                    }
+                    jobContext.ensureActive()
+                    outputStream.flush()
+                    onProgress?.invoke(downloaded, if (totalBytes > 0L) totalBytes else downloaded)
+                    StreamDownloadResult(
+                        bytesWritten = downloaded,
+                        totalBytes = if (totalBytes > 0L) totalBytes else downloaded,
+                        mimeType = contentType,
+                    )
+                }
+                transferCompleted = true
+                Result.success(result)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (!currentCoroutineContext().isActive) {
+                    throw CancellationException("Download cancelled", t)
+                }
+                Result.failure(t)
+            } finally {
+                cancelWatcher.cancel()
+            }
         }
     }
 

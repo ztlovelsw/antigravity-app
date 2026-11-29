@@ -18,18 +18,23 @@ import com.antigravity.remote.ui.components.selectPrimaryQuotaBucket
 import com.antigravity.remote.ui.components.shortWorkspaceName
 import com.antigravity.remote.ui.theme.ThemeMode
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.coroutineContext
 import kotlin.random.Random
 
 enum class MainTab { CHAT, SESSIONS, WORKSPACE, SETTINGS }
@@ -59,10 +64,14 @@ data class MainUiState(
     val currentConversationTitle: String = "新对话",
     val messages: List<ChatMessageItem> = emptyList(),
     val isLoadingMessages: Boolean = false,
+    val hasMoreMessages: Boolean = false,
+    val nextBeforeStep: Int? = null,
+    val isLoadingOlderMessages: Boolean = false,
     val activeRunId: String? = null,
     val activeRunStartedAtMs: Long? = null,
     val activeRunPhase: String = "",
     val activeRunLastTool: String? = null,
+    val abortingRunIds: Set<String> = emptySet(),
     val activeRuns: List<ActiveRunInfo> = emptyList(),
     val composerText: String = "",
     val pendingAttachments: List<PendingAttachment> = emptyList(),
@@ -128,6 +137,9 @@ data class MainUiState(
      */
     val shouldUseSystemIsland: Boolean
         get() = prefs.dynamicIslandEnabled && islandDiagnostics.isSystemIslandReady
+
+    val visibleChatRunId: String?
+        get() = activeRunId
 }
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -148,7 +160,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var fileSearchJob: Job? = null
     private var workspaceFilesJob: Job? = null
     private var filePreviewJob: Job? = null
-    private val fileDownloadJobs = mutableMapOf<String, Job>()
+    private val fileDownloadJobs = ConcurrentHashMap<String, Job>()
+    private val downloadStateCoordinator = FileDownloadStateCoordinator()
+    private val pendingAbortAcks = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+    private val pendingAbortJobs = ConcurrentHashMap<String, Job>()
     private var appUpdateCheckJob: Job? = null
     private var appUpdateDownloadJob: Job? = null
     private var idleRecheckJob: Job? = null
@@ -157,7 +172,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var previousWsState: WsConnectionState = WsConnectionState.DISCONNECTED
     private var lastTaskCompletionNoticeAtMs: Long = 0L
     private var trackedHostIdForRunDiff: String? = null
+    private var transcriptViewGeneration: Long = 0L
+    private var conversationNavigationGeneration: Long = 0L
+    private var sendAckGeneration: Long = 0L
+    private val runAcknowledgedAtGen = ConcurrentHashMap<String, Long>()
     private val handledTerminalRunIds = LinkedHashMap<String, Long>()
+    private val handledAbortNoticeRunIds = LinkedHashMap<String, Long>()
     private val recentlyCompletedConvAtMs = mutableMapOf<String, Long>()
 
     // Delta batching buffers & per-run sequence tracking for backpressure catch-up
@@ -243,8 +263,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         viewModelScope.launch {
-            client.events.collect { ev ->
-                handleStreamEvent(ev)
+            client.events.collect { envelope ->
+                if (!client.isCurrentConnectionGeneration(envelope.generation)) return@collect
+                handleStreamEvent(envelope.event)
             }
         }
 
@@ -394,7 +415,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
 
-                    WsConnectionState.CONNECTING -> Unit
+                    WsConnectionState.CONNECTING -> {
+                        if (client.isHandshakeTimedOut()) {
+                            client.failStuckHandshake()
+                        }
+                    }
                 }
             }
         }
@@ -456,6 +481,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (System.currentTimeMillis() - startedAt < 8_000L) return
         if (remoteRuns.any { it.runId == localRunId }) return
         if (syncJob?.isActive == true) return
+        if (localRunId in st.abortingRunIds) {
+            if (pendingAbortJobs[localRunId]?.isActive == true) return
+            viewModelScope.launch {
+                val statusRes = client.fetchRunStatus(localRunId).getOrNull()
+                when (resolveAbortReconciliation(statusRes)) {
+                    AuthoritativeAbortResolution.CONFIRMED_ABORTED -> {
+                        completeRunAsAborted(localRunId, statusRes?.conversationId ?: st.currentConversationId, remoteRuns)
+                    }
+                    AuthoritativeAbortResolution.ALREADY_FINISHED -> {
+                        syncAllData(syncCurrentChat = true, showNotice = false)
+                    }
+                    AuthoritativeAbortResolution.STILL_RUNNING -> Unit
+                    AuthoritativeAbortResolution.SYNC_FAILED -> {
+                        _uiState.update { cur -> cur.copy(abortingRunIds = cur.abortingRunIds - localRunId) }
+                        showIslandNotice(
+                            title = "停止状态同步失败",
+                            subtitle = "未能确认任务是否已中止",
+                            chipText = "同步失败",
+                            tone = IslandNoticeTone.WARNING,
+                        )
+                    }
+                }
+            }
+            return
+        }
 
         val prevTitle = st.currentConversationTitle
         val alreadyHandled = handledTerminalRunIds.containsKey(localRunId)
@@ -1031,6 +1081,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val prevConvs = startSnapshot.conversations
             _uiState.update { it.copy(isSyncingForeground = true) }
 
+            val statusSnapshotAckGen = sendAckGeneration
             val statusSuccess = coroutineScope {
                 val statusDef = async { client.fetchStatus() }
                 val modelsDef = async { client.fetchModels() }
@@ -1096,8 +1147,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 pluginsDef.await().onSuccess { res -> _uiState.update { it.copy(plugins = res.plugins) } }
                 skillsDef.await().onSuccess { res -> _uiState.update { it.copy(skills = res.skills) } }
 
-                if (syncCurrentChat) {
-                    reconcileCurrentConversationAndActiveRuns(activeRuns, convsRes.getOrNull()?.conversations)
+                val syncSuppression = if (syncCurrentChat) {
+                    reconcileCurrentConversationAndActiveRuns(
+                        remoteActiveRuns = activeRuns,
+                        latestConversations = convsRes.getOrNull()?.conversations,
+                        statusSnapshotAckGen = statusSnapshotAckGen,
+                    )
+                } else {
+                    emptySet<String>() to emptySet<String>()
                 }
                 if (statusRes.isSuccess) {
                     detectAndNotifyCompletedRemoteTasks(
@@ -1106,6 +1163,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         nextRuns = activeRuns,
                         prevConvs = prevConvs,
                         nextConvs = _uiState.value.conversations,
+                        suppressedRunIds = syncSuppression.first,
+                        suppressedConvIds = syncSuppression.second,
                     )
                 }
                 scheduleIdleRecheckIfNeeded(_uiState.value.conversations, activeRuns)
@@ -1157,15 +1216,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun reconcileCurrentConversationAndActiveRuns(
         remoteActiveRuns: List<ActiveRunInfo>,
         latestConversations: List<ConversationSummary>?,
-    ) {
+        statusSnapshotAckGen: Long = Long.MAX_VALUE,
+    ): Pair<Set<String>, Set<String>> {
+        val syncFailedAbortRunIds = mutableSetOf<String>()
+        val syncFailedAbortConvIds = mutableSetOf<String>()
         val snapshot = _uiState.value
-        val localRunId = snapshot.activeRunId
-        var convId = snapshot.currentConversationId
+        val expectedViewGenBeforeLookup = transcriptViewGeneration
+        val localRunId = snapshot.visibleChatRunId
+        val initialConvId = snapshot.currentConversationId
+        var convId = initialConvId
 
-        // 1. Check if a local run is still alive on PC Bridge
+        // 1. Check if the visible chat's run is still alive on PC Bridge AND actually belongs to convId
         val matchedLocalRun = localRunId?.let { id -> remoteActiveRuns.firstOrNull { it.runId == id } }
-        if (matchedLocalRun != null) {
-            if (!matchedLocalRun.conversationId.isNullOrBlank()) {
+        val localRunOwnsVisibleConv = matchedLocalRun != null &&
+            (convId == null || matchedLocalRun.conversationId == null || convId == matchedLocalRun.conversationId)
+
+        if (matchedLocalRun != null && localRunOwnsVisibleConv) {
+            if (convId == null && !matchedLocalRun.conversationId.isNullOrBlank()) {
                 convId = matchedLocalRun.conversationId
             }
             _uiState.update { cur ->
@@ -1185,85 +1252,219 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             if (!convId.isNullOrBlank()) {
+                val expectedNavGen = conversationNavigationGeneration
                 client.fetchArtifacts(convId).onSuccess { res ->
-                    _uiState.update { it.copy(artifacts = res.artifacts) }
+                    _uiState.update { cur ->
+                        if (shouldApplyConversationArtifacts(cur.currentConversationId, convId) &&
+                            conversationNavigationGeneration == expectedNavGen
+                        ) {
+                            cur.copy(artifacts = res.artifacts)
+                        } else cur
+                    }
                 }
                 refreshContextUsage(convId, userInitiated = false)
             }
-            return
+            return syncFailedAbortRunIds to syncFailedAbortConvIds
         }
 
-        // 2. If localRunId is no longer running on PC, the run finished/ended while we were away!
-        if (localRunId != null) {
+        // 2. If localRunId disappeared from remoteActiveRuns (or mismatched conversation), reconcile authoritatively
+        if (localRunId != null && matchedLocalRun == null) {
+            if (!shouldTreatMissingRunAsFinished(runAcknowledgedAtGen[localRunId], statusSnapshotAckGen)) {
+                // This run was acknowledged AFTER the status snapshot was initiated; skip stale reconciliation
+                return syncFailedAbortRunIds to syncFailedAbortConvIds
+            }
+            val isAborting = localRunId in snapshot.abortingRunIds
+            val authoritativeStatus = if (isAborting || convId.isNullOrBlank()) {
+                client.fetchRunStatus(localRunId).getOrNull()
+            } else {
+                null
+            }
+            val currentSnapshot = _uiState.value
+            val stillOwnsVisibleChat = shouldApplyReconciledRunOutcome(
+                expectedViewGen = expectedViewGenBeforeLookup,
+                currentViewGen = transcriptViewGeneration,
+                expectedConvId = initialConvId,
+                currentConvId = currentSnapshot.currentConversationId,
+                expectedRunId = localRunId,
+                currentVisibleRunId = currentSnapshot.visibleChatRunId,
+            )
+            if (!stillOwnsVisibleChat) {
+                val resolution = resolveAbortReconciliation(authoritativeStatus)
+                if (resolution == AuthoritativeAbortResolution.CONFIRMED_ABORTED) {
+                    finalizeRunState(
+                        runId = localRunId,
+                        conversationId = authoritativeStatus?.conversationId ?: initialConvId,
+                        streamStatus = "ABORTED",
+                        remoteActiveRuns = remoteActiveRuns,
+                        updateCurrentConvId = false,
+                    )
+                } else if (isAborting && resolution == AuthoritativeAbortResolution.SYNC_FAILED) {
+                    syncFailedAbortRunIds.add(localRunId)
+                    initialConvId?.takeIf { it.isNotBlank() }?.let { syncFailedAbortConvIds.add(it) }
+                    _uiState.update { cur -> cur.copy(abortingRunIds = cur.abortingRunIds - localRunId) }
+                }
+                return syncFailedAbortRunIds to syncFailedAbortConvIds
+            }
+
             if (convId.isNullOrBlank()) {
-                // Brand-new conversation finished while disconnected: match by latest conversation
-                convId = latestConversations?.firstOrNull()?.id
+                convId = authoritativeStatus?.conversationId ?: latestConversations?.firstOrNull()?.id
             }
-            val alreadyHandled = handledTerminalRunIds.containsKey(localRunId)
-            markRunHandled(localRunId, convId)
-            val completedTitle = latestConversations?.firstOrNull { it.id == convId }?.displayTitle
-                ?.takeIf { !isPlaceholderConversationTitle(it) && it != "未命名对话" }
-                ?: snapshot.currentConversationTitle
-            _uiState.update { cur ->
-                val clearedConvs = if (!convId.isNullOrBlank() && remoteActiveRuns.none { it.conversationId == convId }) {
-                    cur.conversations.map { c ->
-                        if (c.id == convId && c.notFullyIdle) c.copy(notFullyIdle = false) else c
+
+            val resolution = resolveAbortReconciliation(authoritativeStatus)
+            if (isAborting) {
+                when (resolution) {
+                    AuthoritativeAbortResolution.CONFIRMED_ABORTED -> {
+                        completeRunAsAborted(localRunId, convId, remoteActiveRuns)
                     }
-                } else cur.conversations
-                cur.copy(
-                    activeRunId = null,
-                    activeRunStartedAtMs = null,
-                    activeRunPhase = "",
-                    activeRunLastTool = null,
-                    currentConversationId = convId ?: cur.currentConversationId,
-                    conversations = clearedConvs,
-                    messages = cur.messages.map { m ->
-                        if (m.id == "stream-$localRunId" && m.isStreaming) {
-                            m.copy(isStreaming = false, status = "DONE")
-                        } else m
-                    },
-                )
-            }
-            if (!alreadyHandled) {
-                notifyTaskCompleted(completedTitle)
+                    AuthoritativeAbortResolution.ALREADY_FINISHED -> {
+                        val alreadyHandled = handledTerminalRunIds.containsKey(localRunId)
+                        finalizeRunState(
+                            runId = localRunId,
+                            conversationId = convId,
+                            streamStatus = if (authoritativeStatus?.status == "error") "ERROR" else "DONE",
+                            remoteActiveRuns = remoteActiveRuns,
+                            updateCurrentConvId = false,
+                        )
+                        if (!alreadyHandled) {
+                            val completedTitle = latestConversations?.firstOrNull { it.id == convId }?.displayTitle
+                                ?.takeIf { !isPlaceholderConversationTitle(it) && it != "未命名对话" }
+                                ?: snapshot.currentConversationTitle
+                            notifyTaskCompleted(completedTitle)
+                        }
+                    }
+                    AuthoritativeAbortResolution.STILL_RUNNING -> Unit
+                    AuthoritativeAbortResolution.SYNC_FAILED -> {
+                        syncFailedAbortRunIds.add(localRunId)
+                        convId?.takeIf { it.isNotBlank() }?.let { syncFailedAbortConvIds.add(it) }
+                        initialConvId?.takeIf { it.isNotBlank() }?.let { syncFailedAbortConvIds.add(it) }
+                        _uiState.update { cur ->
+                            if (!shouldApplyReconciledRunOutcome(
+                                    expectedViewGen = expectedViewGenBeforeLookup,
+                                    currentViewGen = transcriptViewGeneration,
+                                    expectedConvId = initialConvId,
+                                    currentConvId = cur.currentConversationId,
+                                    expectedRunId = localRunId,
+                                    currentVisibleRunId = cur.visibleChatRunId,
+                                )
+                            ) {
+                                return@update cur.copy(abortingRunIds = cur.abortingRunIds - localRunId)
+                            }
+                            cur.copy(
+                                abortingRunIds = cur.abortingRunIds - localRunId,
+                                activeRunId = if (cur.activeRunId == localRunId) null else cur.activeRunId,
+                                activeRunStartedAtMs = if (cur.activeRunId == localRunId) null else cur.activeRunStartedAtMs,
+                                activeRunPhase = if (cur.activeRunId == localRunId) "" else cur.activeRunPhase,
+                                activeRunLastTool = if (cur.activeRunId == localRunId) null else cur.activeRunLastTool,
+                                messages = cur.messages.map { m ->
+                                    if (m.id == "stream-$localRunId" && m.isStreaming) {
+                                        m.copy(isStreaming = false)
+                                    } else m
+                                },
+                            )
+                        }
+                        showIslandNotice(
+                            title = "停止状态同步失败",
+                            subtitle = "未能从电脑端确认任务是否已中止",
+                            chipText = "同步失败",
+                            tone = IslandNoticeTone.WARNING,
+                        )
+                    }
+                }
+            } else if (resolution == AuthoritativeAbortResolution.CONFIRMED_ABORTED) {
+                completeRunAsAborted(localRunId, convId, remoteActiveRuns)
+            } else {
+                val alreadyHandled = handledTerminalRunIds.containsKey(localRunId)
+                markRunHandled(localRunId, convId)
+                val completedTitle = latestConversations?.firstOrNull { it.id == convId }?.displayTitle
+                    ?.takeIf { !isPlaceholderConversationTitle(it) && it != "未命名对话" }
+                    ?: snapshot.currentConversationTitle
+                _uiState.update { cur ->
+                    if (!shouldApplyReconciledRunOutcome(
+                            expectedViewGen = expectedViewGenBeforeLookup,
+                            currentViewGen = transcriptViewGeneration,
+                            expectedConvId = initialConvId,
+                            currentConvId = cur.currentConversationId,
+                            expectedRunId = localRunId,
+                            currentVisibleRunId = cur.visibleChatRunId,
+                        )
+                    ) {
+                        return@update cur
+                    }
+                    val clearedConvs = if (!convId.isNullOrBlank() && remoteActiveRuns.none { it.conversationId == convId }) {
+                        cur.conversations.map { c ->
+                            if (c.id == convId && c.notFullyIdle) c.copy(notFullyIdle = false) else c
+                        }
+                    } else cur.conversations
+                    cur.copy(
+                        activeRunId = null,
+                        activeRunStartedAtMs = null,
+                        activeRunPhase = "",
+                        activeRunLastTool = null,
+                        currentConversationId = convId ?: cur.currentConversationId,
+                        conversations = clearedConvs,
+                        messages = cur.messages.map { m ->
+                            if (m.id == "stream-$localRunId" && m.isStreaming) {
+                                m.copy(isStreaming = false, status = "DONE")
+                            } else m
+                        },
+                    )
+                }
+                if (!alreadyHandled) {
+                    notifyTaskCompleted(completedTitle)
+                }
             }
         }
 
         // 3. Always refresh the persisted messages, artifacts, and context for the open conversation
-        val targetConvId = convId ?: return
-        val remoteRunForConv = remoteActiveRuns.firstOrNull { it.conversationId == targetConvId }
+        val targetConvId = convId ?: return syncFailedAbortRunIds to syncFailedAbortConvIds
+        val expectedViewGen = transcriptViewGeneration
+        val expectedNavGen = conversationNavigationGeneration
+        val remoteRunForConv = bindVisibleChatRun(remoteActiveRuns, targetConvId)
 
         coroutineScope {
-            val msgsDef = async { client.fetchMessages(targetConvId) }
+            val msgsDef = async { client.fetchMessages(targetConvId, limit = INITIAL_MESSAGE_PAGE_LIMIT) }
             val artsDef = async { client.fetchArtifacts(targetConvId) }
             val ctxDef = async { client.fetchConversationContext(targetConvId) }
 
             msgsDef.await().onSuccess { res ->
-                if (_uiState.value.currentConversationId == targetConvId) {
-                    val baseMessages = res.messages
-                    val finalMessages = if (remoteRunForConv != null) {
-                        val streamBubble = ChatMessageItem(
-                            id = "stream-${remoteRunForConv.runId}",
-                            stepIndex = baseMessages.size,
-                            role = "assistant",
-                            type = "AGENT_RESPONSE",
-                            content = remoteRunForConv.accumulatedText.orEmpty(),
-                            thought = remoteRunForConv.accumulatedThought.orEmpty(),
-                            model = remoteRunForConv.model ?: _uiState.value.selectedModel,
-                            status = "ACTIVE",
-                            isStreaming = true,
-                        )
-                        baseMessages + streamBubble
-                    } else {
-                        baseMessages
-                    }
-
+                if (_uiState.value.currentConversationId == targetConvId && transcriptViewGeneration == expectedViewGen) {
                     val matchedSummary = latestConversations?.firstOrNull { it.id == targetConvId }
                     val resolvedTitle = matchedSummary?.displayTitle
                         ?.takeIf { !isPlaceholderConversationTitle(it) && it != "未命名对话" }
                     _uiState.update { cur ->
+                        if (cur.currentConversationId != targetConvId || transcriptViewGeneration != expectedViewGen) {
+                            return@update cur
+                        }
+                        transcriptViewGeneration++
+                        val merged = mergeRefreshedLatestPage(
+                            existingMessages = cur.messages,
+                            existingHasMore = cur.hasMoreMessages,
+                            existingNextBeforeStep = cur.nextBeforeStep,
+                            latestPage = res,
+                        )
+                        val baseMessages = merged.messages
+                        val finalMessages = if (remoteRunForConv != null) {
+                            val streamBubble = ChatMessageItem(
+                                id = "stream-${remoteRunForConv.runId}",
+                                stepIndex = (baseMessages.lastOrNull()?.stepIndex ?: -1) + 1,
+                                role = "assistant",
+                                type = "AGENT_RESPONSE",
+                                content = remoteRunForConv.accumulatedText.orEmpty(),
+                                thought = remoteRunForConv.accumulatedThought.orEmpty(),
+                                model = remoteRunForConv.model ?: cur.selectedModel,
+                                status = "ACTIVE",
+                                isStreaming = true,
+                            )
+                            baseMessages + streamBubble
+                        } else {
+                            baseMessages
+                        }
                         cur.copy(
                             messages = finalMessages,
+                            isLoadingMessages = false,
+                            hasMoreMessages = merged.hasMore,
+                            nextBeforeStep = merged.nextBeforeStep,
+                            isLoadingOlderMessages = false,
                             currentConversationTitle = resolvedTitle ?: cur.currentConversationTitle,
                             activeRunId = remoteRunForConv?.runId,
                             activeRunPhase = remoteRunForConv?.phase.orEmpty(),
@@ -1278,17 +1479,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             artsDef.await().onSuccess { res ->
-                if (_uiState.value.currentConversationId == targetConvId) {
-                    _uiState.update { it.copy(artifacts = res.artifacts) }
+                _uiState.update { cur ->
+                    if (shouldApplyConversationArtifacts(cur.currentConversationId, targetConvId) &&
+                        conversationNavigationGeneration == expectedNavGen
+                    ) {
+                        cur.copy(artifacts = res.artifacts)
+                    } else cur
                 }
             }
 
             ctxDef.await().onSuccess { ctx ->
-                if (_uiState.value.currentConversationId == targetConvId) {
-                    _uiState.update { it.copy(contextUsage = ctx) }
+                _uiState.update { cur ->
+                    if (cur.currentConversationId == targetConvId) {
+                        cur.copy(contextUsage = ctx)
+                    } else cur
                 }
             }
         }
+        return syncFailedAbortRunIds to syncFailedAbortConvIds
     }
 
     private fun inferEffortFromModelId(modelId: String): String? {
@@ -1317,12 +1525,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startNewConversation() {
+        transcriptViewGeneration++
+        conversationNavigationGeneration++
         _uiState.update {
             it.copy(
                 currentConversationId = null,
                 currentConversationTitle = "新对话",
                 messages = emptyList(),
+                isLoadingMessages = false,
+                hasMoreMessages = false,
+                nextBeforeStep = null,
+                isLoadingOlderMessages = false,
+                activeRunId = null,
+                activeRunStartedAtMs = null,
+                activeRunPhase = "",
+                activeRunLastTool = null,
                 artifacts = emptyList(),
+                viewingArtifact = null,
                 contextUsage = null,
                 pendingAttachments = emptyList(),
                 selectedTab = MainTab.CHAT,
@@ -1331,23 +1550,78 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openConversation(conv: ConversationSummary) {
-        _uiState.update {
-            it.copy(
+        val viewGen = ++transcriptViewGeneration
+        val navGen = ++conversationNavigationGeneration
+        _uiState.update { cur ->
+            val boundRun = bindVisibleChatRun(cur.activeRuns, conv.id)
+            cur.copy(
                 currentConversationId = conv.id,
                 currentConversationTitle = conv.displayTitle,
-                selectedWorkspace = conv.workspaces.firstOrNull() ?: it.selectedWorkspace,
+                selectedWorkspace = conv.workspaces.firstOrNull() ?: cur.selectedWorkspace,
                 selectedTab = MainTab.CHAT,
+                messages = emptyList(),
                 isLoadingMessages = true,
+                hasMoreMessages = false,
+                nextBeforeStep = null,
+                isLoadingOlderMessages = false,
+                artifacts = emptyList(),
+                viewingArtifact = null,
                 contextUsage = null,
+                activeRunId = boundRun?.runId,
+                activeRunStartedAtMs = boundRun?.let { r ->
+                    runCatching { java.time.Instant.parse(r.startedAt).toEpochMilli() }
+                        .getOrDefault(System.currentTimeMillis())
+                },
+                activeRunPhase = boundRun?.phase.orEmpty(),
+                activeRunLastTool = boundRun?.lastTool,
             )
         }
         viewModelScope.launch {
-            client.fetchMessages(conv.id).fold(
+            client.fetchMessages(conv.id, limit = INITIAL_MESSAGE_PAGE_LIMIT).fold(
                 onSuccess = { res ->
-                    _uiState.update { it.copy(messages = res.messages, isLoadingMessages = false) }
+                    _uiState.update { cur ->
+                        if (cur.currentConversationId != conv.id || transcriptViewGeneration != viewGen) {
+                            return@update cur
+                        }
+                        val activeForConv = bindVisibleChatRun(cur.activeRuns, conv.id)
+                        val baseMessages = res.messages
+                        val finalMessages = if (activeForConv != null && baseMessages.none { it.id == "stream-${activeForConv.runId}" }) {
+                            val streamBubble = ChatMessageItem(
+                                id = "stream-${activeForConv.runId}",
+                                stepIndex = (baseMessages.lastOrNull()?.stepIndex ?: -1) + 1,
+                                role = "assistant",
+                                type = "AGENT_RESPONSE",
+                                content = activeForConv.accumulatedText.orEmpty(),
+                                thought = activeForConv.accumulatedThought.orEmpty(),
+                                model = activeForConv.model ?: cur.selectedModel,
+                                status = "ACTIVE",
+                                isStreaming = true,
+                            )
+                            baseMessages + streamBubble
+                        } else {
+                            baseMessages
+                        }
+                        cur.copy(
+                            messages = finalMessages,
+                            hasMoreMessages = res.hasMore,
+                            nextBeforeStep = res.nextBeforeStep,
+                            isLoadingMessages = false,
+                            activeRunId = activeForConv?.runId,
+                            activeRunPhase = activeForConv?.phase.orEmpty(),
+                            activeRunLastTool = activeForConv?.lastTool,
+                            activeRunStartedAtMs = activeForConv?.let { r ->
+                                runCatching { java.time.Instant.parse(r.startedAt).toEpochMilli() }
+                                    .getOrDefault(System.currentTimeMillis())
+                            },
+                        )
+                    }
                 },
                 onFailure = { err ->
-                    _uiState.update { it.copy(isLoadingMessages = false) }
+                    _uiState.update { cur ->
+                        if (cur.currentConversationId == conv.id && transcriptViewGeneration == viewGen) {
+                            cur.copy(isLoadingMessages = false)
+                        } else cur
+                    }
                     showIslandNotice(
                         title = "读取历史记录失败",
                         subtitle = err.message.orEmpty(),
@@ -1357,9 +1631,65 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 },
             )
             client.fetchArtifacts(conv.id).onSuccess { res ->
-                _uiState.update { it.copy(artifacts = res.artifacts) }
+                _uiState.update { cur ->
+                    if (shouldApplyConversationArtifacts(cur.currentConversationId, conv.id) &&
+                        conversationNavigationGeneration == navGen
+                    ) {
+                        cur.copy(artifacts = res.artifacts)
+                    } else cur
+                }
             }
             refreshContextUsage(conv.id, userInitiated = false)
+        }
+    }
+
+    fun loadOlderMessages() {
+        val st = _uiState.value
+        val convId = st.currentConversationId ?: return
+        val beforeStep = st.nextBeforeStep ?: return
+        if (!st.hasMoreMessages || st.isLoadingOlderMessages) return
+        val expectedViewGen = transcriptViewGeneration
+
+        _uiState.update { it.copy(isLoadingOlderMessages = true) }
+        viewModelScope.launch {
+            client.fetchMessages(convId, limit = INITIAL_MESSAGE_PAGE_LIMIT, beforeStep = beforeStep).fold(
+                onSuccess = { res ->
+                    _uiState.update { cur ->
+                        if (!shouldAcceptOlderPageResponse(
+                                currentConvId = cur.currentConversationId,
+                                expectedConvId = convId,
+                                currentViewGen = transcriptViewGeneration,
+                                expectedViewGen = expectedViewGen,
+                                currentBeforeStep = cur.nextBeforeStep,
+                                expectedBeforeStep = beforeStep,
+                            )
+                        ) {
+                            return@update if (cur.currentConversationId == convId && transcriptViewGeneration == expectedViewGen) {
+                                cur.copy(isLoadingOlderMessages = false)
+                            } else cur
+                        }
+                        cur.copy(
+                            messages = mergeOlderMessages(res.messages, cur.messages),
+                            hasMoreMessages = res.hasMore,
+                            nextBeforeStep = res.nextBeforeStep,
+                            isLoadingOlderMessages = false,
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update { cur ->
+                        if (cur.currentConversationId == convId && transcriptViewGeneration == expectedViewGen) {
+                            cur.copy(isLoadingOlderMessages = false)
+                        } else cur
+                    }
+                    showIslandNotice(
+                        title = "加载历史消息失败",
+                        subtitle = err.message.orEmpty(),
+                        chipText = "加载失败",
+                        tone = IslandNoticeTone.WARNING,
+                    )
+                },
+            )
         }
     }
 
@@ -1625,6 +1955,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         pendingSendAck = null
         ackWatchdogJob?.cancel()
         ackWatchdogJob = null
+        transcriptViewGeneration++
+        runAcknowledgedAtGen[pending.runId] = ++sendAckGeneration
         pending.conversationId?.takeIf { it.isNotBlank() }?.let {
             recentlyCompletedConvAtMs.remove(it)
         }
@@ -1652,22 +1984,69 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun abortRunById(runId: String) {
-        client.abortRunWs(runId)
+        if (runId.isBlank() || pendingAbortJobs[runId]?.isActive == true) return
         val targetConvId = _uiState.value.activeRuns.firstOrNull { it.runId == runId }?.conversationId
             ?: if (_uiState.value.activeRunId == runId) _uiState.value.currentConversationId else null
-        finalizeRunState(
-            runId = runId,
-            conversationId = targetConvId,
-            streamStatus = "ABORTED",
-        )
-        showIslandNotice(
-            title = "已停止当前任务",
-            subtitle = "生成已中止",
-            chipText = "已停止",
-            tone = IslandNoticeTone.WARNING,
-            pushToSystemIsland = true,
-        )
-        refreshActiveRuns()
+        val prevPhase = if (_uiState.value.activeRunId == runId) _uiState.value.activeRunPhase else ""
+
+        _uiState.update { cur ->
+            cur.copy(
+                abortingRunIds = cur.abortingRunIds + runId,
+                activeRunPhase = if (cur.activeRunId == runId) "aborting" else cur.activeRunPhase,
+            )
+        }
+
+        val job = viewModelScope.launch {
+            val ackDeferred = CompletableDeferred<Boolean>()
+            try {
+                val outcome = confirmRunAbort(
+                    runId = runId,
+                    ackTimeoutMs = 2_500L,
+                    prepareAbortAck = { id -> pendingAbortAcks[id] = ackDeferred },
+                    sendAbortWs = { id -> client.abortRunWs(id) },
+                    awaitAbortAck = { _, timeoutMs ->
+                        withTimeoutOrNull(timeoutMs) { ackDeferred.await() }
+                    },
+                    sendAbortHttp = { id -> client.abortRunHttp(id) },
+                    fetchRunStatus = { id -> client.fetchRunStatus(id) },
+                )
+
+                when (outcome) {
+                    is AbortOutcome.ConfirmedAborted -> {
+                        completeRunAsAborted(
+                            runId = runId,
+                            conversationId = targetConvId,
+                        )
+                        refreshActiveRuns()
+                    }
+                    is AbortOutcome.AlreadyFinished -> {
+                        if (outcome.status == "aborted") {
+                            completeRunAsAborted(runId = runId, conversationId = targetConvId)
+                        }
+                        refreshActiveRuns()
+                    }
+                    is AbortOutcome.Failed -> {
+                        _uiState.update { cur ->
+                            cur.copy(
+                                activeRunPhase = if (cur.activeRunId == runId && cur.activeRunPhase == "aborting") prevPhase else cur.activeRunPhase,
+                            )
+                        }
+                        showIslandNotice(
+                            title = "停止任务失败",
+                            subtitle = outcome.reason,
+                            chipText = "停止失败",
+                            tone = IslandNoticeTone.ERROR,
+                        )
+                        refreshActiveRuns()
+                    }
+                }
+            } finally {
+                pendingAbortAcks.remove(runId, ackDeferred)
+                pendingAbortJobs.remove(runId)
+                _uiState.update { cur -> cur.copy(abortingRunIds = cur.abortingRunIds - runId) }
+            }
+        }
+        pendingAbortJobs[runId] = job
     }
 
     fun refreshActiveRuns() {
@@ -1815,6 +2194,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun markAbortNoticeShown(runId: String): Boolean {
+        if (runId.isBlank()) return false
+        if (handledAbortNoticeRunIds.containsKey(runId)) return false
+        handledAbortNoticeRunIds[runId] = System.currentTimeMillis()
+        if (handledAbortNoticeRunIds.size > 64) {
+            val oldestKey = handledAbortNoticeRunIds.entries.firstOrNull()?.key
+            if (oldestKey != null) handledAbortNoticeRunIds.remove(oldestKey)
+        }
+        return true
+    }
+
+    private fun completeRunAsAborted(
+        runId: String,
+        conversationId: String?,
+        remoteActiveRuns: List<ActiveRunInfo>? = null,
+    ) {
+        if (runId.isNotBlank()) {
+            pendingAbortAcks.remove(runId)?.complete(true)
+        }
+        finalizeRunState(
+            runId = runId,
+            conversationId = conversationId,
+            streamStatus = "ABORTED",
+            remoteActiveRuns = remoteActiveRuns,
+        )
+        if (markAbortNoticeShown(runId)) {
+            showIslandNotice(
+                title = "已停止当前任务",
+                subtitle = "生成已中止",
+                chipText = "已停止",
+                tone = IslandNoticeTone.WARNING,
+                pushToSystemIsland = true,
+            )
+        }
+    }
+
     private fun notifyTaskCompleted(taskTitle: String?) {
         if (!_uiState.value.prefs.dynamicIslandEnabled) return
         val cleanTitle = taskTitle?.trim()?.takeIf { it.isNotBlank() } ?: "Antigravity 对话任务"
@@ -1835,33 +2250,92 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         nextRuns: List<ActiveRunInfo>,
         prevConvs: List<ConversationSummary>,
         nextConvs: List<ConversationSummary>,
+        suppressedRunIds: Set<String> = emptySet(),
+        suppressedConvIds: Set<String> = emptySet(),
     ) {
         if (hostId == null || hostId != trackedHostIdForRunDiff) {
             trackedHostIdForRunDiff = hostId
             return
         }
-        val nextRunIds = nextRuns.mapTo(mutableSetOf()) { it.runId }
         val nextActiveConvIds = nextRuns.mapNotNullTo(mutableSetOf()) { it.conversationId }
         val now = System.currentTimeMillis()
         recentlyCompletedConvAtMs.entries.removeIf { now - it.value > 15_000L }
 
+        val abortingRunIds = _uiState.value.abortingRunIds
+        val diff = classifyDisappearedActiveRuns(
+            prevRuns = prevRuns,
+            nextRuns = nextRuns,
+            handledTerminalRunIds = handledTerminalRunIds.keys,
+            abortingRunIds = abortingRunIds,
+            suppressedRunIds = suppressedRunIds,
+        )
+
         var notifiedTitle: String? = null
-        for (oldRun in prevRuns) {
-            if (oldRun.runId !in nextRunIds && !handledTerminalRunIds.containsKey(oldRun.runId)) {
-                markRunHandled(oldRun.runId, oldRun.conversationId)
-                if (notifiedTitle == null) {
-                    notifiedTitle = oldRun.title.ifBlank {
-                        nextConvs.firstOrNull { it.id == oldRun.conversationId }?.displayTitle
-                            ?: prevConvs.firstOrNull { it.id == oldRun.conversationId }?.displayTitle
-                            ?: "电脑端任务"
+        for (oldRun in diff.completedRunsToNotify) {
+            markRunHandled(oldRun.runId, oldRun.conversationId)
+            if (notifiedTitle == null) {
+                notifiedTitle = oldRun.title.ifBlank {
+                    nextConvs.firstOrNull { it.id == oldRun.conversationId }?.displayTitle
+                        ?: prevConvs.firstOrNull { it.id == oldRun.conversationId }?.displayTitle
+                        ?: "电脑端任务"
+                }
+            }
+        }
+
+        if (diff.abortingRunsToReconcile.isNotEmpty()) {
+            for (abortRun in diff.abortingRunsToReconcile) {
+                if (pendingAbortJobs[abortRun.runId]?.isActive == true) continue
+                viewModelScope.launch {
+                    val statusRes = client.fetchRunStatus(abortRun.runId).getOrNull()
+                    when (resolveAbortReconciliation(statusRes)) {
+                        AuthoritativeAbortResolution.CONFIRMED_ABORTED -> {
+                            completeRunAsAborted(
+                                runId = abortRun.runId,
+                                conversationId = statusRes?.conversationId ?: abortRun.conversationId,
+                                remoteActiveRuns = nextRuns,
+                            )
+                        }
+                        AuthoritativeAbortResolution.ALREADY_FINISHED -> {
+                            val alreadyHandled = handledTerminalRunIds.containsKey(abortRun.runId)
+                            finalizeRunState(
+                                runId = abortRun.runId,
+                                conversationId = statusRes?.conversationId ?: abortRun.conversationId,
+                                streamStatus = if (statusRes?.status == "error") "ERROR" else "DONE",
+                                remoteActiveRuns = nextRuns,
+                            )
+                            if (!alreadyHandled) {
+                                val title = abortRun.title.ifBlank {
+                                    nextConvs.firstOrNull { it.id == abortRun.conversationId }?.displayTitle
+                                        ?: prevConvs.firstOrNull { it.id == abortRun.conversationId }?.displayTitle
+                                        ?: "电脑端任务"
+                                }
+                                notifyTaskCompleted(title)
+                            }
+                        }
+                        AuthoritativeAbortResolution.STILL_RUNNING -> Unit
+                        AuthoritativeAbortResolution.SYNC_FAILED -> {
+                            _uiState.update { cur -> cur.copy(abortingRunIds = cur.abortingRunIds - abortRun.runId) }
+                            showIslandNotice(
+                                title = "停止状态同步失败",
+                                subtitle = "未能确认任务是否已中止",
+                                chipText = "同步失败",
+                                tone = IslandNoticeTone.WARNING,
+                            )
+                        }
                     }
                 }
             }
         }
 
+        val abortingConvIds = prevRuns
+            .filter { it.runId in abortingRunIds || it.runId in suppressedRunIds }
+            .mapNotNullTo(mutableSetOf()) { it.conversationId }
+        abortingConvIds.addAll(suppressedConvIds)
+
         if (notifiedTitle == null && prevConvs.isNotEmpty() && nextConvs.isNotEmpty()) {
             val nextConvById = nextConvs.associateBy { it.id }
             for (oldConv in prevConvs) {
+                if (oldConv.id in abortingConvIds) continue
                 val wasRunning = oldConv.notFullyIdle &&
                     !oldConv.status.equals("CASCADE_RUN_STATUS_IDLE", ignoreCase = true)
                 if (!wasRunning) continue
@@ -1931,7 +2405,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         remoteActiveRuns: List<ActiveRunInfo>? = null,
         updateCurrentConvId: Boolean = false,
     ) {
-        val convId = conversationId ?: _uiState.value.currentConversationId
+        val convId = if (updateCurrentConvId) {
+            conversationId ?: _uiState.value.currentConversationId
+        } else {
+            conversationId
+        }
         markRunHandled(runId, convId)
         _uiState.update { cur ->
             val isLocal = cur.activeRunId == runId
@@ -1942,7 +2420,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 activeRunStartedAtMs = if (isLocal) null else cur.activeRunStartedAtMs,
                 activeRunPhase = if (isLocal) "" else cur.activeRunPhase,
                 activeRunLastTool = if (isLocal) null else cur.activeRunLastTool,
-                currentConversationId = if (updateCurrentConvId) convId else cur.currentConversationId,
+                abortingRunIds = cur.abortingRunIds - runId,
+                currentConversationId = if (updateCurrentConvId && !convId.isNullOrBlank()) convId else cur.currentConversationId,
                 activeRuns = nextRuns,
                 conversations = if (clearConvIdle) {
                     cur.conversations.map { c ->
@@ -2064,6 +2543,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             }
+            "abort_ack" -> {
+                if (ev.runId.isNotBlank()) {
+                    pendingAbortAcks.remove(ev.runId)?.complete(ev.accepted == true)
+                }
+            }
             "connected" -> {
                 ev.activeRuns?.let { remoteRuns ->
                     val now = System.currentTimeMillis()
@@ -2072,8 +2556,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val localStillAlive = localRunId == null ||
                         remoteRuns.any { it.runId == localRunId } ||
                         (now - (snapshot.activeRunStartedAtMs ?: now) < 5_000L)
+                    val isAbortingDisappeared = localRunId != null && !localStillAlive && localRunId in snapshot.abortingRunIds
                     var completedTitle: String? = null
-                    if (localRunId != null && !localStillAlive && !handledTerminalRunIds.containsKey(localRunId)) {
+                    if (localRunId != null && !localStillAlive && !isAbortingDisappeared && !handledTerminalRunIds.containsKey(localRunId)) {
                         markRunHandled(localRunId, snapshot.currentConversationId)
                         completedTitle = snapshot.currentConversationTitle
                     }
@@ -2085,14 +2570,56 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             activeRunStartedAtMs = if (localStillAlive) cur.activeRunStartedAtMs else null,
                             activeRunPhase = if (localStillAlive) cur.activeRunPhase else "",
                             activeRunLastTool = if (localStillAlive) cur.activeRunLastTool else null,
-                            messages = if (localStillAlive || clearedStreamId == null) cur.messages else cur.messages.map { m ->
+                            messages = if (localStillAlive || isAbortingDisappeared || clearedStreamId == null) cur.messages else cur.messages.map { m ->
                                 if (m.id == clearedStreamId && m.isStreaming) {
                                     m.copy(isStreaming = false, status = "DONE")
                                 } else m
                             },
                         )
                     }
-                    if (completedTitle != null) {
+                    val abortingRunId = if (isAbortingDisappeared) localRunId else null
+                    if (abortingRunId != null) {
+                        val expectedConvId = snapshot.currentConversationId
+                        viewModelScope.launch {
+                            val statusRes = client.fetchRunStatus(abortingRunId).getOrNull()
+                            when (resolveAbortReconciliation(statusRes)) {
+                                AuthoritativeAbortResolution.CONFIRMED_ABORTED -> {
+                                    completeRunAsAborted(
+                                        runId = abortingRunId,
+                                        conversationId = statusRes?.conversationId ?: expectedConvId,
+                                        remoteActiveRuns = remoteRuns,
+                                    )
+                                }
+                                AuthoritativeAbortResolution.ALREADY_FINISHED -> {
+                                    finalizeRunState(
+                                        runId = abortingRunId,
+                                        conversationId = statusRes?.conversationId ?: expectedConvId,
+                                        streamStatus = if (statusRes?.status == "error") "ERROR" else "DONE",
+                                        remoteActiveRuns = remoteRuns,
+                                    )
+                                }
+                                AuthoritativeAbortResolution.STILL_RUNNING -> Unit
+                                AuthoritativeAbortResolution.SYNC_FAILED -> {
+                                    _uiState.update { cur ->
+                                        cur.copy(
+                                            abortingRunIds = cur.abortingRunIds - abortingRunId,
+                                            messages = cur.messages.map { m ->
+                                                if (m.id == "stream-$abortingRunId" && m.isStreaming) {
+                                                    m.copy(isStreaming = false)
+                                                } else m
+                                            },
+                                        )
+                                    }
+                                    showIslandNotice(
+                                        title = "停止状态同步失败",
+                                        subtitle = "重连后未能确认任务是否已中止",
+                                        chipText = "同步失败",
+                                        tone = IslandNoticeTone.WARNING,
+                                    )
+                                }
+                            }
+                        }
+                    } else if (completedTitle != null) {
                         notifyTaskCompleted(completedTitle)
                     }
                 }
@@ -2102,8 +2629,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     recentlyCompletedConvAtMs.remove(it)
                 }
                 _uiState.update { cur ->
+                    val shouldRetarget = shouldRetargetOpenConversation(
+                        activeRunId = cur.activeRunId,
+                        currentConvId = cur.currentConversationId,
+                        messages = cur.messages,
+                        eventRunId = ev.runId,
+                        eventConvId = ev.conversationId,
+                    )
                     cur.copy(
-                        currentConversationId = ev.conversationId ?: cur.currentConversationId,
+                        currentConversationId = if (shouldRetarget) ev.conversationId else cur.currentConversationId,
                         activeRunPhase = if (cur.activeRunId == ev.runId) "thinking" else cur.activeRunPhase,
                     )
                 }
@@ -2135,6 +2669,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     status = ev.state ?: "ACTIVE",
                 )
                 _uiState.update { cur ->
+                    if (!shouldApplyToolStepToVisibleChat(
+                            activeRunId = cur.activeRunId,
+                            currentConvId = cur.currentConversationId,
+                            messages = cur.messages,
+                            eventRunId = ev.runId,
+                            eventConvId = ev.conversationId,
+                        )
+                    ) {
+                        return@update cur
+                    }
                     val existingIdx = cur.messages.indexOfFirst { it.id == toolId }
                     val updated = if (existingIdx >= 0) {
                         cur.messages.toMutableList().apply { this[existingIdx] = toolMsg }
@@ -2162,8 +2706,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 flushBufferedDeltasNow()
                 lastSeqByRun.remove(ev.runId)
                 val before = _uiState.value
-                val convId = ev.conversationId ?: before.currentConversationId
+                val ownsOpenChat = shouldRetargetOpenConversation(
+                    activeRunId = before.activeRunId,
+                    currentConvId = before.currentConversationId,
+                    messages = before.messages,
+                    eventRunId = ev.runId,
+                    eventConvId = ev.conversationId,
+                )
                 val isLocal = before.activeRunId == ev.runId
+                val convId = ev.conversationId ?: if (isLocal) before.currentConversationId else null
                 val matchedRunTitle = before.activeRuns.firstOrNull { it.runId == ev.runId }?.title?.takeIf { it.isNotBlank() }
                 val completedTitle = when {
                     isLocal -> before.currentConversationTitle.ifBlank { "当前对话" }
@@ -2180,7 +2731,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     fallbackContent = ev.text.orEmpty(),
                     tokens = ev.usage?.let { TokenUsage(it.inputTokens, it.outputTokens, it.cacheReadTokens) },
                     remoteActiveRuns = ev.activeRuns,
-                    updateCurrentConvId = true,
+                    updateCurrentConvId = ownsOpenChat,
                 )
                 if (!alreadyHandled) {
                     notifyTaskCompleted(completedTitle)
@@ -2191,10 +2742,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 refreshQuota(userInitiated = false, forceRefresh = true)
                 if (!convId.isNullOrBlank()) {
                     viewModelScope.launch {
-                        client.fetchArtifacts(convId).onSuccess { res ->
-                            _uiState.update { it.copy(artifacts = res.artifacts) }
+                        if (shouldApplyConversationArtifacts(_uiState.value.currentConversationId, convId)) {
+                            client.fetchArtifacts(convId).onSuccess { res ->
+                                _uiState.update { cur ->
+                                    if (shouldApplyConversationArtifacts(cur.currentConversationId, convId)) {
+                                        cur.copy(artifacts = res.artifacts)
+                                    } else cur
+                                }
+                            }
+                            refreshContextUsage(convId, userInitiated = false)
                         }
-                        refreshContextUsage(convId, userInitiated = false)
                         // Allow PC conversation_summaries.db a brief window to flush IDLE before reading
                         delay(650L)
                         refreshConversations()
@@ -2233,11 +2790,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             "aborted" -> {
                 flushBufferedDeltasNow()
                 lastSeqByRun.remove(ev.runId)
-                val convId = ev.conversationId ?: _uiState.value.currentConversationId
-                finalizeRunState(
+                val convId = ev.conversationId ?: if (_uiState.value.activeRunId == ev.runId) _uiState.value.currentConversationId else null
+                completeRunAsAborted(
                     runId = ev.runId,
                     conversationId = convId,
-                    streamStatus = "ABORTED",
                     remoteActiveRuns = ev.activeRuns,
                 )
                 if (ev.activeRuns == null) {
@@ -2255,9 +2811,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openArtifact(artifact: ArtifactItem) {
         val convId = _uiState.value.currentConversationId ?: return
+        val expectedNavGen = conversationNavigationGeneration
         viewModelScope.launch {
             client.fetchArtifactContent(convId, artifact.relativePath).fold(
-                onSuccess = { res -> _uiState.update { it.copy(viewingArtifact = res) } },
+                onSuccess = { res ->
+                    _uiState.update { cur ->
+                        if (shouldApplyConversationArtifacts(cur.currentConversationId, convId) &&
+                            conversationNavigationGeneration == expectedNavGen
+                        ) {
+                            cur.copy(viewingArtifact = res)
+                        } else cur
+                    }
+                },
                 onFailure = {
                     showIslandNotice(
                         title = "无法读取 Artifact",
@@ -2881,6 +3446,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        val downloadToken = UUID.randomUUID().toString()
         val initialItem = FileDownloadItem(
             id = key,
             workspace = ws,
@@ -2892,9 +3458,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             status = FileDownloadStatus.DOWNLOADING,
         )
         _uiState.update { cur ->
+            val (nextDownloads, banner) = downloadStateCoordinator.beginDownload(
+                currentDownloads = cur.fileDownloads,
+                item = initialItem,
+                token = downloadToken,
+            )
             cur.copy(
-                fileDownloads = cur.fileDownloads + (key to initialItem),
-                latestDownloadBanner = initialItem,
+                fileDownloads = nextDownloads,
+                latestDownloadBanner = banner,
             )
         }
 
@@ -2911,70 +3482,95 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         outputStream = outputStream,
                         asDownload = true,
                         onProgress = { downloaded, total ->
-                            val resolvedTotal = if (total > 0L) total else entry.size
-                            _uiState.update { cur ->
-                                val existing = cur.fileDownloads[key] ?: initialItem
-                                val updated = existing.copy(
-                                    downloadedBytes = downloaded,
-                                    totalBytes = resolvedTotal,
-                                    status = FileDownloadStatus.DOWNLOADING,
-                                )
-                                cur.copy(
-                                    fileDownloads = cur.fileDownloads + (key to updated),
-                                    latestDownloadBanner = if (cur.latestDownloadBanner?.id == key) updated else cur.latestDownloadBanner,
-                                )
+                            if (isActive && downloadStateCoordinator.isActiveToken(key, downloadToken)) {
+                                val resolvedTotal = if (total > 0L) total else entry.size
+                                _uiState.update { cur ->
+                                    val transitioned = downloadStateCoordinator.applyProgress(
+                                        currentDownloads = cur.fileDownloads,
+                                        currentBanner = cur.latestDownloadBanner,
+                                        downloadId = key,
+                                        token = downloadToken,
+                                        fallbackItem = initialItem,
+                                        downloadedBytes = downloaded,
+                                        totalBytes = resolvedTotal,
+                                    ) ?: return@update cur
+                                    cur.copy(
+                                        fileDownloads = transitioned.first,
+                                        latestDownloadBanner = transitioned.second,
+                                    )
+                                }
                             }
                         },
                     )
                 }
 
+                if (!isActive || !downloadStateCoordinator.isActiveToken(key, downloadToken)) return@launch
+
                 result.fold(
                     onSuccess = { saved ->
-                        val completed = initialItem.copy(
-                            mimeType = saved.mimeType,
-                            totalBytes = saved.bytesWritten,
-                            downloadedBytes = saved.bytesWritten,
-                            status = FileDownloadStatus.COMPLETED,
-                            savedUriString = saved.uri.toString(),
-                            savedDisplayPath = saved.displayPath,
-                            error = null,
-                        )
-                        _uiState.update { cur ->
-                            cur.copy(
-                                fileDownloads = cur.fileDownloads + (key to completed),
-                                latestDownloadBanner = completed,
+                        if (downloadStateCoordinator.isActiveToken(key, downloadToken)) {
+                            val completed = initialItem.copy(
+                                mimeType = saved.mimeType,
+                                totalBytes = saved.bytesWritten,
+                                downloadedBytes = saved.bytesWritten,
+                                status = FileDownloadStatus.COMPLETED,
+                                savedUriString = saved.uri.toString(),
+                                savedDisplayPath = saved.displayPath,
+                                error = null,
+                            )
+                            _uiState.update { cur ->
+                                val transitioned = downloadStateCoordinator.applyCompleted(
+                                    currentDownloads = cur.fileDownloads,
+                                    downloadId = key,
+                                    token = downloadToken,
+                                    completedItem = completed,
+                                ) ?: return@update cur
+                                cur.copy(
+                                    fileDownloads = transitioned.first,
+                                    latestDownloadBanner = transitioned.second,
+                                )
+                            }
+                            showIslandNotice(
+                                title = "已下载到手机本地",
+                                subtitle = "${entry.name} (${formatReadableFileSize(saved.bytesWritten)})",
+                                chipText = "已下载",
+                                tone = IslandNoticeTone.SUCCESS,
+                                durationMs = 3400L,
                             )
                         }
-                        showIslandNotice(
-                            title = "已下载到手机本地",
-                            subtitle = "${entry.name} (${formatReadableFileSize(saved.bytesWritten)})",
-                            chipText = "已下载",
-                            tone = IslandNoticeTone.SUCCESS,
-                            durationMs = 3400L,
-                        )
                     },
                     onFailure = { err ->
                         if (err is CancellationException) throw err
-                        val failed = initialItem.copy(
-                            status = FileDownloadStatus.FAILED,
-                            error = err.message ?: "下载失败",
-                        )
-                        _uiState.update { cur ->
-                            cur.copy(
-                                fileDownloads = cur.fileDownloads + (key to failed),
-                                latestDownloadBanner = failed,
+                        if (isActive && downloadStateCoordinator.isActiveToken(key, downloadToken)) {
+                            val failed = initialItem.copy(
+                                status = FileDownloadStatus.FAILED,
+                                error = err.message ?: "下载失败",
+                            )
+                            _uiState.update { cur ->
+                                val transitioned = downloadStateCoordinator.applyFailed(
+                                    currentDownloads = cur.fileDownloads,
+                                    downloadId = key,
+                                    token = downloadToken,
+                                    failedItem = failed,
+                                ) ?: return@update cur
+                                cur.copy(
+                                    fileDownloads = transitioned.first,
+                                    latestDownloadBanner = transitioned.second,
+                                )
+                            }
+                            showIslandNotice(
+                                title = "文件下载失败",
+                                subtitle = err.message ?: entry.name,
+                                chipText = "失败",
+                                tone = IslandNoticeTone.ERROR,
                             )
                         }
-                        showIslandNotice(
-                            title = "文件下载失败",
-                            subtitle = err.message ?: entry.name,
-                            chipText = "失败",
-                            tone = IslandNoticeTone.ERROR,
-                        )
                     },
                 )
             } finally {
-                fileDownloadJobs.remove(key)
+                if (downloadStateCoordinator.finishDownloadToken(key, downloadToken)) {
+                    coroutineContext[Job]?.let { fileDownloadJobs.remove(key, it) }
+                }
             }
         }
         fileDownloadJobs[key] = job
@@ -2983,11 +3579,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun cancelFileDownload(downloadId: String) {
         fileDownloadJobs.remove(downloadId)?.cancel()
         _uiState.update { cur ->
-            val existing = cur.fileDownloads[downloadId]
-            val updated = existing?.copy(status = FileDownloadStatus.CANCELLED)
+            val transitioned = downloadStateCoordinator.cancelDownload(
+                currentDownloads = cur.fileDownloads,
+                currentBanner = cur.latestDownloadBanner,
+                downloadId = downloadId,
+            )
             cur.copy(
-                fileDownloads = if (updated != null) cur.fileDownloads + (downloadId to updated) else cur.fileDownloads,
-                latestDownloadBanner = if (cur.latestDownloadBanner?.id == downloadId) null else cur.latestDownloadBanner,
+                fileDownloads = transitioned.first,
+                latestDownloadBanner = transitioned.second,
             )
         }
     }

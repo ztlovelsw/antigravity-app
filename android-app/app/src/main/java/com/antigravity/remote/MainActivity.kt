@@ -289,6 +289,7 @@ private fun MainShell(
                             onSend = vm::sendPrompt,
                             onAbort = vm::abortCurrentRun,
                             onNewChat = vm::startNewConversation,
+                            onLoadOlderMessages = vm::loadOlderMessages,
                             onSelectModelAndEffort = vm::selectModelAndEffort,
                             onSelectMode = vm::selectMode,
                             onSelectEffort = vm::selectEffort,

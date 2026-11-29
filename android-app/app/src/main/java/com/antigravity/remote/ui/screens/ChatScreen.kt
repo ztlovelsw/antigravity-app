@@ -37,6 +37,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
@@ -44,11 +45,20 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.antigravity.remote.data.*
 import com.antigravity.remote.ui.MainUiState
+import com.antigravity.remote.ui.PrependEntryDescriptor
+import com.antigravity.remote.ui.StreamScrollSignal
+import com.antigravity.remote.ui.applyPrependScrollWithMeasurement
+import com.antigravity.remote.ui.collectAutoScrollSignals
+import com.antigravity.remote.ui.computeBottomScrollTargetIndex
 import com.antigravity.remote.ui.components.*
 import com.antigravity.remote.ui.theme.AppSurfaces
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -62,6 +72,7 @@ fun ChatScreen(
     onSend: (String?) -> Unit,
     onAbort: () -> Unit,
     onNewChat: () -> Unit,
+    onLoadOlderMessages: () -> Unit = {},
     onSelectModelAndEffort: (ModelItem, String) -> Unit,
     onSelectMode: (String) -> Unit,
     onSelectEffort: (String) -> Unit,
@@ -104,7 +115,8 @@ fun ChatScreen(
         state.models.firstOrNull { it.id == state.selectedModel }?.label ?: state.selectedModel
     }
 
-    val displayEntries = remember(state.messages) { groupMessagesForDisplay(state.messages) }
+    val messageGrouper = remember { IncrementalMessageGrouper() }
+    val displayEntries = remember(state.messages) { messageGrouper.group(state.messages) }
     val coroutineScope = rememberCoroutineScope()
 
     val isNearBottom by remember {
@@ -120,17 +132,121 @@ fun ChatScreen(
         }
     }
 
-    val lastMsg = state.messages.lastOrNull()
-    val tailProgressKey = lastMsg?.let { "${it.id}:${it.content.length}:${it.thought?.length ?: 0}" }
+    val currentMessages by rememberUpdatedState(state.messages)
+    val currentEntries by rememberUpdatedState(displayEntries)
+    val currentHasMore by rememberUpdatedState(state.hasMoreMessages)
+    val currentConvId by rememberUpdatedState(state.currentConversationId)
+    val currentIsLoadingOlder by rememberUpdatedState(state.isLoadingOlderMessages)
 
-    LaunchedEffect(displayEntries.size, tailProgressKey) {
-        if (displayEntries.isNotEmpty() && isNearBottom) {
-            if (lastMsg?.isStreaming == true) {
-                listState.scrollToItem(displayEntries.lastIndex)
-            } else {
-                listState.animateScrollToItem(displayEntries.lastIndex)
-            }
+    var prevScrollEntries by remember { mutableStateOf<List<PrependEntryDescriptor>>(emptyList()) }
+    var pendingPrependAnchorMsgId by remember { mutableStateOf<String?>(null) }
+    var pendingPrependAnchorOffset by remember { mutableIntStateOf(0) }
+    var pendingPrependAnchorExpanded by remember { mutableStateOf(false) }
+    var pendingPrependAnchorHeightPx by remember { mutableIntStateOf(0) }
+    var isApplyingPrependScroll by remember { mutableStateOf(false) }
+    var prependRestoreEpoch by remember { mutableLongStateOf(0L) }
+    val toolGroupExpansionOverrides = remember(state.currentConversationId) { mutableStateMapOf<String, Boolean>() }
+    val toolDetailExpansionOverrides = remember(state.currentConversationId) { mutableStateMapOf<String, Boolean>() }
+    val entryMeasuredHeightsPx = remember(state.currentConversationId) { mutableStateMapOf<String, Int>() }
+
+    LaunchedEffect(state.currentConversationId) {
+        prevScrollEntries = currentEntries.map { PrependEntryDescriptor(it.key, it.memberMessageIds) }
+        pendingPrependAnchorMsgId = null
+        pendingPrependAnchorOffset = 0
+        pendingPrependAnchorExpanded = false
+        pendingPrependAnchorHeightPx = 0
+
+        snapshotFlow {
+            Triple(
+                currentEntries.map { PrependEntryDescriptor(it.key, it.memberMessageIds) },
+                currentHasMore,
+                currentIsLoadingOlder,
+            )
         }
+            .distinctUntilChanged()
+            .collect { (nextDescriptors, hasMoreNow, isLoadingOlderNow) ->
+                val prevSnapshot = prevScrollEntries
+                val capturedAnchorMsgId = pendingPrependAnchorMsgId
+                val capturedAnchorOffset = pendingPrependAnchorOffset
+                val capturedAnchorExpanded = pendingPrependAnchorExpanded
+                val capturedOldHeightPx = pendingPrependAnchorHeightPx
+                val currentTopVisibleKey = listState.layoutInfo.visibleItemsInfo.firstOrNull()?.key as? String
+                val totalItems = (if (hasMoreNow) 1 else 0) + nextDescriptors.size + 1
+
+                prevScrollEntries = nextDescriptors
+                isApplyingPrependScroll = true
+                val appliedTarget = try {
+                    applyPrependScrollWithMeasurement(
+                        prevEntries = prevSnapshot,
+                        newEntries = nextDescriptors,
+                        newHasMore = hasMoreNow,
+                        anchorMessageId = capturedAnchorMsgId,
+                        anchorOffset = capturedAnchorOffset,
+                        currentTopVisibleKey = currentTopVisibleKey,
+                        anchorEntryExpanded = capturedAnchorExpanded,
+                        oldAnchorHeightPx = capturedOldHeightPx,
+                        scrollToIndexAndOffset = { idx, offset ->
+                            val safeIdx = idx.coerceIn(0, (totalItems - 1).coerceAtLeast(0))
+                            listState.scrollToItem(safeIdx, offset.coerceAtLeast(0))
+                        },
+                        awaitUpdatedHeightPx = { anchorKey, minHeightExclusive ->
+                            val existing = entryMeasuredHeightsPx[anchorKey]
+                            if (existing != null && existing > minHeightExclusive) {
+                                existing
+                            } else {
+                                withTimeoutOrNull(400L) {
+                                    snapshotFlow { entryMeasuredHeightsPx[anchorKey] }
+                                        .first { it != null && it > minHeightExclusive }
+                                } ?: entryMeasuredHeightsPx[anchorKey]
+                            }
+                        },
+                    )
+                } finally {
+                    if (capturedAnchorMsgId != null || isLoadingOlderNow) {
+                        prependRestoreEpoch++
+                    }
+                    isApplyingPrependScroll = false
+                }
+                if (appliedTarget != null) {
+                    prependRestoreEpoch++
+                }
+                if (appliedTarget != null || (capturedAnchorMsgId != null && !isLoadingOlderNow)) {
+                    pendingPrependAnchorMsgId = null
+                    pendingPrependAnchorOffset = 0
+                    pendingPrependAnchorExpanded = false
+                    pendingPrependAnchorHeightPx = 0
+                }
+            }
+    }
+
+    LaunchedEffect(listState) {
+        collectAutoScrollSignals(
+            signals = snapshotFlow {
+                val last = currentMessages.lastOrNull()
+                StreamScrollSignal(
+                    convId = currentConvId,
+                    itemCount = currentEntries.size,
+                    tailKey = last?.let { "${it.id}:${it.content.length}:${it.thought?.length ?: 0}:${it.isStreaming}" },
+                    nearBottom = isNearBottom,
+                    isStreaming = last?.isStreaming == true,
+                    suppressForPrepend = isApplyingPrependScroll || pendingPrependAnchorMsgId != null || currentIsLoadingOlder,
+                    prependEpoch = prependRestoreEpoch,
+                )
+            },
+            streamThrottleMs = 80L,
+            onScrollToBottom = { signal ->
+                val targetIndex = computeBottomScrollTargetIndex(
+                    totalLayoutItems = listState.layoutInfo.totalItemsCount,
+                    displayEntryCount = signal.itemCount,
+                    hasMoreMessages = currentHasMore,
+                )
+                if (signal.isStreaming) {
+                    listState.scrollToItem(targetIndex)
+                } else {
+                    listState.animateScrollToItem(targetIndex)
+                }
+            },
+        )
     }
 
     Column(
@@ -251,6 +367,62 @@ fun ChatScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxSize(),
                 ) {
+                    if (state.hasMoreMessages) {
+                        item(key = "load-older-messages") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                TextButton(
+                                    onClick = {
+                                        val visible = listState.layoutInfo.visibleItemsInfo
+                                        val topEntryItem = visible.firstOrNull { item ->
+                                            val k = item.key as? String
+                                            k != null && k != "load-older-messages" && k != "bottom-spacer"
+                                        }
+                                        val topEntryKey = topEntryItem?.key as? String
+                                        val topEntry = displayEntries.firstOrNull { it.key == topEntryKey }
+                                            ?: displayEntries.firstOrNull()
+                                        pendingPrependAnchorMsgId = topEntry?.memberMessageIds?.firstOrNull()
+                                        pendingPrependAnchorExpanded = if (topEntry is ChatDisplayEntry.ToolGroup) {
+                                            topEntry.tools.firstNotNullOfOrNull { toolGroupExpansionOverrides[it.id] }
+                                                ?: !state.prefs.collapseToolCallsByDefault
+                                        } else {
+                                            false
+                                        }
+                                        pendingPrependAnchorHeightPx = topEntry?.let { entryMeasuredHeightsPx[it.key] } ?: 0
+                                        pendingPrependAnchorOffset =
+                                            if (topEntryItem != null && topEntryItem.index == listState.firstVisibleItemIndex) {
+                                                listState.firstVisibleItemScrollOffset
+                                            } else {
+                                                0
+                                            }
+                                        onLoadOlderMessages()
+                                    },
+                                    enabled = !state.isLoadingOlderMessages,
+                                ) {
+                                    if (state.isLoadingOlderMessages) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(14.dp),
+                                            strokeWidth = 2.dp,
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("加载更早消息…")
+                                    } else {
+                                        Icon(
+                                            Icons.Rounded.History,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("加载更早消息")
+                                    }
+                                }
+                            }
+                        }
+                    }
                     items(displayEntries, key = { it.key }) { entry ->
                         when (entry) {
                             is ChatDisplayEntry.Single -> {
@@ -260,14 +432,34 @@ fun ChatScreen(
                                 }
                             }
                             is ChatDisplayEntry.ToolGroup -> {
+                                val groupExpanded = entry.tools.firstNotNullOfOrNull {
+                                    toolGroupExpansionOverrides[it.id]
+                                } ?: !state.prefs.collapseToolCallsByDefault
                                 ToolCallGroupBlock(
                                     tools = entry.tools,
-                                    collapseByDefault = state.prefs.collapseToolCallsByDefault,
+                                    groupExpanded = groupExpanded,
+                                    onToggleExpanded = {
+                                        val nextExpanded = !groupExpanded
+                                        entry.tools.forEach { t ->
+                                            toolGroupExpansionOverrides[t.id] = nextExpanded
+                                        }
+                                    },
+                                    isToolDetailExpanded = { toolId ->
+                                        toolDetailExpansionOverrides[toolId] ?: !state.prefs.collapseToolCallsByDefault
+                                    },
+                                    onToggleToolDetailExpanded = { toolId ->
+                                        val curExpanded = toolDetailExpansionOverrides[toolId]
+                                            ?: !state.prefs.collapseToolCallsByDefault
+                                        toolDetailExpansionOverrides[toolId] = !curExpanded
+                                    },
+                                    modifier = Modifier.onSizeChanged { size ->
+                                        entryMeasuredHeightsPx[entry.key] = size.height
+                                    },
                                 )
                             }
                         }
                     }
-                    item { Spacer(Modifier.height(4.dp)) }
+                    item(key = "bottom-spacer") { Spacer(Modifier.height(4.dp)) }
                 }
 
                 // Floating "Back to bottom" pill when user scrolls up to inspect history
@@ -281,7 +473,12 @@ fun ChatScreen(
                         onClick = {
                             coroutineScope.launch {
                                 if (displayEntries.isNotEmpty()) {
-                                    listState.animateScrollToItem(displayEntries.lastIndex)
+                                    val targetIndex = computeBottomScrollTargetIndex(
+                                        totalLayoutItems = listState.layoutInfo.totalItemsCount,
+                                        displayEntryCount = displayEntries.size,
+                                        hasMoreMessages = state.hasMoreMessages,
+                                    )
+                                    listState.animateScrollToItem(targetIndex)
                                 }
                             }
                         },
@@ -564,18 +761,28 @@ fun ChatScreen(
                         label = "sendOrStop",
                     ) { isRunning ->
                         if (isRunning) {
+                            val isAborting = state.activeRunId != null && state.activeRunId in state.abortingRunIds
                             FilledTonalIconButton(
                                 onClick = {
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     onAbort()
                                 },
+                                enabled = !isAborting,
                                 colors = IconButtonDefaults.filledTonalIconButtonColors(
                                     containerColor = MaterialTheme.colorScheme.errorContainer,
                                     contentColor = MaterialTheme.colorScheme.onErrorContainer,
                                 ),
                                 modifier = Modifier.size(36.dp),
                             ) {
-                                Icon(Icons.Rounded.Stop, contentDescription = "停止生成", modifier = Modifier.size(19.dp))
+                                if (isAborting) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                    )
+                                } else {
+                                    Icon(Icons.Rounded.Stop, contentDescription = "停止生成", modifier = Modifier.size(19.dp))
+                                }
                             }
                         } else {
                             val canSend = (state.composerText.isNotBlank() || state.pendingAttachments.isNotEmpty()) && !state.isUploadingAttachments
@@ -1054,24 +1261,58 @@ private fun ChatWelcomeCanvas(
     }
 }
 
-private sealed interface ChatDisplayEntry {
+internal sealed interface ChatDisplayEntry {
     val key: String
+    val memberMessageIds: List<String>
     data class Single(val msg: ChatMessageItem) : ChatDisplayEntry {
         override val key: String get() = msg.id
+        override val memberMessageIds: List<String> get() = listOf(msg.id)
     }
     data class ToolGroup(val id: String, val tools: List<ChatMessageItem>) : ChatDisplayEntry {
         override val key: String get() = id
+        override val memberMessageIds: List<String> get() = tools.map { it.id }
     }
 }
 
-private fun groupMessagesForDisplay(messages: List<ChatMessageItem>): List<ChatDisplayEntry> {
+internal class IncrementalMessageGrouper {
+    private var prevPrefixMessages: List<ChatMessageItem> = emptyList()
+    private var prevPrefixEntries: List<ChatDisplayEntry> = emptyList()
+
+    fun group(messages: List<ChatMessageItem>): List<ChatDisplayEntry> {
+        if (messages.isEmpty()) {
+            prevPrefixMessages = emptyList()
+            prevPrefixEntries = emptyList()
+            return emptyList()
+        }
+        val last = messages.last()
+        if (last.isStreaming && last.role != "tool") {
+            val prefixCount = messages.size - 1
+            val prefixMatches = prevPrefixMessages.size == prefixCount &&
+                (0 until prefixCount).all { idx -> prevPrefixMessages[idx] === messages[idx] }
+            if (prefixMatches) {
+                return prevPrefixEntries + ChatDisplayEntry.Single(last)
+            }
+            val prefixSlice = messages.subList(0, prefixCount).toList()
+            val prefixGrouped = groupMessagesForDisplay(prefixSlice)
+            prevPrefixMessages = prefixSlice
+            prevPrefixEntries = prefixGrouped
+            return prefixGrouped + ChatDisplayEntry.Single(last)
+        }
+        val fullGrouped = groupMessagesForDisplay(messages)
+        prevPrefixMessages = messages.toList()
+        prevPrefixEntries = fullGrouped
+        return fullGrouped
+    }
+}
+
+internal fun groupMessagesForDisplay(messages: List<ChatMessageItem>): List<ChatDisplayEntry> {
     val result = mutableListOf<ChatDisplayEntry>()
     val pendingTools = mutableListOf<ChatMessageItem>()
 
     fun flushTools() {
         if (pendingTools.isNotEmpty()) {
             val batch = pendingTools.toList()
-            result.add(ChatDisplayEntry.ToolGroup(id = "tg-${batch.first().id}", tools = batch))
+            result.add(ChatDisplayEntry.ToolGroup(id = "tg-${batch.last().id}", tools = batch))
             pendingTools.clear()
         }
     }
@@ -1363,7 +1604,7 @@ private fun AssistantMessageBlock(msg: ChatMessageItem) {
         }
 
         if (msg.content.isNotBlank()) {
-            MarkdownContent(markdown = msg.content)
+            MarkdownContent(markdown = msg.content, isStreaming = msg.isStreaming)
         } else if (msg.isStreaming) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -1395,9 +1636,12 @@ private fun AssistantMessageBlock(msg: ChatMessageItem) {
 @Composable
 private fun ToolCallGroupBlock(
     tools: List<ChatMessageItem>,
-    collapseByDefault: Boolean,
+    groupExpanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    isToolDetailExpanded: (String) -> Boolean,
+    onToggleToolDetailExpanded: (String) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    var groupExpanded by remember(collapseByDefault) { mutableStateOf(!collapseByDefault) }
     val doneCount = tools.count { it.status.equals("DONE", ignoreCase = true) }
     val activeTool = tools.lastOrNull { !it.status.equals("DONE", ignoreCase = true) }
     val allDone = activeTool == null
@@ -1405,13 +1649,13 @@ private fun ToolCallGroupBlock(
     Surface(
         shape = RoundedCornerShape(20.dp),
         color = AppSurfaces.chatCardContainer(),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { groupExpanded = !groupExpanded }
+                    .clickable { onToggleExpanded() }
                     .padding(horizontal = 14.dp, vertical = 11.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -1474,10 +1718,13 @@ private fun ToolCallGroupBlock(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     tools.forEach { tool ->
-                        ToolExecutionPill(
-                            msg = tool,
-                            defaultExpanded = !collapseByDefault,
-                        )
+                        key(tool.id) {
+                            ToolExecutionPill(
+                                msg = tool,
+                                expanded = isToolDetailExpanded(tool.id),
+                                onToggleExpanded = { onToggleToolDetailExpanded(tool.id) },
+                            )
+                        }
                     }
                 }
             }
@@ -1488,14 +1735,14 @@ private fun ToolCallGroupBlock(
 @Composable
 private fun ToolExecutionPill(
     msg: ChatMessageItem,
-    defaultExpanded: Boolean = false,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
 ) {
-    var expanded by remember(defaultExpanded) { mutableStateOf(defaultExpanded) }
     val isDone = msg.status.equals("DONE", ignoreCase = true)
     val hasDetails = !msg.toolArgs.isNullOrBlank() || !msg.toolOutput.isNullOrBlank()
 
     Surface(
-        onClick = { if (hasDetails) expanded = !expanded },
+        onClick = { if (hasDetails) onToggleExpanded() },
         shape = RoundedCornerShape(14.dp),
         color = AppSurfaces.chatNestedContainer(),
         modifier = Modifier.fillMaxWidth(),

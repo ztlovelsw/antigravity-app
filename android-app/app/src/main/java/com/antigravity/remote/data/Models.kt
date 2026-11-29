@@ -489,6 +489,14 @@ data class ChatMessageItem(
 data class MessagesResponse(
     val conversationId: String = "",
     val messages: List<ChatMessageItem> = emptyList(),
+    val hasMore: Boolean = false,
+    val nextBeforeStep: Int? = null,
+    val totalCount: Int = 0,
+)
+
+@Serializable
+data class AbortRunResponse(
+    val ok: Boolean = false,
 )
 
 @Serializable
