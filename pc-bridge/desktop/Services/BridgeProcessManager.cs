@@ -574,10 +574,31 @@ public sealed class BridgeProcessManager : IDisposable
         _pollCts = null;
     }
 
-    private static bool NeedsInstallOrBuild(string bridgeDir)
+    private static string? ComputeFileSha256Hex(string filePath)
+    {
+        if (!File.Exists(filePath)) return null;
+        using var stream = File.OpenRead(filePath);
+        var hash = SHA256.HashData(stream);
+        return Convert.ToHexString(hash);
+    }
+
+    private static bool NeedsDependencyInstall(string bridgeDir)
     {
         var nodeModules = Path.Combine(bridgeDir, "node_modules");
         if (!Directory.Exists(nodeModules)) return true;
+
+        var lockFile = Path.Combine(bridgeDir, "package-lock.json");
+        if (!File.Exists(lockFile)) return false;
+
+        var lockStamp = Path.Combine(nodeModules, ".lock-hash");
+        var currentHash = ComputeFileSha256Hex(lockFile);
+        var savedHash = File.Exists(lockStamp) ? File.ReadAllText(lockStamp).Trim() : string.Empty;
+        return !string.Equals(currentHash, savedHash, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool NeedsInstallOrBuild(string bridgeDir)
+    {
+        if (NeedsDependencyInstall(bridgeDir)) return true;
 
         var distEntry = Path.Combine(bridgeDir, "dist", "index.js");
         if (!File.Exists(distEntry)) return true;
@@ -591,7 +612,7 @@ public sealed class BridgeProcessManager : IDisposable
                 if (File.GetLastWriteTimeUtc(file) > distTime) return true;
             }
         }
-        foreach (var cfg in new[] { "package.json", "tsconfig.json" })
+        foreach (var cfg in new[] { "package.json", "package-lock.json", "tsconfig.json" })
         {
             var p = Path.Combine(bridgeDir, cfg);
             if (File.Exists(p) && File.GetLastWriteTimeUtc(p) > distTime) return true;
@@ -608,15 +629,26 @@ public sealed class BridgeProcessManager : IDisposable
             return false;
         }
 
-        if (!Directory.Exists(Path.Combine(bridgeDir, "node_modules")))
+        if (NeedsDependencyInstall(bridgeDir))
         {
-            AppendLog("system", "build", "正在安装 pc-bridge 依赖 (npm ci)...");
-            var installArg = File.Exists(Path.Combine(bridgeDir, "package-lock.json")) ? "ci" : "install";
+            var lockFile = Path.Combine(bridgeDir, "package-lock.json");
+            var hasLock = File.Exists(lockFile);
+            AppendLog("system", "build", hasLock ? "正在同步 pc-bridge 依赖 (npm ci)..." : "正在安装 pc-bridge 依赖 (npm install)...");
+            var installArg = hasLock ? "ci" : "install";
             var installCode = await RunHelperCommandAsync(npmCmd, installArg, bridgeDir, "build", ct);
             if (installCode != 0)
             {
                 AppendLog("error", "build", $"依赖安装失败 (退出码 {installCode})。");
                 return false;
+            }
+            var nodeModules = Path.Combine(bridgeDir, "node_modules");
+            if (hasLock && Directory.Exists(nodeModules))
+            {
+                var currentHash = ComputeFileSha256Hex(lockFile);
+                if (!string.IsNullOrEmpty(currentHash))
+                {
+                    File.WriteAllText(Path.Combine(nodeModules, ".lock-hash"), currentHash);
+                }
             }
         }
 
