@@ -162,6 +162,7 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
@@ -182,10 +183,25 @@ jobs:
           EOF
           fi
 
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" dist-apk/* --clobber
+          gh api "repos/${GH_REPO}" >/dev/null
+
+          TAG_API_OUT=""
+          if TAG_API_OUT="$(gh api -i "repos/${GH_REPO}/releases/tags/${TAG}" 2>&1)"; then
+            gh release upload "${TAG}" dist-apk/* --repo "${GH_REPO}" --clobber
+          elif head -n 1 <<<"${TAG_API_OUT}" | grep -qE '^HTTP/[0-9.]+ 404\b'; then
+            # /releases/tags/:tag only returns published releases; paginate /releases (which
+            # includes drafts for authenticated callers) without any 1,000-item cap and fail
+            # fast on any transient API error rather than falling through to create.
+            ALL_RELEASE_TAGS="$(gh api --paginate "repos/${GH_REPO}/releases?per_page=100" --jq '.[].tag_name')"
+            if grep -Fxq "${TAG}" <<<"${ALL_RELEASE_TAGS}"; then
+              gh release upload "${TAG}" dist-apk/* --repo "${GH_REPO}" --clobber
+            else
+              gh release create "${TAG}" dist-apk/* \
+                --repo "${GH_REPO}" \
+                --title "Antigravity Remote ${TAG}" \
+                --notes-file release-notes.md
+            fi
           else
-            gh release create "${TAG}" dist-apk/* \
-              --title "Antigravity Remote ${TAG}" \
-              --notes-file release-notes.md
+            echo "Failed to check existing release for tag ${TAG}: ${TAG_API_OUT}" >&2
+            exit 1
           fi
