@@ -14,6 +14,7 @@ import com.antigravity.remote.ui.components.IslandNoticeTone
 import com.antigravity.remote.ui.components.collectActiveIslandSessions
 import com.antigravity.remote.ui.components.formatReadableFileSize
 import com.antigravity.remote.ui.components.inferFileCategory
+import com.antigravity.remote.ui.components.resolveModelVariantForEffort
 import com.antigravity.remote.ui.components.selectPrimaryQuotaBucket
 import com.antigravity.remote.ui.components.shortWorkspaceName
 import com.antigravity.remote.ui.theme.ThemeMode
@@ -112,6 +113,10 @@ data class MainUiState(
     val showIgnoredFiles: Boolean = false,
     val fileEntries: List<FileEntry> = emptyList(),
     val isLoadingFiles: Boolean = false,
+    val mentionFilePath: String = "",
+    val mentionFileSearchQuery: String = "",
+    val mentionFileEntries: List<FileEntry> = emptyList(),
+    val isLoadingMentionFiles: Boolean = false,
     val filePreview: WorkspaceFilePreview? = null,
     val fileDownloads: Map<String, FileDownloadItem> = emptyMap(),
     val latestDownloadBanner: FileDownloadItem? = null,
@@ -120,6 +125,7 @@ data class MainUiState(
     val terminalOutput: TerminalOutputResponse? = null,
     val isRunningTerminal: Boolean = false,
     val lastTerminalCommand: String = "",
+    val terminalHistory: List<String> = emptyList(),
 
     // New workspace picker & trust confirmation state
     val showDirectoryPicker: Boolean = false,
@@ -159,7 +165,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var conversationSearchJob: Job? = null
     private var fileSearchJob: Job? = null
     private var workspaceFilesJob: Job? = null
+    private var mentionFilesJob: Job? = null
+    private var mentionSearchJob: Job? = null
     private var filePreviewJob: Job? = null
+    private val composerDrafts = mutableMapOf<String, String>()
     private val fileDownloadJobs = ConcurrentHashMap<String, Job>()
     private val downloadStateCoordinator = FileDownloadStateCoordinator()
     private val pendingAbortAcks = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
@@ -1513,22 +1522,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // ---------- Chat & Streaming ----------
 
+    private fun draftKey(convId: String?, workspace: String): String {
+        val cid = convId?.trim().orEmpty()
+        if (cid.isNotEmpty()) return "conv:$cid"
+        return "new:${workspace.trim().trimEnd('\\', '/').lowercase()}"
+    }
+
+    private fun saveDraftFor(convId: String?, workspace: String, text: String) {
+        val key = draftKey(convId, workspace)
+        if (text.isBlank()) {
+            composerDrafts.remove(key)
+        } else {
+            composerDrafts[key] = text
+        }
+    }
+
+    private fun restoreDraftFor(convId: String?, workspace: String): String =
+        composerDrafts[draftKey(convId, workspace)].orEmpty()
+
     fun updateComposerText(text: String) {
-        _uiState.update { it.copy(composerText = text) }
+        _uiState.update { cur ->
+            saveDraftFor(cur.currentConversationId, cur.selectedWorkspace, text)
+            cur.copy(composerText = text)
+        }
     }
 
     fun appendToComposer(snippet: String) {
         _uiState.update { cur ->
             val sep = if (cur.composerText.isNotEmpty() && !cur.composerText.endsWith(" ")) " " else ""
-            cur.copy(composerText = cur.composerText + sep + snippet)
+            val updated = cur.composerText + sep + snippet
+            saveDraftFor(cur.currentConversationId, cur.selectedWorkspace, updated)
+            cur.copy(composerText = updated)
         }
     }
 
     fun startNewConversation() {
         transcriptViewGeneration++
         conversationNavigationGeneration++
-        _uiState.update {
-            it.copy(
+        _uiState.update { cur ->
+            saveDraftFor(cur.currentConversationId, cur.selectedWorkspace, cur.composerText)
+            val nextDraft = restoreDraftFor(null, cur.selectedWorkspace)
+            cur.copy(
                 currentConversationId = null,
                 currentConversationTitle = "新对话",
                 messages = emptyList(),
@@ -1543,6 +1577,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 artifacts = emptyList(),
                 viewingArtifact = null,
                 contextUsage = null,
+                composerText = nextDraft,
                 pendingAttachments = emptyList(),
                 selectedTab = MainTab.CHAT,
             )
@@ -1552,12 +1587,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun openConversation(conv: ConversationSummary) {
         val viewGen = ++transcriptViewGeneration
         val navGen = ++conversationNavigationGeneration
+        val prevWorkspace = _uiState.value.selectedWorkspace
+        val targetWorkspace = conv.workspaces.firstOrNull() ?: prevWorkspace
+        val workspaceChanged = !targetWorkspace.equals(prevWorkspace, ignoreCase = true)
         _uiState.update { cur ->
+            saveDraftFor(cur.currentConversationId, cur.selectedWorkspace, cur.composerText)
+            val nextDraft = restoreDraftFor(conv.id, targetWorkspace)
             val boundRun = bindVisibleChatRun(cur.activeRuns, conv.id)
             cur.copy(
                 currentConversationId = conv.id,
                 currentConversationTitle = conv.displayTitle,
-                selectedWorkspace = conv.workspaces.firstOrNull() ?: cur.selectedWorkspace,
+                selectedWorkspace = targetWorkspace,
                 selectedTab = MainTab.CHAT,
                 messages = emptyList(),
                 isLoadingMessages = true,
@@ -1567,6 +1607,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 artifacts = emptyList(),
                 viewingArtifact = null,
                 contextUsage = null,
+                composerText = nextDraft,
+                pendingAttachments = emptyList(),
+                mentionFilePath = if (workspaceChanged) "" else cur.mentionFilePath,
+                mentionFileSearchQuery = if (workspaceChanged) "" else cur.mentionFileSearchQuery,
+                mentionFileEntries = if (workspaceChanged) emptyList() else cur.mentionFileEntries,
                 activeRunId = boundRun?.runId,
                 activeRunStartedAtMs = boundRun?.let { r ->
                     runCatching { java.time.Instant.parse(r.startedAt).toEpochMilli() }
@@ -1575,6 +1620,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 activeRunPhase = boundRun?.phase.orEmpty(),
                 activeRunLastTool = boundRun?.lastTool,
             )
+        }
+        if (workspaceChanged) {
+            refreshWorkspaceFiles("", queryOverride = "")
         }
         viewModelScope.launch {
             client.fetchMessages(conv.id, limit = INITIAL_MESSAGE_PAGE_LIMIT).fold(
@@ -1962,6 +2010,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         _uiState.update { cur ->
             val alreadyInserted = cur.messages.any { it.id == pending.userMsg.id || it.id == pending.streamingAssistant.id }
+            if (pending.clearComposer) {
+                composerDrafts.remove(draftKey(pending.conversationId, cur.selectedWorkspace))
+            }
             cur.copy(
                 composerText = if (pending.clearComposer) "" else cur.composerText,
                 pendingAttachments = if (pending.clearComposer) emptyList() else cur.pendingAttachments,
@@ -2890,14 +2941,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun selectWorkspace(workspace: String) {
         fileSearchJob?.cancel()
         workspaceFilesJob?.cancel()
+        mentionFilesJob?.cancel()
+        mentionSearchJob?.cancel()
         filePreviewJob?.cancel()
         filePreviewJob = null
-        _uiState.update {
-            it.copy(
+        _uiState.update { cur ->
+            val switchingOnNewChat = cur.currentConversationId == null &&
+                !cur.selectedWorkspace.equals(workspace, ignoreCase = true)
+            val nextDraft = if (switchingOnNewChat) {
+                saveDraftFor(null, cur.selectedWorkspace, cur.composerText)
+                restoreDraftFor(null, workspace)
+            } else {
+                cur.composerText
+            }
+            cur.copy(
                 selectedWorkspace = workspace,
+                composerText = nextDraft,
+                pendingAttachments = if (switchingOnNewChat) emptyList() else cur.pendingAttachments,
                 currentFilePath = "",
                 fileSearchQuery = "",
                 fileEntries = emptyList(),
+                mentionFilePath = "",
+                mentionFileSearchQuery = "",
+                mentionFileEntries = emptyList(),
                 filePreview = null,
             )
         }
@@ -3032,12 +3098,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             workspaces = res.workspaces,
                             settings = cur.status.settings.copy(trustedWorkspaces = res.workspaces),
                         )
+                        val switchingOnNewChat = cur.currentConversationId == null &&
+                            !cur.selectedWorkspace.equals(res.workspace, ignoreCase = true)
+                        val nextDraft = if (switchingOnNewChat) {
+                            saveDraftFor(null, cur.selectedWorkspace, cur.composerText)
+                            restoreDraftFor(null, res.workspace)
+                        } else {
+                            cur.composerText
+                        }
                         cur.copy(
                             status = updatedStatus,
                             selectedWorkspace = res.workspace,
+                            composerText = nextDraft,
+                            pendingAttachments = if (switchingOnNewChat) emptyList() else cur.pendingAttachments,
                             currentFilePath = "",
                             fileSearchQuery = "",
                             fileEntries = emptyList(),
+                            mentionFilePath = "",
+                            mentionFileSearchQuery = "",
+                            mentionFileEntries = emptyList(),
                             filePreview = null,
                             showDirectoryPicker = false,
                             pendingTrustWorkspacePath = null,
@@ -3120,6 +3199,59 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             relPath = _uiState.value.currentFilePath,
             showAllOverride = next,
         )
+    }
+
+    fun openMentionFileSheet() {
+        val st = _uiState.value
+        browseMentionFiles(
+            relPath = st.mentionFilePath,
+            queryOverride = st.mentionFileSearchQuery,
+        )
+    }
+
+    fun browseMentionFiles(
+        relPath: String = "",
+        queryOverride: String? = null,
+    ) {
+        val ws = _uiState.value.selectedWorkspace
+        if (ws.isBlank()) return
+        val effectiveQuery = queryOverride ?: ""
+        mentionSearchJob?.cancel()
+        mentionFilesJob?.cancel()
+        mentionFilesJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isLoadingMentionFiles = true,
+                    mentionFilePath = relPath,
+                    mentionFileSearchQuery = effectiveQuery,
+                )
+            }
+            client.fetchWorkspaceFiles(ws, relPath, effectiveQuery, showAll = false).fold(
+                onSuccess = { res ->
+                    _uiState.update {
+                        it.copy(
+                            mentionFileEntries = res.entries,
+                            isLoadingMentionFiles = false,
+                        )
+                    }
+                },
+                onFailure = {
+                    _uiState.update { it.copy(isLoadingMentionFiles = false) }
+                },
+            )
+        }
+    }
+
+    fun updateMentionFileSearch(query: String) {
+        _uiState.update { it.copy(mentionFileSearchQuery = query) }
+        mentionSearchJob?.cancel()
+        mentionSearchJob = viewModelScope.launch {
+            delay(220L)
+            browseMentionFiles(
+                relPath = _uiState.value.mentionFilePath,
+                queryOverride = query,
+            )
+        }
     }
 
     fun openWorkspaceFileByPath(relativePath: String) {
@@ -3636,7 +3768,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val clean = command.trim()
         if (ws.isBlank() || clean.isEmpty()) return
         viewModelScope.launch {
-            _uiState.update { it.copy(isRunningTerminal = true, lastTerminalCommand = clean) }
+            _uiState.update { cur ->
+                val updatedHistory = (listOf(clean) + cur.terminalHistory.filterNot { it == clean }).take(15)
+                cur.copy(
+                    isRunningTerminal = true,
+                    lastTerminalCommand = clean,
+                    terminalHistory = updatedHistory,
+                )
+            }
             client.runQuickCommand(ws, clean).fold(
                 onSuccess = { out ->
                     _uiState.update { it.copy(terminalOutput = out, isRunningTerminal = false) }
@@ -3650,6 +3789,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         tone = IslandNoticeTone.ERROR,
                     )
                 },
+            )
+        }
+    }
+
+    fun clearTerminalOutput() {
+        _uiState.update {
+            it.copy(
+                terminalOutput = null,
+                lastTerminalCommand = "",
+            )
+        }
+    }
+
+    fun sendTerminalOutputToChat() {
+        val st = _uiState.value
+        val out = st.terminalOutput ?: return
+        val cmd = st.lastTerminalCommand.ifBlank { "(command)" }
+        val snippet = buildString {
+            append("我在工作区 `${shortWorkspaceName(st.selectedWorkspace)}` 执行了命令 `$cmd`（exit ${out.exitCode}），请帮我分析并排查以下输出：\n\n```text\n")
+            if (out.stdout.isNotBlank()) {
+                append(out.stdout.trimEnd().take(3500))
+                if (out.stdout.length > 3500) append("\n... (stdout truncated)")
+            }
+            if (out.stderr.isNotBlank()) {
+                if (out.stdout.isNotBlank()) append("\n--- stderr ---\n")
+                append(out.stderr.trimEnd().take(2500))
+                if (out.stderr.length > 2500) append("\n... (stderr truncated)")
+            }
+            if (out.stdout.isBlank() && out.stderr.isBlank()) {
+                append("(无输出)")
+            }
+            append("\n```")
+        }
+        _uiState.update { cur ->
+            val nextText = if (cur.composerText.isBlank()) snippet else "${cur.composerText.trimEnd()}\n\n$snippet"
+            saveDraftFor(cur.currentConversationId, cur.selectedWorkspace, nextText)
+            cur.copy(
+                composerText = nextText,
+                selectedTab = MainTab.CHAT,
             )
         }
     }
@@ -3869,6 +4047,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectEffort(effort: String) {
+        val cur = _uiState.value
+        val resolvedModel = resolveModelVariantForEffort(cur.models, cur.selectedModel, effort)
+        if (resolvedModel != null && resolvedModel.id != cur.selectedModel) {
+            selectModelAndEffort(resolvedModel, effort, persistToPc = true)
+            return
+        }
         _uiState.update { it.copy(selectedEffort = effort) }
         showIslandNotice(
             title = "推理强度已调整",

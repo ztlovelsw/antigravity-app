@@ -744,6 +744,14 @@ data class GitChange(
 )
 
 @Serializable
+data class GitCommitSummary(
+    val hash: String = "",
+    val subject: String = "",
+    val relativeTime: String = "",
+    val author: String = "",
+)
+
+@Serializable
 data class GitOverview(
     val isRepo: Boolean = false,
     val branch: String = "",
@@ -751,6 +759,7 @@ data class GitOverview(
     val diff: String = "",
     val diffTruncated: Boolean = false,
     val diffError: String? = null,
+    val recentCommits: List<GitCommitSummary> = emptyList(),
 )
 
 @Serializable

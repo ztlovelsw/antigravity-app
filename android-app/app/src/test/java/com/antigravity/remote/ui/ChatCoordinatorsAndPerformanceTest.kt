@@ -3,11 +3,15 @@ package com.antigravity.remote.ui
 import com.antigravity.remote.data.ActiveRunInfo
 import com.antigravity.remote.data.ChatMessageItem
 import com.antigravity.remote.data.MessagesResponse
+import com.antigravity.remote.data.ModelItem
 import com.antigravity.remote.data.RunStatusResponse
 import com.antigravity.remote.ui.components.MarkdownBlockLruCache
 import com.antigravity.remote.ui.components.getCachedMarkdownBlocks
+import com.antigravity.remote.ui.components.resolveModelVariantForEffort
+import com.antigravity.remote.ui.components.resolveSupportedEffortsForModel
 import com.antigravity.remote.ui.screens.ChatDisplayEntry
 import com.antigravity.remote.ui.screens.IncrementalMessageGrouper
+import com.antigravity.remote.ui.screens.extractToolArgSummary
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -481,15 +485,27 @@ class ChatCoordinatorsAndPerformanceTest {
                 suppressForPrepend = false,
             ),
         )
-        // Switching to a new conversation with messages scrolls to bottom
+        // Switching to a new conversation with messages scrolls to bottom EVEN when nearBottom=false
+        // (e.g. opening a long 218-step history that initially lays out at index 0)
         assertTrue(
             shouldAutoScrollToBottom(
                 prevConvId = "c1",
                 nextConvId = "c2",
                 prevTailKey = "t3:10:0:false",
-                nextTailKey = "c2-m1:5:0:false",
-                itemCount = 1,
-                nearBottom = true,
+                nextTailKey = "c2-m80:5:0:false",
+                itemCount = 80,
+                nearBottom = false,
+                suppressForPrepend = false,
+            ),
+        )
+        assertTrue(
+            shouldAutoScrollToBottom(
+                prevConvId = null,
+                nextConvId = "c2",
+                prevTailKey = null,
+                nextTailKey = "c2-m80:5:0:false",
+                itemCount = 80,
+                nearBottom = false,
                 suppressForPrepend = false,
             ),
         )
@@ -550,7 +566,7 @@ class ChatCoordinatorsAndPerformanceTest {
                 collectAutoScrollSignals(
                     signals = flow,
                     streamThrottleMs = 80L,
-                    onScrollToBottom = { sig -> scrolledTailKeys.add(sig.tailKey) },
+                    onScrollToBottom = { sig, _ -> scrolledTailKeys.add(sig.tailKey) },
                 )
             }
             runCurrent()
@@ -677,5 +693,137 @@ class ChatCoordinatorsAndPerformanceTest {
         assertSame(entries1[0], entries2[0])
         assertSame(entries1[1], entries2[1])
         assertEquals("Hello world", (entries2[2] as ChatDisplayEntry.Single).msg.content)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `opening long conversation auto-scrolls after loading phase and returning to same tab preserves scroll`() = runTest {
+        val flow = MutableSharedFlow<StreamScrollSignal>(extraBufferCapacity = 16)
+        val scrollEvents = mutableListOf<Pair<String?, Boolean>>()
+        var committedConvId: String? = null
+        var committedTailKey: String? = null
+
+        val job1 = launch {
+            collectAutoScrollSignals(
+                signals = flow,
+                streamThrottleMs = 0L,
+                onStateCommitted = { c, t ->
+                    committedConvId = c
+                    committedTailKey = t
+                },
+                onScrollToBottom = { sig, isSwitch -> scrollEvents.add(sig.convId to isSwitch) },
+            )
+        }
+        runCurrent()
+
+        // Step 1: openConversation sets convId="c-long" while messages are still loading (itemCount=0)
+        flow.tryEmit(
+            StreamScrollSignal(
+                convId = "c-long",
+                itemCount = 0,
+                tailKey = null,
+                nearBottom = true,
+                isStreaming = false,
+                suppressForPrepend = false,
+            ),
+        )
+        runCurrent()
+        assertTrue(scrollEvents.isEmpty())
+
+        // Step 2: 80 messages arrive, LazyColumn starts at index 0 -> nearBottom=false
+        flow.tryEmit(
+            StreamScrollSignal(
+                convId = "c-long",
+                itemCount = 80,
+                tailKey = "m80:20:0:false",
+                nearBottom = false,
+                isStreaming = false,
+                suppressForPrepend = false,
+            ),
+        )
+        runCurrent()
+        assertEquals(listOf("c-long" to true), scrollEvents)
+        assertEquals("c-long", committedConvId)
+        assertEquals("m80:20:0:false", committedTailKey)
+        job1.cancel()
+
+        // Step 3: User scrolled up and switched tabs, then returned to ChatScreen with hoisted state
+        val flow2 = MutableSharedFlow<StreamScrollSignal>(extraBufferCapacity = 16)
+        val tabReturnScrolls = mutableListOf<String?>()
+        val job2 = launch {
+            collectAutoScrollSignals(
+                signals = flow2,
+                streamThrottleMs = 0L,
+                initialConvId = committedConvId,
+                initialTailKey = committedTailKey,
+                onScrollToBottom = { sig, _ -> tabReturnScrolls.add(sig.convId) },
+            )
+        }
+        runCurrent()
+        flow2.tryEmit(
+            StreamScrollSignal(
+                convId = "c-long",
+                itemCount = 80,
+                tailKey = "m80:20:0:false",
+                nearBottom = false,
+                isStreaming = false,
+                suppressForPrepend = false,
+            ),
+        )
+        runCurrent()
+        // Returning to the same conversation must NOT force scroll back to bottom
+        assertTrue(tabReturnScrolls.isEmpty())
+        job2.cancel()
+    }
+
+    @Test
+    fun `extractToolArgSummary extracts file paths, commands, and queries cleanly`() {
+        assertEquals(
+            "…/screens/ChatScreen.kt:10-40",
+            extractToolArgSummary(
+                "read_file",
+                """{"Path":"D:\\Desktop\\antigravity-app\\android-app\\app\\src\\main\\java\\com\\antigravity\\remote\\ui\\screens\\ChatScreen.kt","StartLine":10,"EndLine":40}""",
+            ),
+        )
+        assertEquals(
+            "…/ui/MainViewModel.kt:330-520",
+            extractToolArgSummary(
+                "read_file",
+                """{"Path":"\"D:\\Desktop\\antigravity-app\\android-app\\app\\src\\main\\java\\com\\antigravity\\remote\\ui\\MainViewModel.kt\"","StartLine":330,"EndLine":520}""",
+            ),
+        )
+        assertEquals(
+            "…/screens/WorkspaceScreen.kt",
+            extractToolArgSummary(
+                "edit_file",
+                """{"Path":"D:\\Desktop\\antigravity-app\\android-app\\app\\src\\main\\java\\com\\antigravity\\remote\\ui\\screens\\WorkspaceScreen.kt","Replacement":"very long truncated""",
+            ),
+        )
+        assertEquals(
+            "git status --short",
+            extractToolArgSummary("run_command", """{"CommandLine":"git status --short\nexit 0"}"""),
+        )
+        assertEquals(
+            "parseSkillFrontmatter",
+            extractToolArgSummary("grep_search", """{"Query":"parseSkillFrontmatter"}"""),
+        )
+        assertNull(extractToolArgSummary("read_file", "   "))
+    }
+
+    @Test
+    fun `resolveSupportedEffortsForModel and resolveModelVariantForEffort sync with model capabilities`() {
+        val models = listOf(
+            ModelItem(id = "gemini-4-hydrogen-low", label = "Gemini 4 Hydrogen (Low)", family = "Gemini 4"),
+            ModelItem(id = "gemini-4-hydrogen-medium", label = "Gemini 4 Hydrogen (Medium)", family = "Gemini 4"),
+            ModelItem(id = "gemini-4-hydrogen-high", label = "Gemini 4 Hydrogen (High)", family = "Gemini 4"),
+            ModelItem(id = "gemini-4-hydrogen-xhigh", label = "Gemini 4 Hydrogen (XHigh)", family = "Gemini 4"),
+            ModelItem(id = "gemini-4-neon-max", label = "Gemini 4 Neon (Max)", family = "Gemini 4"),
+        )
+        val hydrogenEfforts = resolveSupportedEffortsForModel(models, "gemini-4-hydrogen-xhigh")
+        assertEquals(listOf("low", "medium", "high", "xhigh"), hydrogenEfforts.map { it.id })
+        assertEquals(
+            "gemini-4-hydrogen-high",
+            resolveModelVariantForEffort(models, "gemini-4-hydrogen-xhigh", "high")?.id,
+        )
     }
 }

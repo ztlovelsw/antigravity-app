@@ -1,23 +1,31 @@
 package com.antigravity.remote.ui.screens
 
 import android.net.Uri
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.WrapText
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -61,10 +69,15 @@ fun WorkspaceScreen(
     onMentionInChat: (String) -> Unit,
     onRefreshGit: () -> Unit,
     onRunCommand: (String) -> Unit,
+    onClearTerminal: () -> Unit = {},
+    onSendTerminalToChat: () -> Unit = {},
+    subTab: Int = 0,
+    onSelectSubTab: (Int) -> Unit = {},
+    filesListState: LazyListState = rememberLazyListState(),
+    gitScrollState: ScrollState = rememberScrollState(),
 ) {
-    var subTab by remember { mutableIntStateOf(0) } // 0=Files, 1=Git, 2=Terminal
     var showWsPicker by remember { mutableStateOf(false) }
-    var terminalInput by remember { mutableStateOf("") }
+    var terminalInput by rememberSaveable { mutableStateOf("") }
     val pageBg = AppSurfaces.pageBackground()
 
     Column(
@@ -129,7 +142,7 @@ fun WorkspaceScreen(
             ),
             selectedIndex = subTab,
             onSelect = { idx ->
-                subTab = idx
+                onSelectSubTab(idx)
                 if (idx == 1) onRefreshGit()
             },
             trackColor = AppSurfaces.cardContainer(),
@@ -139,6 +152,7 @@ fun WorkspaceScreen(
         when (subTab) {
             0 -> FilesBrowserPane(
                 state = state,
+                listState = filesListState,
                 onNavigateFiles = onNavigateFiles,
                 onSearchFilesChange = onSearchFilesChange,
                 onToggleShowIgnoredFiles = onToggleShowIgnoredFiles,
@@ -151,6 +165,7 @@ fun WorkspaceScreen(
             )
             1 -> GitChangesPane(
                 state = state,
+                scrollState = gitScrollState,
                 onOpenChangedFile = onOpenFileByPath,
             )
             2 -> QuickTerminalPane(
@@ -161,6 +176,8 @@ fun WorkspaceScreen(
                     onRunCommand(cmd)
                     terminalInput = ""
                 },
+                onClearOutput = onClearTerminal,
+                onSendToChat = onSendTerminalToChat,
             )
         }
     }
@@ -259,6 +276,7 @@ fun WorkspaceScreen(
 @Composable
 private fun FilesBrowserPane(
     state: MainUiState,
+    listState: LazyListState,
     onNavigateFiles: (String) -> Unit,
     onSearchFilesChange: (String) -> Unit,
     onToggleShowIgnoredFiles: () -> Unit,
@@ -274,7 +292,13 @@ private fun FilesBrowserPane(
         TonalTextField(
             value = state.fileSearchQuery,
             onValueChange = onSearchFilesChange,
-            placeholder = { Text("搜索项目文件（支持任意格式预览与下载）…") },
+            placeholder = {
+                Text(
+                    "搜索工作区文件…",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
             leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
             trailingIcon = {
                 if (state.fileSearchQuery.isNotEmpty()) {
@@ -328,7 +352,7 @@ private fun FilesBrowserPane(
             FilterChip(
                 selected = state.showIgnoredFiles,
                 onClick = onToggleShowIgnoredFiles,
-                label = { Text("显示构建/隐藏目录") },
+                label = { Text("显示忽略目录 (node_modules / build)") },
                 leadingIcon = if (state.showIgnoredFiles) {
                     { Icon(Icons.Rounded.Visibility, contentDescription = null, modifier = Modifier.size(15.dp)) }
                 } else null,
@@ -378,13 +402,14 @@ private fun FilesBrowserPane(
                 icon = if (state.fileSearchQuery.isNotBlank()) Icons.Rounded.SearchOff else Icons.Rounded.FolderOff,
                 title = if (state.fileSearchQuery.isNotBlank()) "未找到匹配文件" else "目录为空",
                 subtitle = if (state.fileSearchQuery.isNotBlank()) {
-                    "尝试更换关键词，或开启「显示构建/隐藏目录」"
+                    "尝试更换关键词，或开启「显示忽略目录」"
                 } else {
                     "该目录下没有可显示的文件"
                 },
             )
         } else {
             LazyColumn(
+                state = listState,
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
@@ -662,6 +687,7 @@ private fun DownloadStatusBanner(
 @Composable
 private fun GitChangesPane(
     state: MainUiState,
+    scrollState: ScrollState,
     onOpenChangedFile: (String) -> Unit,
 ) {
     val git = state.gitOverview
@@ -686,7 +712,7 @@ private fun GitChangesPane(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(scrollState)
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
@@ -708,7 +734,48 @@ private fun GitChangesPane(
             )
         }
 
-        if (git.changes.isNotEmpty()) {
+        if (git.changes.isEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = AppSurfaces.cardContainer(),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f),
+                        modifier = Modifier.size(42.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                Icons.Rounded.CheckCircleOutline,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "工作树干净",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "当前分支 ${git.branch} 没有未提交的本地更改",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        } else {
             Column(modifier = Modifier.fillMaxWidth()) {
                 SectionHeader(title = "变更列表（点击可预览文件）")
                 Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -798,6 +865,64 @@ private fun GitChangesPane(
                 }
             }
         }
+
+        if (git.recentCommits.isNotEmpty()) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                SectionHeader(title = "最近提交")
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    git.recentCommits.forEachIndexed { idx, commit ->
+                        Surface(
+                            shape = expressiveGroupShape(idx, git.recentCommits.size),
+                            color = AppSurfaces.cardContainer(),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                                verticalAlignment = Alignment.Top,
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                                ) {
+                                    Text(
+                                        text = commit.hash,
+                                        style = CodeTextStyle,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                    )
+                                }
+                                Spacer(Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = commit.subject,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    val metaLine = listOfNotNull(
+                                        commit.author.takeIf { it.isNotBlank() },
+                                        commit.relativeTime.takeIf { it.isNotBlank() },
+                                    ).joinToString(" · ")
+                                    if (metaLine.isNotBlank()) {
+                                        Text(
+                                            text = metaLine,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -807,14 +932,19 @@ private fun QuickTerminalPane(
     input: String,
     onInputChange: (String) -> Unit,
     onRun: (String) -> Unit,
+    onClearOutput: () -> Unit,
+    onSendToChat: () -> Unit,
 ) {
+    val clipboard = LocalClipboardManager.current
     val quickCmds = listOf("git status", "git log -n 5 --oneline", "agy --version", "dir")
+    var wrapLines by rememberSaveable { mutableStateOf(true) }
+    var copiedOutput by remember(state.terminalOutput, state.lastTerminalCommand) { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Row(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -834,11 +964,44 @@ private fun QuickTerminalPane(
             }
         }
 
+        if (state.terminalHistory.isNotEmpty()) {
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    Icons.Rounded.History,
+                    contentDescription = "历史命令",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(15.dp),
+                )
+                state.terminalHistory.forEach { pastCmd ->
+                    AssistChip(
+                        onClick = { onInputChange(pastCmd) },
+                        label = {
+                            Text(
+                                pastCmd,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.widthIn(max = 180.dp),
+                            )
+                        },
+                        shape = CircleShape,
+                        border = null,
+                        colors = AssistChipDefaults.assistChipColors(
+                            containerColor = AppSurfaces.nestedContainer(),
+                        ),
+                    )
+                }
+            }
+        }
+
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             TonalTextField(
                 value = input,
                 onValueChange = onInputChange,
-                placeholder = { Text("在工作区执行 Shell 命令…") },
+                placeholder = { Text("在工作区执行 Shell 命令…", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 singleLine = true,
                 shape = CircleShape,
                 containerColor = AppSurfaces.cardContainer(),
@@ -866,7 +1029,12 @@ private fun QuickTerminalPane(
         ) {
             val out = state.terminalOutput
             if (out == null) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(24.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
                     Text(
                         text = "选择上方快捷命令或输入指令，即可远程在电脑工作区执行",
                         style = MaterialTheme.typography.bodySmall,
@@ -875,6 +1043,7 @@ private fun QuickTerminalPane(
                 }
             } else {
                 Column(modifier = Modifier.fillMaxSize()) {
+                    // Header row: command + exit badge
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -890,6 +1059,7 @@ private fun QuickTerminalPane(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        Spacer(Modifier.width(8.dp))
                         Surface(
                             shape = CircleShape,
                             color = if (out.exitCode == 0) MaterialTheme.colorScheme.tertiaryContainer
@@ -904,19 +1074,130 @@ private fun QuickTerminalPane(
                             )
                         }
                     }
-                    Column(
+
+                    // Action toolbar: wrap toggle, copy, send to Antigravity, clear
+                    Row(
                         modifier = Modifier
+                            .fillMaxWidth()
+                            .background(AppSurfaces.nestedContainer().copy(alpha = 0.55f))
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        FilterChip(
+                            selected = wrapLines,
+                            onClick = { wrapLines = !wrapLines },
+                            label = { Text("自动换行", style = MaterialTheme.typography.labelSmall) },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.AutoMirrored.Rounded.WrapText,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            },
+                            shape = CircleShape,
+                            border = null,
+                            modifier = Modifier.height(30.dp),
+                        )
+                        AssistChip(
+                            onClick = {
+                                val combined = buildString {
+                                    append("$ ").append(state.lastTerminalCommand).append('\n')
+                                    if (out.stdout.isNotBlank()) append(out.stdout.trimEnd()).append('\n')
+                                    if (out.stderr.isNotBlank()) append(out.stderr.trimEnd())
+                                }.trimEnd()
+                                clipboard.setText(AnnotatedString(combined))
+                                copiedOutput = true
+                            },
+                            label = { Text(if (copiedOutput) "已复制" else "复制", style = MaterialTheme.typography.labelSmall) },
+                            leadingIcon = {
+                                Icon(
+                                    if (copiedOutput) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            },
+                            shape = CircleShape,
+                            border = null,
+                            colors = AssistChipDefaults.assistChipColors(containerColor = AppSurfaces.cardContainer()),
+                            modifier = Modifier.height(30.dp),
+                        )
+                        AssistChip(
+                            onClick = onSendToChat,
+                            label = { Text("AI 排查", style = MaterialTheme.typography.labelSmall) },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Rounded.AutoAwesome,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            },
+                            shape = CircleShape,
+                            border = null,
+                            colors = AssistChipDefaults.assistChipColors(
+                                containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f),
+                                labelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            ),
+                            modifier = Modifier.height(30.dp),
+                        )
+                        AssistChip(
+                            onClick = onClearOutput,
+                            label = { Text("清空", style = MaterialTheme.typography.labelSmall) },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Rounded.DeleteOutline,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            },
+                            shape = CircleShape,
+                            border = null,
+                            colors = AssistChipDefaults.assistChipColors(containerColor = AppSurfaces.cardContainer()),
+                            modifier = Modifier.height(30.dp),
+                        )
+                    }
+
+                    val outputModifier = if (wrapLines) {
+                        Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                            .padding(14.dp)
+                    } else {
+                        Modifier
                             .fillMaxSize()
                             .verticalScroll(rememberScrollState())
                             .horizontalScroll(rememberScrollState())
-                            .padding(14.dp),
-                    ) {
-                        if (out.stdout.isNotBlank()) {
-                            Text(out.stdout, style = CodeTextStyle, color = MaterialTheme.colorScheme.onSurface)
-                        }
-                        if (out.stderr.isNotBlank()) {
-                            Spacer(Modifier.height(8.dp))
-                            Text(out.stderr, style = CodeTextStyle, color = MaterialTheme.colorScheme.error)
+                            .padding(14.dp)
+                    }
+
+                    SelectionContainer {
+                        Column(modifier = outputModifier) {
+                            if (out.stdout.isNotBlank()) {
+                                Text(
+                                    text = out.stdout,
+                                    style = CodeTextStyle,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    softWrap = wrapLines,
+                                )
+                            }
+                            if (out.stderr.isNotBlank()) {
+                                if (out.stdout.isNotBlank()) Spacer(Modifier.height(8.dp))
+                                Text(
+                                    text = out.stderr,
+                                    style = CodeTextStyle,
+                                    color = MaterialTheme.colorScheme.error,
+                                    softWrap = wrapLines,
+                                )
+                            }
+                            if (out.stdout.isBlank() && out.stderr.isBlank()) {
+                                Text(
+                                    text = "(无输出)",
+                                    style = CodeTextStyle,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
                     }
                 }

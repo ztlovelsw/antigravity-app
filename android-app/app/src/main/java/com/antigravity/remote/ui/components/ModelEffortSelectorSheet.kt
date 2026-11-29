@@ -173,6 +173,38 @@ private fun groupBaseModels(models: List<ModelItem>): List<BaseModelGroup> {
     }
 }
 
+fun effortMetaById(id: String): EffortMeta {
+    val clean = id.trim().lowercase()
+    return ALL_EFFORT_METAS.firstOrNull { it.id == clean } ?: ALL_EFFORT_METAS[2]
+}
+
+fun resolveSupportedEffortsForModel(
+    models: List<ModelItem>,
+    selectedModelId: String,
+): List<EffortMeta> {
+    if (models.isEmpty()) return ALL_EFFORT_METAS
+    val groups = groupBaseModels(models)
+    val matched = groups.firstOrNull { group ->
+        group.fallbackModel.id.equals(selectedModelId, ignoreCase = true) ||
+            group.variantsByEffort.values.any { it.id.equals(selectedModelId, ignoreCase = true) }
+    }
+    return matched?.supportedEfforts ?: ALL_EFFORT_METAS
+}
+
+fun resolveModelVariantForEffort(
+    models: List<ModelItem>,
+    selectedModelId: String,
+    effort: String,
+): ModelItem? {
+    if (models.isEmpty()) return null
+    val groups = groupBaseModels(models)
+    val matched = groups.firstOrNull { group ->
+        group.fallbackModel.id.equals(selectedModelId, ignoreCase = true) ||
+            group.variantsByEffort.values.any { it.id.equals(selectedModelId, ignoreCase = true) }
+    } ?: return null
+    return matched.resolveModel(effort.trim().lowercase())
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ModelAndEffortPickerSheet(
@@ -516,25 +548,42 @@ private fun CodexEffortSliderStep(
             }
         }
 
-        // Dynamic Hero Telemetry Card (Codex obsidian-aurora aesthetic)
+        // Dynamic Hero Telemetry Card (theme-adaptive Material 3 / aurora aesthetic)
+        val isDark = AppSurfaces.isDark()
+        val heroBgColors = if (isDark) {
+            listOf(Color(0xFF12141A), Color(0xFF1A1E2A))
+        } else {
+            listOf(
+                MaterialTheme.colorScheme.surfaceContainerLow,
+                MaterialTheme.colorScheme.surfaceContainer,
+            )
+        }
+        val heroTitleColor = if (isDark) Color.White else MaterialTheme.colorScheme.onSurface
+        val heroSubtitleColor = if (isDark) Color(0xFFBDC3D0) else MaterialTheme.colorScheme.onSurfaceVariant
+        val heroPillBg = if (isDark) Color.White.copy(alpha = 0.06f) else MaterialTheme.colorScheme.surfaceContainerHigh
+        val heroCodeColor = if (isDark) Color(0xFF9AA3B5) else MaterialTheme.colorScheme.onSurfaceVariant
+        val inactiveBarBrush = if (isDark) {
+            Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.16f), Color.White.copy(alpha = 0.10f)))
+        } else {
+            Brush.verticalGradient(
+                listOf(
+                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                ),
+            )
+        }
+
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(24.dp))
-                .background(
-                    Brush.linearGradient(
-                        colors = listOf(
-                            Color(0xFF12141A),
-                            Color(0xFF1A1E2A),
-                        ),
-                    ),
-                )
+                .background(Brush.linearGradient(colors = heroBgColors))
                 .border(
                     width = 1.25.dp,
                     brush = Brush.linearGradient(
                         colors = listOf(
-                            animStartColor.copy(alpha = 0.85f * pulseAlpha),
-                            animEndColor.copy(alpha = 0.85f * pulseAlpha),
+                            animStartColor.copy(alpha = (if (isDark) 0.85f else 0.55f) * pulseAlpha),
+                            animEndColor.copy(alpha = (if (isDark) 0.85f else 0.55f) * pulseAlpha),
                         ),
                     ),
                     shape = RoundedCornerShape(24.dp),
@@ -570,7 +619,7 @@ private fun CodexEffortSliderStep(
                                     .clip(CircleShape)
                                     .background(
                                         if (active) Brush.verticalGradient(listOf(animEndColor, animStartColor))
-                                        else Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.16f), Color.White.copy(alpha = 0.10f))),
+                                        else inactiveBarBrush,
                                     ),
                             )
                         }
@@ -587,17 +636,17 @@ private fun CodexEffortSliderStep(
                                 text = currentMeta.title,
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
-                                color = Color.White,
+                                color = heroTitleColor,
                             )
                             Surface(
                                 shape = CircleShape,
-                                color = animStartColor.copy(alpha = 0.24f),
+                                color = animStartColor.copy(alpha = if (isDark) 0.24f else 0.14f),
                             ) {
                                 Text(
                                     text = currentMeta.shortLabel,
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.ExtraBold,
-                                    color = animEndColor,
+                                    color = if (isDark) animEndColor else animStartColor,
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                                 )
                             }
@@ -606,7 +655,7 @@ private fun CodexEffortSliderStep(
                         Text(
                             text = currentMeta.subtitle,
                             style = MaterialTheme.typography.bodySmall,
-                            color = Color(0xFFBDC3D0),
+                            color = heroSubtitleColor,
                         )
                     }
                 }
@@ -614,7 +663,7 @@ private fun CodexEffortSliderStep(
                 // Target model preview pill
                 Surface(
                     shape = RoundedCornerShape(12.dp),
-                    color = Color.White.copy(alpha = 0.06f),
+                    color = heroPillBg,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Row(
@@ -624,14 +673,14 @@ private fun CodexEffortSliderStep(
                         Icon(
                             Icons.Rounded.Psychology,
                             contentDescription = null,
-                            tint = animEndColor,
+                            tint = if (isDark) animEndColor else animStartColor,
                             modifier = Modifier.size(16.dp),
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
                             text = resolvedModel.label,
                             style = MaterialTheme.typography.labelMedium,
-                            color = Color.White,
+                            color = heroTitleColor,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.weight(1f),
                             maxLines = 1,
@@ -640,7 +689,7 @@ private fun CodexEffortSliderStep(
                         Text(
                             text = "effort=${currentMeta.id}",
                             style = CodeTextStyle,
-                            color = Color(0xFF9AA3B5),
+                            color = heroCodeColor,
                         )
                     }
                 }
@@ -722,13 +771,18 @@ private fun CodexSlidingWindowTrack(
         }
     }
 
+    val isDark = AppSurfaces.isDark()
+    val trackBgColor = if (isDark) Color(0xFF14161D) else MaterialTheme.colorScheme.surfaceContainerHigh
+    val unselectedTitleColor = if (isDark) Color.White else MaterialTheme.colorScheme.onSurface
+    val unselectedSubColor = if (isDark) Color.White else MaterialTheme.colorScheme.onSurfaceVariant
+
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(trackHeight)
                 .clip(RoundedCornerShape(22.dp))
-                .background(Color(0xFF14161D))
+                .background(trackBgColor)
                 .padding(trackPad),
         ) {
             val innerWidthPx = with(density) { maxWidth.toPx() }
@@ -825,7 +879,7 @@ private fun CodexSlidingWindowTrack(
                                 text = meta.shortLabel,
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = if (isSelected) FontWeight.ExtraBold else FontWeight.Medium,
-                                color = Color.White.copy(alpha = textAlpha),
+                                color = if (isSelected) Color.White else unselectedTitleColor.copy(alpha = if (isDark) textAlpha else 0.78f),
                             )
                             Text(
                                 text = when (meta.id) {
@@ -836,7 +890,7 @@ private fun CodexSlidingWindowTrack(
                                     else -> "极限"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = Color.White.copy(alpha = if (isSelected) 0.92f else 0.45f),
+                                color = if (isSelected) Color.White.copy(alpha = 0.92f) else unselectedSubColor.copy(alpha = if (isDark) 0.45f else 0.72f),
                             )
                         }
                     }

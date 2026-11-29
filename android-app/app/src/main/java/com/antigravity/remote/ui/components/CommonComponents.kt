@@ -277,9 +277,10 @@ fun TonalSegmentedControl(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(4.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            val useCompactText = options.size >= 3 && options.any { it.length >= 8 }
             options.forEachIndexed { index, label ->
                 val selected = index == selectedIndex
                 val enabled = enabledFlags?.getOrNull(index) ?: true
@@ -304,15 +305,16 @@ fun TonalSegmentedControl(
                         .clip(CircleShape)
                         .background(bgColor)
                         .clickable(enabled = enabled) { onSelect(index) }
-                        .padding(horizontal = 10.dp, vertical = 9.dp),
+                        .padding(horizontal = if (useCompactText) 6.dp else 10.dp, vertical = 9.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
                         text = label,
-                        style = MaterialTheme.typography.labelLarge,
+                        style = if (useCompactText) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelLarge,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                         color = fgColor,
                         maxLines = 1,
+                        softWrap = false,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }

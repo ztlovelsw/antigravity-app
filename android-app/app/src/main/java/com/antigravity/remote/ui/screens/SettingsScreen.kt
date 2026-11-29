@@ -9,6 +9,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -136,6 +137,7 @@ fun SettingsScreen(
     onCancelAppUpdateDownload: () -> Unit,
     onInstallDownloadedUpdate: () -> Unit,
     onOpenInstallPermission: () -> Unit,
+    mainScrollState: ScrollState = rememberScrollState(),
 ) {
     BackHandler(enabled = state.settingsSubPage != SettingsSubPage.MAIN) {
         onCloseSubPage()
@@ -158,6 +160,7 @@ fun SettingsScreen(
         when (subPage) {
             SettingsSubPage.MAIN -> SettingsMainContent(
                 state = state,
+                scrollState = mainScrollState,
                 onOpenDrawer = onOpenDrawer,
                 onOpenSubPage = onOpenSubPage,
                 onRefresh = onRefresh,
@@ -223,6 +226,7 @@ fun SettingsScreen(
 @Composable
 private fun SettingsMainContent(
     state: MainUiState,
+    scrollState: ScrollState,
     onOpenDrawer: () -> Unit,
     onOpenSubPage: (SettingsSubPage) -> Unit,
     onRefresh: () -> Unit,
@@ -280,7 +284,7 @@ private fun SettingsMainContent(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(scrollState)
                 .padding(horizontal = 16.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {

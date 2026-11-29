@@ -364,8 +364,11 @@ internal fun shouldAutoScrollToBottom(
     prevPrependEpoch: Long = 0L,
     nextPrependEpoch: Long = 0L,
 ): Boolean {
-    if (itemCount <= 0 || nextTailKey == null || !nearBottom || suppressForPrepend) return false
+    if (itemCount <= 0 || nextTailKey == null || suppressForPrepend) return false
+    // Switching to (or opening) a conversation must always jump to the latest message,
+    // even if a long transcript starts laid out at index 0 (nearBottom == false).
     if (prevConvId != nextConvId) return true
+    if (!nearBottom) return false
     if (nextPrependEpoch != prevPrependEpoch) return false
     return nextTailKey != prevTailKey
 }
@@ -379,15 +382,30 @@ internal fun shouldAutoScrollToBottom(
 internal suspend fun collectAutoScrollSignals(
     signals: Flow<StreamScrollSignal>,
     streamThrottleMs: Long = 80L,
-    onScrollToBottom: suspend (signal: StreamScrollSignal) -> Unit,
+    initialConvId: String? = null,
+    initialTailKey: String? = null,
+    onStateCommitted: (convId: String?, tailKey: String?) -> Unit = { _, _ -> },
+    onScrollToBottom: suspend (signal: StreamScrollSignal, isConversationSwitch: Boolean) -> Unit,
 ) {
-    var lastConvId: String? = null
-    var lastTailKey: String? = null
+    var lastConvId: String? = initialConvId
+    var lastTailKey: String? = initialTailKey
     var lastPrependEpoch = 0L
     signals
         .distinctUntilChanged()
         .conflate()
         .collect { signal ->
+            if (signal.itemCount <= 0 || signal.tailKey == null) {
+                // Messages were cleared (e.g. loading a newly opened conversation or starting new chat).
+                // Reset tracked conversation so the first loaded batch triggers scroll-to-bottom.
+                if (signal.convId != lastConvId || lastTailKey != null) {
+                    lastConvId = null
+                    lastTailKey = null
+                    onStateCommitted(null, null)
+                }
+                lastPrependEpoch = signal.prependEpoch
+                return@collect
+            }
+            val isConversationSwitch = lastConvId != signal.convId
             val shouldScroll = shouldAutoScrollToBottom(
                 prevConvId = lastConvId,
                 nextConvId = signal.convId,
@@ -402,8 +420,9 @@ internal suspend fun collectAutoScrollSignals(
             lastConvId = signal.convId
             lastTailKey = signal.tailKey
             lastPrependEpoch = signal.prependEpoch
+            onStateCommitted(lastConvId, lastTailKey)
             if (shouldScroll) {
-                onScrollToBottom(signal)
+                onScrollToBottom(signal, isConversationSwitch)
                 if (signal.isStreaming && streamThrottleMs > 0L) {
                     delay(streamThrottleMs)
                 }

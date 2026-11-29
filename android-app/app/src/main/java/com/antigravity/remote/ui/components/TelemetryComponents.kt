@@ -25,10 +25,14 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.antigravity.remote.data.ContextUsageSummary
 import com.antigravity.remote.data.QuotaBucketItem
 import com.antigravity.remote.data.QuotaSummary
@@ -72,23 +76,52 @@ fun ContextUsageIconButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val percent = if (contextUsage?.available == true) contextUsage.usedPercent.toFloat().coerceIn(0f, 100f) else 0f
+    val available = contextUsage?.available == true
+    val percent = if (available) contextUsage.usedPercent.toFloat().coerceIn(0f, 100f) else 0f
     val ringColor = when {
+        !available -> MaterialTheme.colorScheme.onSurfaceVariant
         percent >= 85f -> MaterialTheme.colorScheme.error
         percent >= 65f -> GeminiAmber
         else -> MaterialTheme.colorScheme.primary
     }
+    val accessibilityLabel = if (available) {
+        "上下文占用 ${percent.toInt()}%"
+    } else {
+        "暂无上下文统计"
+    }
 
     IconButton(
         onClick = onClick,
-        modifier = modifier.size(34.dp),
+        modifier = modifier
+            .size(34.dp)
+            .semantics { contentDescription = accessibilityLabel },
     ) {
-        ContextRing(
-            fraction = percent / 100f,
-            color = ringColor,
-            size = 18.dp,
-            strokeWidth = 2.4.dp,
-        )
+        Box(contentAlignment = Alignment.Center) {
+            ContextRing(
+                fraction = percent / 100f,
+                color = ringColor,
+                size = 20.dp,
+                strokeWidth = 2.2.dp,
+                emptyTrackAlpha = 0.36f,
+            )
+            if (available && percent >= 1f) {
+                Text(
+                    text = percent.toInt().coerceAtMost(99).toString(),
+                    fontSize = 7.sp,
+                    lineHeight = 7.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = ringColor,
+                    maxLines = 1,
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(4.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)),
+                )
+            }
+        }
     }
 }
 
@@ -143,13 +176,14 @@ fun ContextRing(
     color: Color,
     size: Dp,
     strokeWidth: Dp,
+    emptyTrackAlpha: Float = 0.32f,
 ) {
     val animated by animateFloatAsState(
         targetValue = fraction.coerceIn(0f, 1f),
         animationSpec = tween(450),
         label = "ctxRing",
     )
-    val trackColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+    val trackColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = emptyTrackAlpha)
     Canvas(modifier = Modifier.size(size)) {
         val stroke = Stroke(width = strokeWidth.toPx(), cap = StrokeCap.Round)
         drawArc(
@@ -383,6 +417,8 @@ fun ContextUsageDetailSheet(
                                             text = formatCompactTokens(cat.tokens),
                                             style = MaterialTheme.typography.labelLarge,
                                             fontWeight = FontWeight.SemiBold,
+                                            textAlign = TextAlign.End,
+                                            modifier = Modifier.widthIn(min = 48.dp),
                                         )
                                         cat.percent?.let { p ->
                                             Spacer(Modifier.width(8.dp))
@@ -390,7 +426,8 @@ fun ContextUsageDetailSheet(
                                                 text = "${String.format(Locale.US, "%.1f", p)}%",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.widthIn(min = 40.dp),
+                                                textAlign = TextAlign.End,
+                                                modifier = Modifier.widthIn(min = 44.dp),
                                             )
                                         }
                                     }

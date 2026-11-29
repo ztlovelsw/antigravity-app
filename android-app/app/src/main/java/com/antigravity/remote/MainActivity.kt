@@ -16,6 +16,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -32,9 +34,12 @@ import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -167,6 +172,16 @@ private fun MainShell(
     val scope = rememberCoroutineScope()
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
 
+    // Hoisted scroll & tab states so switching primary tabs or settings subpages never loses position
+    val chatListState = rememberLazyListState()
+    val chatLastScrolledConvId = remember { mutableStateOf<String?>(null) }
+    val chatLastScrolledTailKey = remember { mutableStateOf<String?>(null) }
+    val sessionsListState = rememberLazyListState()
+    var workspaceSubTab by rememberSaveable { mutableIntStateOf(0) }
+    val workspaceFilesListState = rememberLazyListState()
+    val workspaceGitScrollState = rememberScrollState()
+    val settingsMainScrollState = rememberScrollState()
+
     val openDrawer: () -> Unit = {
         scope.launch { drawerState.open() }
     }
@@ -281,9 +296,15 @@ private fun MainShell(
                     when (tab) {
                         MainTab.CHAT -> ChatScreen(
                             state = state,
+                            listState = chatListState,
+                            lastScrolledConvIdState = chatLastScrolledConvId,
+                            lastScrolledTailKeyState = chatLastScrolledTailKey,
                             onOpenDrawer = openDrawer,
                             onComposerChange = vm::updateComposerText,
                             onAppendComposer = vm::appendToComposer,
+                            onOpenFileMentionSheet = vm::openMentionFileSheet,
+                            onBrowseMentionFiles = vm::browseMentionFiles,
+                            onSearchMentionFiles = vm::updateMentionFileSearch,
                             onAddAttachments = vm::addPendingAttachments,
                             onRemoveAttachment = vm::removePendingAttachment,
                             onSend = vm::sendPrompt,
@@ -304,6 +325,7 @@ private fun MainShell(
                         )
                         MainTab.SESSIONS -> SessionsScreen(
                             state = state,
+                            listState = sessionsListState,
                             onOpenDrawer = openDrawer,
                             onSearchChange = vm::updateSessionSearch,
                             onRefresh = vm::refreshConversations,
@@ -312,6 +334,10 @@ private fun MainShell(
                         )
                         MainTab.WORKSPACE -> WorkspaceScreen(
                             state = state,
+                            subTab = workspaceSubTab,
+                            onSelectSubTab = { workspaceSubTab = it },
+                            filesListState = workspaceFilesListState,
+                            gitScrollState = workspaceGitScrollState,
                             onOpenDrawer = openDrawer,
                             onSelectWorkspace = vm::selectWorkspace,
                             onNewWorkspace = { vm.openCreateWorkspacePicker() },
@@ -335,9 +361,12 @@ private fun MainShell(
                             },
                             onRefreshGit = vm::refreshGitOverview,
                             onRunCommand = vm::runTerminalCommand,
+                            onClearTerminal = vm::clearTerminalOutput,
+                            onSendTerminalToChat = vm::sendTerminalOutputToChat,
                         )
                         MainTab.SETTINGS -> SettingsScreen(
                             state = state,
+                            mainScrollState = settingsMainScrollState,
                             onOpenDrawer = openDrawer,
                             onOpenSubPage = vm::openSettingsSubPage,
                             onCloseSubPage = vm::closeSettingsSubPage,
@@ -568,71 +597,91 @@ private fun MainNavigationDrawerSheet(
                 }
             }
 
-            LazyColumn(
+            val drawerBg = MaterialTheme.colorScheme.surfaceContainerLow
+            Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                if (recentConversations.isEmpty()) {
-                    item {
-                        Text(
-                            text = "暂无历史对话",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
-                        )
-                    }
-                } else {
-                    items(recentConversations, key = { it.id }) { conv ->
-                        val isCurrent = conv.id == state.currentConversationId && state.selectedTab == MainTab.CHAT
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(
-                                    if (isCurrent) MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
-                                    else androidx.compose.ui.graphics.Color.Transparent,
-                                )
-                                .clickable { onOpenConversation(conv) }
-                                .padding(horizontal = 12.dp, vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            if (conv.notFullyIdle) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(7.dp)
-                                        .clip(CircleShape)
-                                        .background(MaterialTheme.colorScheme.tertiary),
-                                )
-                            } else {
-                                Icon(
-                                    Icons.Rounded.ChatBubbleOutline,
-                                    contentDescription = null,
-                                    tint = if (isCurrent) MaterialTheme.colorScheme.onSecondaryContainer
-                                    else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                                    modifier = Modifier.size(15.dp),
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 18.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    if (recentConversations.isEmpty()) {
+                        item {
+                            Text(
+                                text = "暂无历史对话",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+                            )
+                        }
+                    } else {
+                        items(recentConversations, key = { it.id }) { conv ->
+                            val isCurrent = conv.id == state.currentConversationId && state.selectedTab == MainTab.CHAT
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(
+                                        if (isCurrent) MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
+                                        else Color.Transparent,
+                                    )
+                                    .clickable { onOpenConversation(conv) }
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (conv.notFullyIdle) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(MaterialTheme.colorScheme.tertiary),
+                                    )
+                                } else {
+                                    Icon(
+                                        Icons.Rounded.ChatBubbleOutline,
+                                        contentDescription = null,
+                                        tint = if (isCurrent) MaterialTheme.colorScheme.onSecondaryContainer
+                                        else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                }
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    text = conv.displayTitle,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (isCurrent) MaterialTheme.colorScheme.onSecondaryContainer
+                                    else MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
                                 )
                             }
-                            Spacer(Modifier.width(10.dp))
-                            Text(
-                                text = conv.displayTitle,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (isCurrent) MaterialTheme.colorScheme.onSecondaryContainer
-                                else MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
                         }
                     }
                 }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(22.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(Color.Transparent, drawerBg),
+                            ),
+                        ),
+                )
             }
 
-            // Drawer Footer: Floating Tonal Host Manager Card (no divider line)
-            Spacer(Modifier.height(10.dp))
+            HorizontalDivider(
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.32f),
+                modifier = Modifier.padding(horizontal = 16.dp),
+            )
+            // Drawer Footer: Floating Tonal Host Manager Card
+            Spacer(Modifier.height(6.dp))
             Surface(
                 onClick = onOpenHostManager,
                 shape = RoundedCornerShape(20.dp),
