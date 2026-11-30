@@ -1,5 +1,6 @@
 package com.antigravity.remote.ui.screens
 
+import android.content.ClipData
 import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
@@ -27,9 +28,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.Layout
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -58,6 +59,7 @@ import com.antigravity.remote.ui.components.selectPrimaryQuotaBucket
 import com.antigravity.remote.ui.theme.AppSurfaces
 import com.antigravity.remote.ui.theme.GeminiAmber
 import com.antigravity.remote.ui.theme.ThemeMode
+import kotlinx.coroutines.launch
 import java.util.Locale
 
 private data class PolicyOption(
@@ -270,7 +272,8 @@ private fun SettingsMainContent(
     onTestSystemIsland: () -> Unit,
 ) {
     val context = LocalContext.current
-    val clipboard = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
     val pageBg = AppSurfaces.pageBackground()
 
     var showTunnelConfigDialog by remember { mutableStateOf(false) }
@@ -691,8 +694,10 @@ private fun SettingsMainContent(
                                                 )
                                                 IconButton(
                                                     onClick = {
-                                                        clipboard.setText(AnnotatedString(tunnelUrl))
-                                                        copiedTunnelUrl = true
+                                                        scope.launch {
+                                                            clipboard.setClipEntry(ClipEntry(ClipData.newPlainText(null, tunnelUrl)))
+                                                            copiedTunnelUrl = true
+                                                        }
                                                     },
                                                     modifier = Modifier.size(28.dp),
                                                 ) {

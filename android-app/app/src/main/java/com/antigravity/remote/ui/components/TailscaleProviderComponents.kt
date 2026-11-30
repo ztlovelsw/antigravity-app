@@ -1,5 +1,6 @@
 package com.antigravity.remote.ui.components
 
+import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.background
@@ -8,6 +9,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Login
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.*
@@ -16,9 +18,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -28,6 +30,7 @@ import com.antigravity.remote.data.EmbeddedTailscaleStatus
 import com.antigravity.remote.data.TailscalePeer
 import com.antigravity.remote.data.TailscaleProviderMode
 import com.antigravity.remote.ui.theme.AppSurfaces
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -48,7 +51,8 @@ fun TailscaleProviderControlPanel(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    val clipboard = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
     var showConfigDialog by remember { mutableStateOf(false) }
     var showLogoutConfirm by remember { mutableStateOf(false) }
     var copiedAuthUrl by remember(embeddedStatus.authUrl) { mutableStateOf(false) }
@@ -229,14 +233,16 @@ fun TailscaleProviderControlPanel(
                                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                                             modifier = Modifier.heightIn(min = 36.dp),
                                         ) {
-                                            Icon(Icons.Rounded.Login, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Icon(Icons.AutoMirrored.Rounded.Login, contentDescription = null, modifier = Modifier.size(16.dp))
                                             Spacer(Modifier.width(6.dp))
                                             Text("浏览器授权登录", style = MaterialTheme.typography.labelMedium)
                                         }
                                         FilledTonalButton(
                                             onClick = {
-                                                clipboard.setText(AnnotatedString(authUrl))
-                                                copiedAuthUrl = true
+                                                scope.launch {
+                                                    clipboard.setClipEntry(ClipEntry(ClipData.newPlainText(null, authUrl)))
+                                                    copiedAuthUrl = true
+                                                }
                                             },
                                             shape = CircleShape,
                                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),

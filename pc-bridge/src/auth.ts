@@ -8,6 +8,12 @@ export type PermissionScope = 'chat' | 'files' | 'config' | 'terminal';
 
 export const DEFAULT_DEVICE_SCOPES: PermissionScope[] = ['chat', 'files', 'config', 'terminal'];
 
+export interface TrustedPeerBinding {
+  tailscalePeerId?: string;
+  tailscaleIps?: string[];
+  tailscaleHostName?: string;
+}
+
 export interface DeviceCredentialRecord {
   id: string;
   name: string;
@@ -16,6 +22,10 @@ export interface DeviceCredentialRecord {
   createdAt: string;
   lastUsedAt?: string;
   revoked?: boolean;
+  clientId?: string;
+  tailscalePeerId?: string;
+  tailscaleIps?: string[];
+  tailscaleHostName?: string;
 }
 
 export interface DeviceCredentialSummary {
@@ -24,6 +34,9 @@ export interface DeviceCredentialSummary {
   scopes: PermissionScope[];
   createdAt: string;
   lastUsedAt?: string;
+  clientId?: string;
+  tailscaleHostName?: string;
+  tailscaleIp?: string;
 }
 
 export interface AuthenticatedPrincipal {
@@ -34,6 +47,7 @@ export interface AuthenticatedPrincipal {
 }
 
 export interface AuthState {
+  machineId?: string;
   token?: string;
   createdAt: string;
   devices?: DeviceCredentialRecord[];
@@ -68,6 +82,68 @@ const PAIR_LOCK_SHORT_MS = 60 * 1000;
 const PAIR_LOCK_LONG_MS = 5 * 60 * 1000;
 const MAX_RATE_LIMIT_ENTRIES = 1024;
 const SIX_ASCII_DIGITS_RE = /^\d{6}$/;
+const SAFE_CLIENT_ID_RE = /^[a-zA-Z0-9._-]{8,128}$/;
+
+function sanitizeClientId(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return SAFE_CLIENT_ID_RE.test(trimmed) ? trimmed : undefined;
+}
+
+function normalizePeerIp(raw: string): string {
+  const clean = raw.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return clean.startsWith('::ffff:') ? clean.slice(7) : clean;
+}
+
+function normalizePeerBinding(peer: TrustedPeerBinding | null | undefined): TrustedPeerBinding | undefined {
+  if (!peer || typeof peer !== 'object') return undefined;
+  const tailscalePeerId =
+    typeof peer.tailscalePeerId === 'string' && peer.tailscalePeerId.trim()
+      ? peer.tailscalePeerId.trim().slice(0, 128)
+      : undefined;
+  const tailscaleHostName =
+    typeof peer.tailscaleHostName === 'string' && peer.tailscaleHostName.trim()
+      ? peer.tailscaleHostName.trim().slice(0, 128)
+      : undefined;
+  const tailscaleIps = Array.isArray(peer.tailscaleIps)
+    ? Array.from(
+        new Set(
+          peer.tailscaleIps
+            .filter((ip): ip is string => typeof ip === 'string')
+            .map(normalizePeerIp)
+            .filter(Boolean)
+        )
+      ).slice(0, 8)
+    : undefined;
+  if (!tailscalePeerId && (!tailscaleIps || tailscaleIps.length === 0)) {
+    return undefined;
+  }
+  return {
+    ...(tailscalePeerId ? { tailscalePeerId } : {}),
+    ...(tailscaleIps && tailscaleIps.length > 0 ? { tailscaleIps } : {}),
+    ...(tailscaleHostName ? { tailscaleHostName } : {}),
+  };
+}
+
+function peerMatchesRecord(record: DeviceCredentialRecord, peer: TrustedPeerBinding): boolean {
+  if (peer.tailscalePeerId && record.tailscalePeerId) {
+    return record.tailscalePeerId === peer.tailscalePeerId;
+  }
+  if (peer.tailscaleIps && peer.tailscaleIps.length > 0 && record.tailscaleIps && record.tailscaleIps.length > 0) {
+    const recSet = new Set(record.tailscaleIps.map(normalizePeerIp));
+    return peer.tailscaleIps.some((ip) => recSet.has(normalizePeerIp(ip)));
+  }
+  return false;
+}
+
+function arraysEqual(a: string[] | undefined, b: string[] | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
 
 function sha256Hex(raw: string): string {
   return crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
@@ -87,6 +163,7 @@ export type AuthRevocationEvent =
 export class AuthManager {
   private readonly stateDir: string;
   private readonly authFile: string;
+  private machineId: string = `brg-${crypto.randomBytes(8).toString('hex')}`;
   private legacyToken: string | null = null;
   private devices: DeviceCredentialRecord[] = [];
   private revokedLegacyTokenHashes = new Set<string>();
@@ -103,6 +180,10 @@ export class AuthManager {
     fs.mkdirSync(this.stateDir, { recursive: true });
     this.loadState(options.legacyEnvToken ?? process.env.AGY_BRIDGE_TOKEN);
     this.pairing = this.generatePairingCode();
+  }
+
+  public getMachineId(): string {
+    return this.machineId;
   }
 
   public onRevoked(listener: (event: AuthRevocationEvent) => void): () => void {
@@ -148,6 +229,9 @@ export class AuthManager {
           throw new Error('Auth state JSON is not an object');
         }
         const stateObj = parsed as AuthState;
+        if (typeof stateObj.machineId === 'string' && /^[a-zA-Z0-9._-]{8,128}$/.test(stateObj.machineId.trim())) {
+          this.machineId = stateObj.machineId.trim();
+        }
         if (typeof stateObj.createdAt === 'string' && stateObj.createdAt) {
           this.createdAt = stateObj.createdAt;
         }
@@ -166,13 +250,35 @@ export class AuthManager {
           persistedToken = stateObj.token;
         }
         if (Array.isArray(stateObj.devices)) {
-          this.devices = stateObj.devices.filter(
-            (d): d is DeviceCredentialRecord =>
-              Boolean(d) &&
-              typeof d.id === 'string' &&
-              typeof d.tokenHash === 'string' &&
-              d.tokenHash.length === 64
-          );
+          this.devices = stateObj.devices
+            .filter(
+              (d): d is DeviceCredentialRecord =>
+                Boolean(d) &&
+                typeof d.id === 'string' &&
+                typeof d.tokenHash === 'string' &&
+                d.tokenHash.length === 64
+            )
+            .map((d) => {
+              const cleanClientId = sanitizeClientId(d.clientId);
+              const cleanPeer = normalizePeerBinding({
+                tailscalePeerId: d.tailscalePeerId,
+                tailscaleIps: d.tailscaleIps,
+                tailscaleHostName: d.tailscaleHostName,
+              });
+              return {
+                id: d.id,
+                name: typeof d.name === 'string' && d.name.trim() ? d.name.trim().slice(0, 64) : 'Android Device',
+                tokenHash: d.tokenHash,
+                scopes: Array.isArray(d.scopes) ? Array.from(new Set(d.scopes)) : [...DEFAULT_DEVICE_SCOPES],
+                createdAt: typeof d.createdAt === 'string' && d.createdAt ? d.createdAt : this.createdAt,
+                ...(typeof d.lastUsedAt === 'string' && d.lastUsedAt ? { lastUsedAt: d.lastUsedAt } : {}),
+                ...(d.revoked ? { revoked: true } : {}),
+                ...(cleanClientId ? { clientId: cleanClientId } : {}),
+                ...(cleanPeer?.tailscalePeerId ? { tailscalePeerId: cleanPeer.tailscalePeerId } : {}),
+                ...(cleanPeer?.tailscaleIps ? { tailscaleIps: cleanPeer.tailscaleIps } : {}),
+                ...(cleanPeer?.tailscaleHostName ? { tailscaleHostName: cleanPeer.tailscaleHostName } : {}),
+              };
+            });
         }
       } catch (err: unknown) {
         console.error(`[AuthManager] Corrupted ${this.authFile}; refusing env token fallback:`, err);
@@ -205,6 +311,7 @@ export class AuthManager {
     const devices = overrides.devices ?? this.devices;
     const revokedSet = overrides.revokedLegacyTokenHashes ?? this.revokedLegacyTokenHashes;
     return {
+      machineId: this.machineId,
       ...(legacy ? { token: legacy } : {}),
       createdAt: this.createdAt,
       devices,
@@ -247,25 +354,184 @@ export class AuthManager {
 
   /**
    * Issues a unique, individually revocable credential for a paired device.
+   * When an active device with the same clientId or verified Tailscale peer already exists,
+   * updates it in place instead of creating duplicate device records.
    */
   public issueDeviceToken(
     deviceName = 'Android Device',
-    scopes: PermissionScope[] = [...DEFAULT_DEVICE_SCOPES]
+    scopes: PermissionScope[] = [...DEFAULT_DEVICE_SCOPES],
+    options: { clientId?: string; peer?: TrustedPeerBinding | null } = {}
   ): { deviceId: string; token: string; scopes: PermissionScope[] } {
-    const deviceId = `dev-${crypto.randomBytes(6).toString('hex')}`;
     const token = `agy_${crypto.randomBytes(24).toString('base64url')}`;
     const safeName = deviceName.trim().slice(0, 64) || 'Android Device';
+    const cleanClientId = sanitizeClientId(options.clientId);
+    const cleanPeer = normalizePeerBinding(options.peer);
+    const nowIso = new Date().toISOString();
+    const dedupScopes = Array.from(new Set(scopes));
+
+    let existingIdx = -1;
+    if (cleanClientId) {
+      existingIdx = this.devices.findIndex((d) => !d.revoked && d.clientId === cleanClientId);
+    }
+    if (existingIdx < 0 && cleanPeer) {
+      existingIdx = this.devices.findIndex((d) => !d.revoked && peerMatchesRecord(d, cleanPeer));
+    }
+
+    if (existingIdx >= 0) {
+      const existing = this.devices[existingIdx];
+      const mergedIps = Array.from(
+        new Set([...(cleanPeer?.tailscaleIps ?? []), ...(existing.tailscaleIps ?? [])])
+      ).slice(0, 8);
+      const updatedRecord: DeviceCredentialRecord = {
+        ...existing,
+        name: safeName,
+        tokenHash: sha256Hex(token),
+        scopes: dedupScopes,
+        lastUsedAt: nowIso,
+        ...(cleanClientId ? { clientId: cleanClientId } : {}),
+        ...(cleanPeer?.tailscalePeerId ? { tailscalePeerId: cleanPeer.tailscalePeerId } : {}),
+        ...(mergedIps.length > 0 ? { tailscaleIps: mergedIps } : {}),
+        ...(cleanPeer?.tailscaleHostName ? { tailscaleHostName: cleanPeer.tailscaleHostName } : {}),
+      };
+      const nextDevices = this.devices.map((d, i) => (i === existingIdx ? updatedRecord : d));
+      this.persistState(this.buildState({ devices: nextDevices }));
+      this.devices = nextDevices;
+      return { deviceId: updatedRecord.id, token, scopes: updatedRecord.scopes };
+    }
+
+    const deviceId = `dev-${crypto.randomBytes(6).toString('hex')}`;
     const record: DeviceCredentialRecord = {
       id: deviceId,
       name: safeName,
       tokenHash: sha256Hex(token),
-      scopes: Array.from(new Set(scopes)),
-      createdAt: new Date().toISOString(),
+      scopes: dedupScopes,
+      createdAt: nowIso,
+      lastUsedAt: nowIso,
+      ...(cleanClientId ? { clientId: cleanClientId } : {}),
+      ...(cleanPeer?.tailscalePeerId ? { tailscalePeerId: cleanPeer.tailscalePeerId } : {}),
+      ...(cleanPeer?.tailscaleIps ? { tailscaleIps: cleanPeer.tailscaleIps } : {}),
+      ...(cleanPeer?.tailscaleHostName ? { tailscaleHostName: cleanPeer.tailscaleHostName } : {}),
     };
     const nextDevices = [...this.devices, record];
     this.persistState(this.buildState({ devices: nextDevices }));
     this.devices = nextDevices;
     return { deviceId, token, scopes: record.scopes };
+  }
+
+  /**
+   * Associates verified client/Tailscale machine identity with an active paired device so that
+   * future reconnects from this machine do not require entering a new 6-digit pairing code.
+   */
+  public recordDeviceIdentity(
+    deviceId: string,
+    identity: { deviceName?: string; clientId?: string; peer?: TrustedPeerBinding | null },
+    options: { silent?: boolean } = {}
+  ): boolean {
+    const idx = this.devices.findIndex((d) => d.id === deviceId && !d.revoked);
+    if (idx < 0) return false;
+    const current = this.devices[idx];
+    const cleanClientId = sanitizeClientId(identity.clientId);
+    const cleanPeer = normalizePeerBinding(identity.peer);
+    const safeName =
+      typeof identity.deviceName === 'string' && identity.deviceName.trim()
+        ? identity.deviceName.trim().slice(0, 64)
+        : undefined;
+
+    const nextClientId = cleanClientId ?? current.clientId;
+    const nextPeerId = cleanPeer?.tailscalePeerId ?? current.tailscalePeerId;
+    const nextHostName = cleanPeer?.tailscaleHostName ?? current.tailscaleHostName;
+    const nextIps = cleanPeer?.tailscaleIps
+      ? Array.from(new Set([...cleanPeer.tailscaleIps, ...(current.tailscaleIps ?? [])])).slice(0, 8)
+      : current.tailscaleIps;
+    const nextName = safeName && safeName !== 'Android Device' ? safeName : current.name;
+
+    const changed =
+      nextClientId !== current.clientId ||
+      nextPeerId !== current.tailscalePeerId ||
+      nextHostName !== current.tailscaleHostName ||
+      !arraysEqual(nextIps, current.tailscaleIps) ||
+      nextName !== current.name;
+
+    if (!changed) return false;
+
+    const updatedRecord: DeviceCredentialRecord = {
+      ...current,
+      name: nextName,
+      lastUsedAt: new Date().toISOString(),
+      ...(nextClientId ? { clientId: nextClientId } : {}),
+      ...(nextPeerId ? { tailscalePeerId: nextPeerId } : {}),
+      ...(nextIps && nextIps.length > 0 ? { tailscaleIps: nextIps } : {}),
+      ...(nextHostName ? { tailscaleHostName: nextHostName } : {}),
+    };
+    const nextDevices = this.devices.map((d, i) => (i === idx ? updatedRecord : d));
+    try {
+      this.persistState(this.buildState({ devices: nextDevices }));
+      this.devices = nextDevices;
+      return true;
+    } catch (err) {
+      if (options.silent) return false;
+      throw err;
+    }
+  }
+
+  /**
+   * Re-issues a fresh device token for a previously authenticated & non-revoked Tailscale machine
+   * without requiring a new 6-digit pairing code.
+   */
+  public reissueTrustedPeerToken(options: {
+    peer: TrustedPeerBinding | null | undefined;
+    clientId?: string;
+    deviceName?: string;
+  }): { deviceId: string; deviceName: string; token: string; scopes: PermissionScope[] } | null {
+    const cleanPeer = normalizePeerBinding(options.peer);
+    if (!cleanPeer) return null;
+
+    const activeMatches = this.devices
+      .map((record, index) => ({ record, index }))
+      .filter(({ record }) => !record.revoked && peerMatchesRecord(record, cleanPeer));
+
+    if (activeMatches.length === 0) return null;
+
+    // Prefer exact Tailscale peer ID match, then most recently active device
+    activeMatches.sort((a, b) => {
+      const exactA = cleanPeer.tailscalePeerId && a.record.tailscalePeerId === cleanPeer.tailscalePeerId ? 1 : 0;
+      const exactB = cleanPeer.tailscalePeerId && b.record.tailscalePeerId === cleanPeer.tailscalePeerId ? 1 : 0;
+      if (exactA !== exactB) return exactB - exactA;
+      const timeA = Date.parse(a.record.lastUsedAt || a.record.createdAt) || 0;
+      const timeB = Date.parse(b.record.lastUsedAt || b.record.createdAt) || 0;
+      return timeB - timeA;
+    });
+
+    const { record: existing, index: idx } = activeMatches[0];
+    const token = `agy_${crypto.randomBytes(24).toString('base64url')}`;
+    const cleanClientId = sanitizeClientId(options.clientId) ?? existing.clientId;
+    const safeName =
+      typeof options.deviceName === 'string' && options.deviceName.trim()
+        ? options.deviceName.trim().slice(0, 64)
+        : existing.name;
+    const mergedIps = Array.from(
+      new Set([...(cleanPeer.tailscaleIps ?? []), ...(existing.tailscaleIps ?? [])])
+    ).slice(0, 8);
+
+    const updatedRecord: DeviceCredentialRecord = {
+      ...existing,
+      name: safeName || existing.name,
+      tokenHash: sha256Hex(token),
+      lastUsedAt: new Date().toISOString(),
+      ...(cleanClientId ? { clientId: cleanClientId } : {}),
+      ...(cleanPeer.tailscalePeerId ? { tailscalePeerId: cleanPeer.tailscalePeerId } : {}),
+      ...(mergedIps.length > 0 ? { tailscaleIps: mergedIps } : {}),
+      ...(cleanPeer.tailscaleHostName ? { tailscaleHostName: cleanPeer.tailscaleHostName } : {}),
+    };
+    const nextDevices = this.devices.map((d, i) => (i === idx ? updatedRecord : d));
+    this.persistState(this.buildState({ devices: nextDevices }));
+    this.devices = nextDevices;
+    return {
+      deviceId: updatedRecord.id,
+      deviceName: updatedRecord.name,
+      token,
+      scopes: [...updatedRecord.scopes],
+    };
   }
 
   public listDevices(): DeviceCredentialSummary[] {
@@ -277,6 +543,9 @@ export class AuthManager {
         scopes: [...d.scopes],
         createdAt: d.createdAt,
         lastUsedAt: d.lastUsedAt,
+        ...(d.clientId ? { clientId: d.clientId } : {}),
+        ...(d.tailscaleHostName ? { tailscaleHostName: d.tailscaleHostName } : {}),
+        ...(d.tailscaleIps?.[0] ? { tailscaleIp: d.tailscaleIps[0] } : {}),
       }));
   }
 

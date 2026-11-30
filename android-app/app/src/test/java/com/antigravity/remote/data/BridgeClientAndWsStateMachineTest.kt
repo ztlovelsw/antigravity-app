@@ -388,4 +388,107 @@ class BridgeClientAndWsStateMachineTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `reconnectWithToken reuses authenticated session and falls back to ping on older bridges`() = runBlocking {
+        val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val serverThread = thread(isDaemon = true) {
+            try {
+                // Request 1: /api/pair/reconnect returns 200 with machineId
+                server.accept().use { sock ->
+                    val reader = sock.getInputStream().bufferedReader()
+                    val firstLine = reader.readLine().orEmpty()
+                    var contentLen = 0
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                        if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                            contentLen = line.substringAfter(':').trim().toIntOrNull() ?: 0
+                        }
+                    }
+                    if (contentLen > 0) reader.read(CharArray(contentLen))
+                    val body = """{"ok":true,"reused":true,"token":"tok-saved","deviceId":"dev-1","machineId":"brg-1234567890abcdef","hostName":"My-PC","tailscaleIp":"100.64.0.2","port":18765}"""
+                    val status = if (firstLine.startsWith("POST /api/pair/reconnect")) "200 OK" else "404 Not Found"
+                    val resp = "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.toByteArray().size}\r\nConnection: close\r\n\r\n$body"
+                    sock.getOutputStream().write(resp.toByteArray())
+                    sock.getOutputStream().flush()
+                }
+
+                // Request 2: /api/pair/reconnect returns 404 (older bridge)
+                server.accept().use { sock ->
+                    val reader = sock.getInputStream().bufferedReader()
+                    var contentLen = 0
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                        if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                            contentLen = line.substringAfter(':').trim().toIntOrNull() ?: 0
+                        }
+                    }
+                    if (contentLen > 0) reader.read(CharArray(contentLen))
+                    val body = """{"error":"Not Found"}"""
+                    val resp = "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: ${body.toByteArray().size}\r\nConnection: close\r\n\r\n$body"
+                    sock.getOutputStream().write(resp.toByteArray())
+                    sock.getOutputStream().flush()
+                }
+
+                // Request 3: fallback GET /api/ping returns 200
+                server.accept().use { sock ->
+                    val reader = sock.getInputStream().bufferedReader()
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                    }
+                    val body = """{"ok":true,"hostName":"Legacy-PC","tailscaleIp":"100.64.0.8"}"""
+                    val resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.toByteArray().size}\r\nConnection: close\r\n\r\n$body"
+                    sock.getOutputStream().write(resp.toByteArray())
+                    sock.getOutputStream().flush()
+                }
+
+                // Request 4: reconnectTrustedPeer returns 401 requiresPairingCode
+                server.accept().use { sock ->
+                    val reader = sock.getInputStream().bufferedReader()
+                    var contentLen = 0
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                        if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                            contentLen = line.substringAfter(':').trim().toIntOrNull() ?: 0
+                        }
+                    }
+                    if (contentLen > 0) reader.read(CharArray(contentLen))
+                    val body = """{"ok":false,"requiresPairingCode":true,"error":"需要配对码"}"""
+                    val resp = "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: ${body.toByteArray().size}\r\nConnection: close\r\n\r\n$body"
+                    sock.getOutputStream().write(resp.toByteArray())
+                    sock.getOutputStream().flush()
+                }
+            } catch (_: Throwable) {
+            }
+        }
+
+        try {
+            val client = BridgeClient()
+            val baseUrl = "http://127.0.0.1:${server.localPort}"
+
+            val res1 = client.reconnectWithToken(baseUrl, "tok-saved", "and-test-client")
+            assertTrue(res1.isSuccess)
+            assertEquals("brg-1234567890abcdef", res1.getOrNull()?.machineId)
+            assertEquals("dev-1", res1.getOrNull()?.deviceId)
+            assertEquals(true, res1.getOrNull()?.reused)
+
+            val res2 = client.reconnectWithToken(baseUrl, "tok-legacy", "and-test-client")
+            assertTrue(res2.isSuccess)
+            assertEquals("Legacy-PC", res2.getOrNull()?.hostName)
+            assertEquals("tok-legacy", res2.getOrNull()?.token)
+
+            val res3 = client.reconnectTrustedPeer(baseUrl, "and-test-client")
+            assertTrue(res3.isFailure)
+            val err = res3.exceptionOrNull() as? BridgeHttpException
+            assertEquals(401, err?.statusCode)
+            assertEquals(true, err?.requiresPairingCode)
+        } finally {
+            server.close()
+            serverThread.join(2000)
+        }
+    }
 }

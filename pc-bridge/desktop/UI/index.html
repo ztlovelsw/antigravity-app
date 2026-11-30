@@ -705,7 +705,7 @@
             <div class="card-head" style="width:100%;">
               <div style="text-align:left;">
                 <h2 class="card-title">手机扫码配对</h2>
-                <p class="card-sub">扫码自动签发独立可吊销设备凭据</p>
+                <p class="card-sub">首次扫码签发独立凭据，已认证机器后续免输配对码直接重连</p>
               </div>
               <span class="pill primary" id="heroRoutePill">双通道</span>
             </div>
@@ -1373,15 +1373,20 @@ function renderAll() {
   } else if (devices.length === 0 && !b?.hasLegacyToken) {
     devEl.innerHTML = '<div class="empty">暂无已配对移动设备，使用手机扫描「配对与总览」中的二维码即可添加。</div>';
   } else {
-    let html = devices.map(d => `
+    let html = devices.map(d => {
+      const tsTag = d.tailscaleHostName || d.tailscaleIp
+        ? ` · Tailscale: ${escapeHtml(d.tailscaleHostName ? (d.tailscaleIp ? d.tailscaleHostName + ' (' + d.tailscaleIp + ')' : d.tailscaleHostName) : d.tailscaleIp)}`
+        : '';
+      return `
       <div class="list-item">
         <div>
           <div style="font-size:13.5px;font-weight:700;">${escapeHtml(d.name)} <span class="hint" style="font-family:monospace;">(${escapeHtml(d.id)})</span></div>
-          <div class="hint">配对时间: ${escapeHtml(formatTime(d.createdAt))} · 最近活跃: ${escapeHtml(formatTime(d.lastUsedAt))}</div>
+          <div class="hint">配对时间: ${escapeHtml(formatTime(d.createdAt))} · 最近活跃: ${escapeHtml(formatTime(d.lastUsedAt))}${tsTag}</div>
         </div>
         <button class="danger sm" data-revoke="${escapeHtml(d.id)}">吊销凭据</button>
       </div>
-    `).join('');
+    `;
+    }).join('');
     if (b?.hasLegacyToken) {
       html += `
         <div class="list-item">

@@ -863,3 +863,165 @@ test('Bridge Integration P1-01..P1-04: WS validation, revocation across listener
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('Bridge Integration: authenticated machine reconnects without new 6-digit pairing code and blocks revoked or proxied peers', { timeout: 8000 }, async () => {
+  const root = makeTempDir('agy-reconnect-');
+  const auth = new AuthManager({ stateDir: path.join(root, 'auth'), legacyEnvToken: '' });
+  const security = new SecurityPolicyManager({ stateDir: path.join(root, 'sec') });
+  const runner = new AgyRunner();
+  const cloudflared = new CloudflaredManager(18765, {}, { stateDir: path.join(root, 'cf') });
+
+  let simulatedPeer: { tailscalePeerId?: string; tailscaleIps?: string[]; tailscaleHostName?: string } | null = null;
+  const runtime = createBridgeRuntime({
+    auth,
+    security,
+    runner,
+    cloudflared,
+    desktopHostToken: 'desktop-host-token-123456',
+    resolveTailscalePeer: async (req) => {
+      if (req.headers['cf-ray'] !== undefined || req.headers['x-forwarded-for'] !== undefined) {
+        return null;
+      }
+      return simulatedPeer;
+    },
+  });
+
+  const srv = await startHttpServer(runtime.app);
+  try {
+    // 1. Fresh unpaired machine over Tailscale cannot reconnect without 6-digit code
+    simulatedPeer = { tailscalePeerId: 'peer-phone-a', tailscaleIps: ['100.64.0.15'], tailscaleHostName: 'phone-a' };
+    const unauthRes = await fetch(`${srv.baseUrl}/api/pair/reconnect`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceName: 'Phone A', clientId: 'and-phone-a-001' }),
+    });
+    assert.equal(unauthRes.status, 401);
+    const unauthJson = (await unauthRes.json()) as { ok: boolean; requiresPairingCode?: boolean };
+    assert.equal(unauthJson.ok, false);
+    assert.equal(unauthJson.requiresPairingCode, true);
+
+    // 2. Pair once with 6-digit pairing code
+    const code1 = auth.getActivePairingCode().code;
+    const pairRes = await fetch(`${srv.baseUrl}/api/pair/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: code1, deviceName: 'Phone A', clientId: 'and-phone-a-001' }),
+    });
+    assert.equal(pairRes.status, 200);
+    const pairJson = (await pairRes.json()) as { ok: boolean; token: string; deviceId: string; machineId: string };
+    assert.equal(pairJson.ok, true);
+    assert.equal(pairJson.machineId, auth.getMachineId());
+    assert.equal(auth.listDevices().length, 1);
+
+    // Remember the rotated pairing code to confirm reconnect does NOT consume it
+    const activeCodeAfterPair = auth.getActivePairingCode().code;
+
+    // 3. Token-based reconnect (e.g. rotated Cloudflared Quick Tunnel URL) succeeds WITHOUT pairing code
+    const tokenReconnRes = await fetch(`${srv.baseUrl}/api/pair/reconnect`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${pairJson.token}`,
+        'cf-ray': 'fake-cf-edge-123',
+      },
+      body: JSON.stringify({ deviceName: 'Phone A', clientId: 'and-phone-a-001' }),
+    });
+    assert.equal(tokenReconnRes.status, 200);
+    const tokenReconnJson = (await tokenReconnRes.json()) as {
+      ok: boolean;
+      reused: boolean;
+      reissued: boolean;
+      token: string;
+      deviceId: string;
+      machineId: string;
+    };
+    assert.equal(tokenReconnJson.ok, true);
+    assert.equal(tokenReconnJson.reused, true);
+    assert.equal(tokenReconnJson.reissued, false);
+    assert.equal(tokenReconnJson.token, pairJson.token);
+    assert.equal(tokenReconnJson.deviceId, pairJson.deviceId);
+    assert.equal(tokenReconnJson.machineId, auth.getMachineId());
+    assert.equal(auth.getActivePairingCode().code, activeCodeAfterPair);
+
+    // 4. Proxied (Cloudflared) request WITHOUT token is strictly rejected even if same machine
+    const proxiedNoToken = await fetch(`${srv.baseUrl}/api/pair/reconnect`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'cf-ray': 'fake-cf-edge-456' },
+      body: JSON.stringify({ deviceName: 'Phone A', clientId: 'and-phone-a-001' }),
+    });
+    assert.equal(proxiedNoToken.status, 401);
+
+    // 5. Direct Tailscale reconnect WITHOUT token (e.g. app reinstall) succeeds in-place without 6-digit code
+    const peerReconnRes = await fetch(`${srv.baseUrl}/api/pair/reconnect`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceName: 'Phone A Reinstalled', clientId: 'and-phone-a-002' }),
+    });
+    assert.equal(peerReconnRes.status, 200);
+    const peerReconnJson = (await peerReconnRes.json()) as {
+      ok: boolean;
+      reused: boolean;
+      reissued: boolean;
+      token: string;
+      deviceId: string;
+    };
+    assert.equal(peerReconnJson.ok, true);
+    assert.equal(peerReconnJson.reused, true);
+    assert.equal(peerReconnJson.reissued, true);
+    assert.equal(peerReconnJson.deviceId, pairJson.deviceId);
+    assert.notEqual(peerReconnJson.token, pairJson.token);
+    assert.equal(auth.listDevices().length, 1);
+    assert.equal(auth.getActivePairingCode().code, activeCodeAfterPair);
+
+    // Verify reissued token works on /api/ping and exposes machineId + deviceId
+    const pingRes = await fetch(`${srv.baseUrl}/api/ping`, {
+      headers: { Authorization: `Bearer ${peerReconnJson.token}` },
+    });
+    assert.equal(pingRes.status, 200);
+    const pingJson = (await pingRes.json()) as { ok: boolean; machineId: string; deviceId: string };
+    assert.equal(pingJson.ok, true);
+    assert.equal(pingJson.machineId, auth.getMachineId());
+    assert.equal(pingJson.deviceId, pairJson.deviceId);
+
+    // 6. Different Tailscale peer without token is rejected
+    simulatedPeer = { tailscalePeerId: 'peer-phone-b', tailscaleIps: ['100.64.0.99'], tailscaleHostName: 'phone-b' };
+    const otherPeerRes = await fetch(`${srv.baseUrl}/api/pair/reconnect`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceName: 'Phone B', clientId: 'and-phone-b-001' }),
+    });
+    assert.equal(otherPeerRes.status, 401);
+
+    // 7. After revoking Phone A, BOTH token and trusted Tailscale peer reconnect are blocked
+    const revokeRes = await fetch(`${srv.baseUrl}/pair/api/devices/${pairJson.deviceId}/revoke`, {
+      method: 'POST',
+      headers: {
+        Host: new URL(srv.baseUrl).host,
+        'X-Bridge-Desktop-Token': 'desktop-host-token-123456',
+      },
+    });
+    assert.equal(revokeRes.status, 200);
+
+    simulatedPeer = { tailscalePeerId: 'peer-phone-a', tailscaleIps: ['100.64.0.15'], tailscaleHostName: 'phone-a' };
+    const revokedPeerRes = await fetch(`${srv.baseUrl}/api/pair/reconnect`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceName: 'Phone A', clientId: 'and-phone-a-002' }),
+    });
+    assert.equal(revokedPeerRes.status, 401);
+
+    const revokedTokenRes = await fetch(`${srv.baseUrl}/api/pair/reconnect`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${peerReconnJson.token}`,
+      },
+      body: JSON.stringify({ deviceName: 'Phone A', clientId: 'and-phone-a-002' }),
+    });
+    assert.equal(revokedTokenRes.status, 401);
+  } finally {
+    await cloudflared.stop(false);
+    await closeServer(srv.server);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

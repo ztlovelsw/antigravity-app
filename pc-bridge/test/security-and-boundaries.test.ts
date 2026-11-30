@@ -58,6 +58,72 @@ test('AuthManager: per-device tokens support individual revocation and bounded r
   }
 });
 
+test('AuthManager: stable machineId, peer binding, and passwordless trusted peer reissue respect revocation', () => {
+  const dir = makeTempDir('agy-trusted-peer-');
+  try {
+    const auth1 = new AuthManager({ stateDir: dir, legacyEnvToken: '' });
+    const machineId = auth1.getMachineId();
+    assert.match(machineId, /^brg-[0-9a-f]{16}$/);
+
+    // Unknown peer cannot reconnect without pairing code
+    assert.equal(
+      auth1.reissueTrustedPeerToken({
+        peer: { tailscalePeerId: 'peer-phone-1', tailscaleIps: ['100.64.0.9'], tailscaleHostName: 'phone-1' },
+      }),
+      null
+    );
+
+    // Pair initially over Cloudflared (no Tailscale peer yet), then bind Tailscale peer on later request
+    const paired = auth1.issueDeviceToken('Pixel 9', ['chat', 'files', 'config', 'terminal'], {
+      clientId: 'and-client-001',
+    });
+    assert.equal(
+      auth1.recordDeviceIdentity(paired.deviceId, {
+        peer: { tailscalePeerId: 'peer-phone-1', tailscaleIps: ['100.64.0.9'], tailscaleHostName: 'pixel-9' },
+      }),
+      true
+    );
+
+    // Restart AuthManager: machineId and peer binding persist across restarts
+    const auth2 = new AuthManager({ stateDir: dir, legacyEnvToken: '' });
+    assert.equal(auth2.getMachineId(), machineId);
+    assert.equal(auth2.listDevices().length, 1);
+    assert.equal(auth2.listDevices()[0]?.tailscaleIp, '100.64.0.9');
+
+    // Trusted peer reconnect reissues fresh token in-place without duplicating device records
+    const reissued = auth2.reissueTrustedPeerToken({
+      peer: { tailscalePeerId: 'peer-phone-1', tailscaleIps: ['100.64.0.9'], tailscaleHostName: 'pixel-9' },
+      clientId: 'and-client-002',
+      deviceName: 'Pixel 9 Reinstalled',
+    });
+    assert.ok(reissued);
+    assert.equal(reissued.deviceId, paired.deviceId);
+    assert.notEqual(reissued.token, paired.token);
+    assert.equal(auth2.listDevices().length, 1);
+    assert.equal(auth2.authenticateToken(reissued.token)?.deviceId, paired.deviceId);
+
+    // Different peer ID claiming the same IP must NOT match
+    assert.equal(
+      auth2.reissueTrustedPeerToken({
+        peer: { tailscalePeerId: 'peer-attacker-2', tailscaleIps: ['100.64.0.9'], tailscaleHostName: 'evil' },
+      }),
+      null
+    );
+
+    // Revoking device blocks BOTH token auth AND trusted peer passwordless reconnect
+    assert.equal(auth2.revokeDevice(paired.deviceId), true);
+    assert.equal(auth2.authenticateToken(reissued.token), null);
+    assert.equal(
+      auth2.reissueTrustedPeerToken({
+        peer: { tailscalePeerId: 'peer-phone-1', tailscaleIps: ['100.64.0.9'], tailscaleHostName: 'pixel-9' },
+      }),
+      null
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('SecurityPolicyManager: defaults disable terminal and skipPermissions', () => {
   const dir = makeTempDir('agy-sec-test-');
   const prevTerm = process.env.AGY_ALLOW_TERMINAL;

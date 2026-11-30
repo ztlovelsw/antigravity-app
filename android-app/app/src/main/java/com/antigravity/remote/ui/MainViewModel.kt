@@ -267,6 +267,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             hostStore.migratePlaintextTokensIfNeeded()
+            hostStore.ensureClientId()
             hostStore.prefsFlow.collect { prefs ->
                 embeddedTailscale.setProviderMode(prefs.tailscaleProviderMode)
                 _uiState.update { it.copy(prefs = prefs) }
@@ -809,13 +810,194 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // ---------- Tailscale & Cloudflared Pairing & Connection ----------
 
+    private data class TrustedReconnectMatch(
+        val existingHost: HostProfile?,
+        val response: PairExchangeResponse,
+        val matchedBaseUrl: String,
+    )
+
+    private data class TrustedReconnectOutcome(
+        val match: TrustedReconnectMatch? = null,
+        val authRequiredError: BridgeHttpException? = null,
+        val networkError: Throwable? = null,
+    )
+
+    private fun isLikelyDirectTailscaleBaseUrl(baseUrl: String): Boolean {
+        val clean = baseUrl.trim().lowercase()
+        if (!clean.startsWith("http://")) return false
+        val hostPort = clean.removePrefix("http://").substringBefore('/')
+        val host = if (hostPort.startsWith("[")) {
+            hostPort.substringBefore(']') + "]"
+        } else {
+            hostPort.substringBefore(':')
+        }
+        return isTailscaleOrLoopbackHost(host) ||
+            (_uiState.value.prefs.tailscaleProviderMode == TailscaleProviderMode.EMBEDDED &&
+                !host.contains('.'))
+    }
+
+    private fun prioritizeSavedHostsForTarget(
+        savedHosts: List<HostProfile>,
+        expectedMachineId: String? = null,
+        expectedHost: String? = null,
+        expectedTunnelUrl: String? = null,
+    ): List<HostProfile> {
+        val cleanMachine = expectedMachineId?.trim()?.takeIf { it.isNotBlank() }
+        val cleanHost = expectedHost?.trim()?.takeIf { it.isNotBlank() }
+        val cleanTunnel = normalizeTunnelBaseUrl(expectedTunnelUrl)
+        return savedHosts
+            .filter { it.token.isNotBlank() }
+            .sortedWith(
+                compareBy<HostProfile>(
+                    { host ->
+                        when {
+                            cleanMachine != null && host.machineId == cleanMachine -> 0
+                            (cleanHost != null && host.host.equals(cleanHost, ignoreCase = true)) ||
+                                (cleanTunnel != null && host.normalizedTunnelUrl.equals(cleanTunnel, ignoreCase = true)) -> 1
+                            else -> 2
+                        }
+                    },
+                    { -it.lastConnectedAt },
+                ),
+            )
+    }
+
+    /**
+     * Tries to authenticate against [candidates] WITHOUT a 6-digit pairing code by:
+     * 1. Reusing any already-stored Bearer token accepted by the target PC (supports rotated Quick Tunnel URLs & re-scanned QRs)
+     * 2. Falling back to PC-side verified Tailscale peer re-authentication when connecting over Tailscale
+     */
+    private suspend fun tryReconnectAuthenticatedMachine(
+        candidates: List<String>,
+        clientId: String,
+        expectedMachineId: String? = null,
+        expectedHost: String? = null,
+        expectedTunnelUrl: String? = null,
+    ): TrustedReconnectOutcome {
+        val distinctCandidates = candidates.map { it.trim().trimEnd('/') }.filter { it.isNotBlank() }.distinct()
+        if (distinctCandidates.isEmpty()) return TrustedReconnectOutcome()
+
+        val savedHosts = _uiState.value.prefs.hosts
+        val prioritizedHosts = prioritizeSavedHostsForTarget(
+            savedHosts = savedHosts,
+            expectedMachineId = expectedMachineId,
+            expectedHost = expectedHost,
+            expectedTunnelUrl = expectedTunnelUrl,
+        )
+
+        var lastAuthErr: BridgeHttpException? = null
+        var lastNetErr: Throwable? = null
+
+        for (baseUrl in distinctCandidates) {
+            var baseReachable = true
+            val triedTokens = mutableSetOf<String>()
+
+            for (saved in prioritizedHosts) {
+                val tok = saved.token.trim()
+                if (tok.isBlank() || !triedTokens.add(tok)) continue
+                val res = client.reconnectWithToken(baseUrl, tok, clientId)
+                if (res.isSuccess) {
+                    val payload = res.getOrNull()
+                    if (payload != null && payload.ok && payload.token.isNotBlank()) {
+                        val expectedM = expectedMachineId?.trim()?.takeIf { it.isNotBlank() }
+                        val actualM = payload.machineId?.trim()?.takeIf { it.isNotBlank() }
+                        if (expectedM == null || actualM == null || expectedM == actualM) {
+                            return TrustedReconnectOutcome(
+                                match = TrustedReconnectMatch(saved, payload, baseUrl),
+                            )
+                        }
+                    }
+                } else {
+                    val err = res.exceptionOrNull()
+                    if (err is BridgeHttpException) {
+                        lastAuthErr = err
+                    } else {
+                        lastNetErr = err
+                        baseReachable = false
+                        break
+                    }
+                }
+            }
+
+            if (baseReachable && isLikelyDirectTailscaleBaseUrl(baseUrl)) {
+                val peerRes = client.reconnectTrustedPeer(baseUrl, clientId)
+                if (peerRes.isSuccess) {
+                    val payload = peerRes.getOrNull()
+                    if (payload != null && payload.ok && payload.token.isNotBlank()) {
+                        val existing = savedHosts.firstOrNull { host ->
+                            (!payload.machineId.isNullOrBlank() && host.machineId == payload.machineId) ||
+                                (!payload.tailscaleIp.isNullOrBlank() && host.host.equals(payload.tailscaleIp, ignoreCase = true))
+                        }
+                        return TrustedReconnectOutcome(
+                            match = TrustedReconnectMatch(existing, payload, baseUrl),
+                        )
+                    }
+                } else {
+                    val err = peerRes.exceptionOrNull()
+                    if (err is BridgeHttpException) {
+                        lastAuthErr = err
+                    } else {
+                        lastNetErr = err
+                    }
+                }
+            }
+        }
+
+        return TrustedReconnectOutcome(
+            match = null,
+            authRequiredError = lastAuthErr,
+            networkError = lastNetErr,
+        )
+    }
+
+    private fun buildMergedProfileFromReconnect(
+        existing: HostProfile?,
+        res: PairExchangeResponse,
+        fallbackHost: String,
+        fallbackPort: Int,
+        fallbackUseHttps: Boolean,
+        fallbackTunnel: String?,
+        fallbackName: String,
+        preferred: TransportChannel,
+    ): HostProfile {
+        val tsIp = res.tailscaleIp?.takeIf { it.isNotBlank() }
+        val cfUrl = normalizeTunnelBaseUrl(res.cloudflaredUrl)
+            ?: normalizeTunnelBaseUrl(fallbackTunnel)
+            ?: existing?.normalizedTunnelUrl
+        val resolvedHost = tsIp
+            ?: fallbackHost.takeIf { it.isNotBlank() }
+            ?: existing?.host.orEmpty()
+        val resolvedPort = when {
+            tsIp != null -> res.port
+            fallbackHost.isNotBlank() -> fallbackPort
+            else -> existing?.port ?: 18765
+        }
+        val resolvedUseHttps = when {
+            tsIp != null -> false
+            fallbackHost.isNotBlank() -> fallbackUseHttps
+            else -> existing?.useHttps ?: false
+        }
+        return HostProfile(
+            id = existing?.id ?: UUID.randomUUID().toString(),
+            name = res.hostName.ifBlank { fallbackName.ifBlank { existing?.name ?: "Antigravity PC" } },
+            host = resolvedHost,
+            port = resolvedPort,
+            token = res.token.trim(),
+            machineId = res.machineId?.takeIf { it.isNotBlank() } ?: existing?.machineId,
+            deviceId = res.deviceId?.takeIf { it.isNotBlank() } ?: existing?.deviceId,
+            useHttps = resolvedUseHttps,
+            tunnelUrl = cfUrl,
+            preferredChannel = preferred,
+            lastConnectedAt = System.currentTimeMillis(),
+        )
+    }
+
     fun pairWithQr(rawQr: String) {
         viewModelScope.launch {
             _uiState.update { it.copy(isConnecting = true, connectError = null) }
             val trimmed = rawQr.trim()
             val parsed = runCatching { client.json.decodeFromString<QrPairPayload>(trimmed) }.getOrNull()
-            val hasCredential = parsed != null && (parsed.token.isNotBlank() || !parsed.pairingCode.isNullOrBlank())
-            if (parsed == null || !hasCredential || (parsed.host.isBlank() && parsed.tunnelUrl.isNullOrBlank())) {
+            if (parsed == null || (parsed.host.isBlank() && parsed.tunnelUrl.isNullOrBlank())) {
                 _uiState.update { it.copy(isConnecting = false, connectError = "无效的 Antigravity 配对二维码") }
                 return@launch
             }
@@ -835,7 +1017,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
-            // QR v3 uses a one-time pairingCode to mint a per-device revocable token
+            val clientId = hostStore.ensureClientId()
             val pairingCode = parsed.pairingCode?.trim().orEmpty()
             var resolvedToken = parsed.token.trim()
             var resolvedHost = if (isHostOnlyTunnel) "" else cleanHost
@@ -843,58 +1025,107 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             var resolvedUseHttps = if (isHostOnlyTunnel) false else parsed.useHttps
             var resolvedTunnel = normalizedTunnel
             var resolvedName = parsed.name.ifBlank { cleanHost.ifBlank { tunnelHost ?: "Antigravity PC" } }
+            var resolvedMachineId = parsed.machineId?.trim()?.takeIf { it.isNotBlank() }
+            var resolvedDeviceId: String? = null
+            var existingHost: HostProfile? = null
+            var reconnectedWithoutCode = false
 
-            if (resolvedToken.isBlank() && pairingCode.isNotBlank()) {
-                val directBase = if (!isHostOnlyTunnel && cleanHost.isNotBlank()) {
-                    val scheme = if (parsed.useHttps) "https" else "http"
-                    "$scheme://$cleanHost:${parsed.port}"
-                } else null
-                val candidates = when (preferred) {
-                    TransportChannel.CLOUDFLARED -> listOfNotNull(normalizedTunnel, directBase)
-                    TransportChannel.TAILSCALE -> listOfNotNull(directBase, normalizedTunnel)
-                    TransportChannel.AUTO -> listOfNotNull(directBase, normalizedTunnel)
-                }
-                var exchanged: PairExchangeResponse? = null
-                var lastErr: Throwable? = null
-                for (base in candidates) {
-                    val res = client.exchangePairingCode(base, pairingCode)
-                    if (res.isSuccess) {
-                        exchanged = res.getOrNull()
-                        break
-                    } else {
-                        lastErr = res.exceptionOrNull()
+            val directBase = if (!isHostOnlyTunnel && cleanHost.isNotBlank()) {
+                val scheme = if (parsed.useHttps) "https" else "http"
+                "$scheme://$cleanHost:${parsed.port}"
+            } else null
+            val candidates = when (preferred) {
+                TransportChannel.CLOUDFLARED -> listOfNotNull(normalizedTunnel, directBase)
+                TransportChannel.TAILSCALE -> listOfNotNull(directBase, normalizedTunnel)
+                TransportChannel.AUTO -> listOfNotNull(directBase, normalizedTunnel)
+            }
+
+            if (resolvedToken.isBlank()) {
+                // First try reusing an existing authenticated credential or trusted Tailscale peer
+                // so previously paired machines reconnect without consuming a new 6-digit pairing code.
+                val reuseOutcome = tryReconnectAuthenticatedMachine(
+                    candidates = candidates,
+                    clientId = clientId,
+                    expectedMachineId = resolvedMachineId,
+                    expectedHost = resolvedHost,
+                    expectedTunnelUrl = resolvedTunnel,
+                )
+                val reusedMatch = reuseOutcome.match
+                if (reusedMatch != null) {
+                    reconnectedWithoutCode = true
+                    existingHost = reusedMatch.existingHost
+                    val reusedRes = reusedMatch.response
+                    resolvedToken = reusedRes.token.trim()
+                    resolvedMachineId = reusedRes.machineId?.takeIf { it.isNotBlank() } ?: resolvedMachineId
+                    resolvedDeviceId = reusedRes.deviceId?.takeIf { it.isNotBlank() }
+                    if (reusedRes.hostName.isNotBlank()) resolvedName = reusedRes.hostName
+                    reusedRes.tailscaleIp?.takeIf { it.isNotBlank() }?.let {
+                        resolvedHost = it
+                        resolvedPort = reusedRes.port
+                        resolvedUseHttps = false
                     }
-                }
-                if (exchanged == null || exchanged.token.isBlank()) {
+                    normalizeTunnelBaseUrl(reusedRes.cloudflaredUrl)?.let { resolvedTunnel = it }
+                } else if (pairingCode.isNotBlank()) {
+                    var exchanged: PairExchangeResponse? = null
+                    var lastErr: Throwable? = null
+                    for (base in candidates) {
+                        val res = client.exchangePairingCode(base, pairingCode, clientId)
+                        if (res.isSuccess) {
+                            exchanged = res.getOrNull()
+                            break
+                        } else {
+                            lastErr = res.exceptionOrNull()
+                        }
+                    }
+                    if (exchanged == null || exchanged.token.isBlank()) {
+                        _uiState.update {
+                            it.copy(
+                                isConnecting = false,
+                                connectError = lastErr?.message ?: "扫码配对失败：一次性配对码无效或已过期，请刷新二维码重试",
+                            )
+                        }
+                        return@launch
+                    }
+                    resolvedToken = exchanged.token.trim()
+                    resolvedMachineId = exchanged.machineId?.takeIf { it.isNotBlank() } ?: resolvedMachineId
+                    resolvedDeviceId = exchanged.deviceId?.takeIf { it.isNotBlank() }
+                    if (exchanged.hostName.isNotBlank()) resolvedName = exchanged.hostName
+                    exchanged.tailscaleIp?.takeIf { it.isNotBlank() }?.let {
+                        resolvedHost = it
+                        resolvedPort = exchanged.port
+                        resolvedUseHttps = false
+                    }
+                    normalizeTunnelBaseUrl(exchanged.cloudflaredUrl)?.let { resolvedTunnel = it }
+                } else {
                     _uiState.update {
                         it.copy(
                             isConnecting = false,
-                            connectError = lastErr?.message ?: "扫码配对失败：一次性配对码无效或已过期，请刷新二维码重试",
+                            connectError = reuseOutcome.authRequiredError?.message
+                                ?: reuseOutcome.networkError?.message
+                                ?: "无效的 Antigravity 配对二维码",
                         )
                     }
                     return@launch
                 }
-                resolvedToken = exchanged.token.trim()
-                if (exchanged.hostName.isNotBlank()) resolvedName = exchanged.hostName
-                exchanged.tailscaleIp?.takeIf { it.isNotBlank() }?.let {
-                    resolvedHost = it
-                    resolvedPort = exchanged.port
-                    resolvedUseHttps = false
-                }
-                normalizeTunnelBaseUrl(exchanged.cloudflaredUrl)?.let { resolvedTunnel = it }
             }
 
+            val matchedExisting = existingHost ?: _uiState.value.prefs.hosts.firstOrNull { host ->
+                (!resolvedMachineId.isNullOrBlank() && host.machineId == resolvedMachineId) ||
+                    (resolvedHost.isNotBlank() && host.host.equals(resolvedHost, ignoreCase = true) && host.port == resolvedPort)
+            }
             val profile = HostProfile(
-                id = UUID.randomUUID().toString(),
+                id = matchedExisting?.id ?: UUID.randomUUID().toString(),
                 name = resolvedName,
-                host = resolvedHost,
-                port = resolvedPort,
+                host = resolvedHost.ifBlank { matchedExisting?.host.orEmpty() },
+                port = if (resolvedHost.isNotBlank()) resolvedPort else (matchedExisting?.port ?: 18765),
                 token = resolvedToken,
-                useHttps = resolvedUseHttps,
-                tunnelUrl = resolvedTunnel,
+                machineId = resolvedMachineId ?: matchedExisting?.machineId,
+                deviceId = resolvedDeviceId ?: matchedExisting?.deviceId,
+                useHttps = if (resolvedHost.isNotBlank()) resolvedUseHttps else (matchedExisting?.useHttps ?: false),
+                tunnelUrl = resolvedTunnel ?: matchedExisting?.normalizedTunnelUrl,
                 preferredChannel = preferred,
             )
-            verifyAndActivateHost(profile)
+            verifyAndActivateHost(profile, reconnectedWithoutCode = reconnectedWithoutCode)
         }
     }
 
@@ -902,17 +1133,72 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val parsed = parseEndpointInput(endpoint, portStr, forceTunnel = isTunnelMode)
             val cleanCode = code.trim()
-            if (parsed == null || cleanCode.length != 6) {
+            if (parsed == null) {
                 _uiState.update {
                     it.copy(
-                        connectError = if (isTunnelMode) "请输入有效的 Cloudflared 隧道地址和 6 位配对码"
-                        else "请输入 Tailscale IP / 主机地址和 6 位配对码"
+                        connectError = if (isTunnelMode) "请输入有效的 Cloudflared 隧道地址"
+                        else "请输入有效的 Tailscale IP / 主机地址",
                     )
                 }
                 return@launch
             }
+            if (cleanCode.isNotEmpty() && cleanCode.length != 6) {
+                _uiState.update {
+                    it.copy(
+                        connectError = "请输入完整的 6 位配对码，或留空以直接连接已认证机器",
+                    )
+                }
+                return@launch
+            }
+
             _uiState.update { it.copy(isConnecting = true, connectError = null) }
-            client.exchangePairingCode(parsed.baseUrl, cleanCode).fold(
+            val clientId = hostStore.ensureClientId()
+
+            if (cleanCode.isEmpty()) {
+                val outcome = tryReconnectAuthenticatedMachine(
+                    candidates = listOf(parsed.baseUrl),
+                    clientId = clientId,
+                    expectedHost = if (parsed.isTunnel) null else parsed.host,
+                    expectedTunnelUrl = parsed.tunnelUrl,
+                )
+                val match = outcome.match
+                if (match != null) {
+                    val res = match.response
+                    val tsIp = res.tailscaleIp?.takeIf { it.isNotBlank() }
+                    val cfUrl = normalizeTunnelBaseUrl(res.cloudflaredUrl) ?: parsed.tunnelUrl ?: match.existingHost?.normalizedTunnelUrl
+                    val preferred = when {
+                        parsed.isTunnel -> TransportChannel.CLOUDFLARED
+                        cfUrl != null && (tsIp != null || !parsed.isTunnel) -> TransportChannel.AUTO
+                        cfUrl != null -> TransportChannel.CLOUDFLARED
+                        else -> TransportChannel.TAILSCALE
+                    }
+                    val profile = buildMergedProfileFromReconnect(
+                        existing = match.existingHost,
+                        res = res,
+                        fallbackHost = if (parsed.isTunnel) "" else parsed.host,
+                        fallbackPort = if (parsed.isTunnel) 18765 else parsed.port,
+                        fallbackUseHttps = if (parsed.isTunnel) false else parsed.useHttps,
+                        fallbackTunnel = parsed.tunnelUrl,
+                        fallbackName = parsed.host,
+                        preferred = preferred,
+                    )
+                    verifyAndActivateHost(profile, reconnectedWithoutCode = true)
+                    return@launch
+                }
+
+                val errMsg = when {
+                    outcome.authRequiredError != null ->
+                        "该机器尚未完成认证或凭据已吊销，请输入电脑端 6 位配对码进行配对"
+                    outcome.networkError != null ->
+                        "无法连接到 ${parsed.baseUrl} — ${outcome.networkError.message}"
+                    else ->
+                        "该机器尚未完成认证，请输入电脑端 6 位配对码"
+                }
+                _uiState.update { it.copy(isConnecting = false, connectError = errMsg) }
+                return@launch
+            }
+
+            client.exchangePairingCode(parsed.baseUrl, cleanCode, clientId).fold(
                 onSuccess = { res ->
                     val tsIp = res.tailscaleIp?.takeIf { it.isNotBlank() }
                     val cfUrl = normalizeTunnelBaseUrl(res.cloudflaredUrl) ?: parsed.tunnelUrl
@@ -922,24 +1208,62 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         cfUrl != null -> TransportChannel.CLOUDFLARED
                         else -> TransportChannel.TAILSCALE
                     }
+                    val existing = _uiState.value.prefs.hosts.firstOrNull { host ->
+                        (!res.machineId.isNullOrBlank() && host.machineId == res.machineId) ||
+                            (!tsIp.isNullOrBlank() && host.host.equals(tsIp, ignoreCase = true))
+                    }
                     val profile = HostProfile(
-                        id = UUID.randomUUID().toString(),
+                        id = existing?.id ?: UUID.randomUUID().toString(),
                         name = res.hostName.ifBlank { parsed.host },
-                        host = tsIp ?: if (parsed.isTunnel) "" else parsed.host,
-                        port = if (tsIp != null) res.port else if (parsed.isTunnel) 18765 else parsed.port,
+                        host = tsIp ?: if (parsed.isTunnel) existing?.host.orEmpty() else parsed.host,
+                        port = if (tsIp != null) res.port else if (parsed.isTunnel) (existing?.port ?: 18765) else parsed.port,
                         token = res.token,
+                        machineId = res.machineId?.takeIf { it.isNotBlank() } ?: existing?.machineId,
+                        deviceId = res.deviceId?.takeIf { it.isNotBlank() } ?: existing?.deviceId,
                         useHttps = if (tsIp != null || parsed.isTunnel) false else parsed.useHttps,
-                        tunnelUrl = cfUrl,
+                        tunnelUrl = cfUrl ?: existing?.normalizedTunnelUrl,
                         preferredChannel = preferred,
                     )
                     verifyAndActivateHost(profile)
                 },
                 onFailure = { err ->
-                    _uiState.update {
-                        it.copy(
-                            isConnecting = false,
-                            connectError = err.message ?: "配对失败，请检查网络连接或配对码是否正确",
+                    // If the 6-digit code expired/was consumed, still check if this machine is already authenticated.
+                    val fallback = if (err is BridgeHttpException && err.statusCode == 403) {
+                        tryReconnectAuthenticatedMachine(
+                            candidates = listOf(parsed.baseUrl),
+                            clientId = clientId,
+                            expectedHost = if (parsed.isTunnel) null else parsed.host,
+                            expectedTunnelUrl = parsed.tunnelUrl,
+                        ).match
+                    } else null
+                    if (fallback != null) {
+                        val res = fallback.response
+                        val tsIp = res.tailscaleIp?.takeIf { it.isNotBlank() }
+                        val cfUrl = normalizeTunnelBaseUrl(res.cloudflaredUrl) ?: parsed.tunnelUrl ?: fallback.existingHost?.normalizedTunnelUrl
+                        val preferred = when {
+                            parsed.isTunnel -> TransportChannel.CLOUDFLARED
+                            cfUrl != null && tsIp != null -> TransportChannel.AUTO
+                            cfUrl != null -> TransportChannel.CLOUDFLARED
+                            else -> TransportChannel.TAILSCALE
+                        }
+                        val profile = buildMergedProfileFromReconnect(
+                            existing = fallback.existingHost,
+                            res = res,
+                            fallbackHost = if (parsed.isTunnel) "" else parsed.host,
+                            fallbackPort = if (parsed.isTunnel) 18765 else parsed.port,
+                            fallbackUseHttps = if (parsed.isTunnel) false else parsed.useHttps,
+                            fallbackTunnel = parsed.tunnelUrl,
+                            fallbackName = parsed.host,
+                            preferred = preferred,
                         )
+                        verifyAndActivateHost(profile, reconnectedWithoutCode = true)
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                isConnecting = false,
+                                connectError = err.message ?: "配对失败，请检查网络连接或配对码是否正确",
+                            )
+                        }
                     }
                 },
             )
@@ -991,11 +1315,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val updatedPort = if (latestTsIp != null && updatedHost == latestTsIp && (profile.host.isBlank() || profile.useHttps)) 18765 else profile.port
         val updatedUseHttps = if (latestTsIp != null && updatedHost == latestTsIp) false else profile.useHttps
         val updatedTunnel = latestTunnel ?: profile.tunnelUrl
+        val updatedMachineId = st.machineId?.takeIf { it.isNotBlank() } ?: profile.machineId
+        val updatedDeviceId = st.deviceId?.takeIf { it.isNotBlank() } ?: profile.deviceId
 
         return profile.copy(
             name = updatedName,
             host = updatedHost,
             port = updatedPort,
+            machineId = updatedMachineId,
+            deviceId = updatedDeviceId,
             useHttps = updatedUseHttps,
             tunnelUrl = updatedTunnel,
             lastConnectedAt = System.currentTimeMillis(),
@@ -1008,16 +1336,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         TransportChannel.AUTO, null -> "双通道"
     }
 
-    private suspend fun verifyAndActivateHost(profile: HostProfile) {
+    private suspend fun verifyAndActivateHost(
+        profile: HostProfile,
+        reconnectedWithoutCode: Boolean = false,
+    ) {
         client.resolveAndFetchStatus(profile).fold(
             onSuccess = { conn ->
                 val synced = mergeProfileWithStatus(profile, conn.status)
                 hostStore.saveHost(synced, setActive = true)
                 applyConnectedStatus(synced, conn.status, conn.activeBaseUrl, conn.activeChannel)
                 showIslandNotice(
-                    title = "${channelLabel(conn.activeChannel)} 已连接",
+                    title = if (reconnectedWithoutCode) {
+                        "已免密重连 · ${channelLabel(conn.activeChannel)}"
+                    } else {
+                        "${channelLabel(conn.activeChannel)} 已连接"
+                    },
                     subtitle = synced.name,
-                    chipText = if (conn.activeChannel == TransportChannel.CLOUDFLARED) "隧道已连" else "已连接",
+                    chipText = if (reconnectedWithoutCode) {
+                        "免密已连"
+                    } else if (conn.activeChannel == TransportChannel.CLOUDFLARED) {
+                        "隧道已连"
+                    } else {
+                        "已连接"
+                    },
                     tone = IslandNoticeTone.SUCCESS,
                     pushToSystemIsland = true,
                 )
@@ -1037,20 +1378,61 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _uiState.update { it.copy(isConnecting = true, connectError = null) }
             hostStore.setActiveHost(profile.id)
-            client.resolveAndFetchStatus(profile).fold(
+
+            var activeProfile = profile
+            // If stored token is empty (e.g. after Keystore reset), attempt trusted Tailscale peer recovery first
+            if (activeProfile.token.isBlank()) {
+                val directBase = activeProfile.directBaseUrl
+                if (directBase != null && isLikelyDirectTailscaleBaseUrl(directBase)) {
+                    val recovered = client.reconnectTrustedPeer(directBase, hostStore.ensureClientId()).getOrNull()
+                    if (recovered != null && recovered.ok && recovered.token.isNotBlank()) {
+                        activeProfile = activeProfile.copy(
+                            token = recovered.token.trim(),
+                            machineId = recovered.machineId?.takeIf { it.isNotBlank() } ?: activeProfile.machineId,
+                            deviceId = recovered.deviceId?.takeIf { it.isNotBlank() } ?: activeProfile.deviceId,
+                        )
+                    }
+                }
+            }
+
+            client.resolveAndFetchStatus(activeProfile).fold(
                 onSuccess = { conn ->
-                    val synced = mergeProfileWithStatus(profile, conn.status)
+                    val synced = mergeProfileWithStatus(activeProfile, conn.status)
                     if (synced != profile) {
                         hostStore.saveHost(synced, setActive = true)
                     }
                     applyConnectedStatus(synced, conn.status, conn.activeBaseUrl, conn.activeChannel)
                 },
                 onFailure = { err ->
+                    val isUnauthorized = (err as? BridgeHttpException)?.statusCode == 401 ||
+                        err.message?.contains("Unauthorized", ignoreCase = true) == true
+                    val directBase = activeProfile.directBaseUrl
+                    if (isUnauthorized && directBase != null && isLikelyDirectTailscaleBaseUrl(directBase)) {
+                        val recovered = client.reconnectTrustedPeer(directBase, hostStore.ensureClientId()).getOrNull()
+                        if (recovered != null && recovered.ok && recovered.token.isNotBlank()) {
+                            val refreshedProfile = activeProfile.copy(
+                                token = recovered.token.trim(),
+                                machineId = recovered.machineId?.takeIf { it.isNotBlank() } ?: activeProfile.machineId,
+                                deviceId = recovered.deviceId?.takeIf { it.isNotBlank() } ?: activeProfile.deviceId,
+                            )
+                            client.resolveAndFetchStatus(refreshedProfile).onSuccess { conn ->
+                                val synced = mergeProfileWithStatus(refreshedProfile, conn.status)
+                                hostStore.saveHost(synced, setActive = true)
+                                applyConnectedStatus(synced, conn.status, conn.activeBaseUrl, conn.activeChannel)
+                                return@launch
+                            }
+                        }
+                    }
+
                     _uiState.update {
                         it.copy(
                             isConnecting = false,
                             showConnectScreen = true,
-                            connectError = "连接 ${profile.name} (${profile.displayAddress}) 失败: ${err.message}",
+                            connectError = if (isUnauthorized) {
+                                "主机 ${profile.name} 的凭据已失效或被吊销，请重新输入 6 位配对码或扫码配对"
+                            } else {
+                                "连接 ${profile.name} (${profile.displayAddress}) 失败: ${err.message}"
+                            },
                         )
                     }
                 },
@@ -1174,7 +1556,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val currentActive = _uiState.value.prefs.activeHost
                     if (currentActive != null) {
                         val synced = mergeProfileWithStatus(currentActive, st)
-                        if (synced.host != currentActive.host || synced.tunnelUrl != currentActive.tunnelUrl || synced.name != currentActive.name) {
+                        if (synced.host != currentActive.host ||
+                            synced.tunnelUrl != currentActive.tunnelUrl ||
+                            synced.name != currentActive.name ||
+                            synced.machineId != currentActive.machineId ||
+                            synced.deviceId != currentActive.deviceId
+                        ) {
                             hostStore.saveHost(synced, setActive = true)
                         }
                     }
@@ -4044,7 +4431,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val currentActive = _uiState.value.prefs.activeHost
                     if (currentActive != null) {
                         val synced = mergeProfileWithStatus(currentActive, st)
-                        if (synced.host != currentActive.host || synced.tunnelUrl != currentActive.tunnelUrl || synced.name != currentActive.name) {
+                        if (synced.host != currentActive.host ||
+                            synced.tunnelUrl != currentActive.tunnelUrl ||
+                            synced.name != currentActive.name ||
+                            synced.machineId != currentActive.machineId ||
+                            synced.deviceId != currentActive.deviceId
+                        ) {
                             hostStore.saveHost(synced, setActive = true)
                         }
                     }

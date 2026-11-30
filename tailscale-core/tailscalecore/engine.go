@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -131,6 +133,9 @@ func (e *embeddedEngine) start(stateDir, hostname, controlURL, authKey string, b
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return fmt.Errorf("create state dir: %w", err)
 	}
+	if err := ensureAndroidLogsDir(runtime.GOOS, stateDir); err != nil {
+		return err
+	}
 
 	setHostBridge(bridge)
 
@@ -192,6 +197,20 @@ func (e *embeddedEngine) start(stateDir, hostname, controlURL, authKey string, b
 	e.loginAsked = false
 
 	go e.watchIPNLoop(ctx, srv, lc, proxy.Port())
+	return nil
+}
+
+func ensureAndroidLogsDir(goos, stateDir string) error {
+	if goos != "android" {
+		return nil
+	}
+	logsDir := filepath.Join(stateDir, "logs")
+	if err := os.MkdirAll(logsDir, 0o700); err != nil {
+		return fmt.Errorf("create logs dir: %w", err)
+	}
+	if err := os.Setenv("TS_LOGS_DIR", logsDir); err != nil {
+		return fmt.Errorf("set TS_LOGS_DIR: %w", err)
+	}
 	return nil
 }
 

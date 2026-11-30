@@ -24,6 +24,8 @@ import androidx.compose.ui.unit.dp
 import com.antigravity.remote.data.HostProfile
 import com.antigravity.remote.data.TailscaleProviderMode
 import com.antigravity.remote.data.TransportChannel
+import com.antigravity.remote.data.normalizeTunnelBaseUrl
+import com.antigravity.remote.data.parseEndpointInput
 import com.antigravity.remote.ui.MainUiState
 import com.antigravity.remote.ui.components.AntigravitySparkle
 import com.antigravity.remote.ui.components.GoogleSectionCard
@@ -218,7 +220,23 @@ fun ConnectScreen(
             Spacer(Modifier.height(16.dp))
 
             // Manual / Pairing Code Card
-            GoogleSectionCard(title = "手动配对") {
+            val matchedSavedHost = remember(channelTab, hostInput, portInput, tunnelInput, state.prefs.hosts) {
+                val isTunnel = channelTab == 1
+                val parsed = parseEndpointInput(if (isTunnel) tunnelInput else hostInput, portInput, forceTunnel = isTunnel)
+                if (parsed == null) {
+                    null
+                } else {
+                    val normalizedTargetTunnel = normalizeTunnelBaseUrl(parsed.tunnelUrl)
+                    state.prefs.hosts.firstOrNull { saved ->
+                        saved.token.isNotBlank() && (
+                            (!parsed.isTunnel && saved.host.equals(parsed.host, ignoreCase = true) && saved.port == parsed.port) ||
+                                (normalizedTargetTunnel != null && saved.normalizedTunnelUrl.equals(normalizedTargetTunnel, ignoreCase = true))
+                            )
+                    }
+                }
+            }
+
+            GoogleSectionCard(title = "手动连接 / 配对") {
                 Column(modifier = Modifier.padding(16.dp)) {
                     TonalSegmentedControl(
                         options = listOf("Tailscale / 直连", "Cloudflared 隧道"),
@@ -229,7 +247,7 @@ fun ConnectScreen(
                     Spacer(Modifier.height(10.dp))
 
                     TonalSegmentedControl(
-                        options = listOf("6 位配对码", "Token 直连"),
+                        options = listOf("免密重连 / 配对码", "Token 直连"),
                         selectedIndex = modeTab,
                         onSelect = { modeTab = it },
                     )
@@ -267,14 +285,51 @@ fun ConnectScreen(
                         )
                     }
 
+                    if (modeTab == 0 && matchedSavedHost != null) {
+                        Spacer(Modifier.height(10.dp))
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    Icons.Rounded.VerifiedUser,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = "已认证主机「${matchedSavedHost.name}」· 配对码可留空直接连接",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                )
+                            }
+                        }
+                    }
+
                     Spacer(Modifier.height(12.dp))
 
                     if (modeTab == 0) {
                         TonalTextField(
                             value = codeInput,
                             onValueChange = { if (it.length <= 6) codeInput = it.filter(Char::isDigit) },
-                            label = { Text("6 位配对码") },
-                            placeholder = { Text("查看电脑端 Bridge 终端或 /pair 页面") },
+                            label = {
+                                Text(
+                                    if (matchedSavedHost != null) "6 位配对码（可留空）"
+                                    else "6 位配对码（已认证机器可留空）"
+                                )
+                            },
+                            placeholder = {
+                                Text(
+                                    if (matchedSavedHost != null) "留空直接免密连接，或输入新配对码"
+                                    else "首次连接必填；已认证机器留空直接连接"
+                                )
+                            },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             leadingIcon = { Icon(Icons.Rounded.Pin, contentDescription = null) },
@@ -315,9 +370,21 @@ fun ConnectScreen(
                             Spacer(Modifier.width(10.dp))
                             Text("正在建立连接…")
                         } else {
-                            Icon(Icons.Rounded.VpnKey, contentDescription = null, modifier = Modifier.size(18.dp))
+                            val isPasswordlessReconnect = modeTab == 0 && codeInput.isBlank()
+                            Icon(
+                                if (isPasswordlessReconnect) Icons.Rounded.Link else Icons.Rounded.VpnKey,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
                             Spacer(Modifier.width(8.dp))
-                            Text(if (modeTab == 0) "验证并连接" else "使用 Token 连接")
+                            Text(
+                                when {
+                                    modeTab == 1 -> "使用 Token 连接"
+                                    codeInput.isBlank() && matchedSavedHost != null -> "直接连接已认证主机"
+                                    codeInput.isBlank() -> "免配对码直接连接"
+                                    else -> "验证并连接"
+                                }
+                            )
                         }
                     }
                 }
@@ -430,7 +497,7 @@ fun ConnectScreen(
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            text = "在电脑运行 start-bridge.ps1（Tailscale）或 start-cloudflared.bat（Cloudflared 公网隧道），均启用 Bearer Token 鉴权。打开电脑浏览器访问 http://127.0.0.1:18765/pair 即可管理隧道并扫码。",
+                            text = "首次配对通过扫码或 6 位配对码完成认证；已认证连接过的机器后续更换隧道地址、重装重连或切换通道时无需再次输入新的 6 位配对码（在电脑端 /pair 吊销凭据后需重新配对）。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

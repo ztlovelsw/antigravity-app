@@ -59,6 +59,12 @@ import kotlin.coroutines.resumeWithException
 
 enum class WsConnectionState { DISCONNECTED, CONNECTING, CONNECTED, ERROR }
 
+class BridgeHttpException(
+    val statusCode: Int,
+    message: String,
+    val requiresPairingCode: Boolean = false,
+) : IOException(message)
+
 data class ResolvedConnection(
     val status: BridgeStatusResponse,
     val activeBaseUrl: String,
@@ -453,15 +459,26 @@ class BridgeClient(
         }
     }
 
-    // ---------- Public Pairing ----------
+    // ---------- Public Pairing & Trusted Reconnect ----------
 
-    suspend fun exchangePairingCode(baseUrl: String, code: String): Result<PairExchangeResponse> {
+    private fun localDeviceDisplayName(): String {
+        return "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android Device" }
+    }
+
+    suspend fun exchangePairingCode(
+        baseUrl: String,
+        code: String,
+        clientId: String? = null,
+    ): Result<PairExchangeResponse> {
         val url = "${baseUrl.trimEnd('/')}/api/pair/exchange".toHttpUrlOrNull()
             ?: return Result.failure(IOException("无效的服务器地址: $baseUrl"))
-        val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android Device" }
         val body = json.encodeToString(
             PairExchangeRequest.serializer(),
-            PairExchangeRequest(code = code, deviceName = deviceName),
+            PairExchangeRequest(
+                code = code,
+                deviceName = localDeviceDisplayName(),
+                clientId = clientId?.takeIf { it.isNotBlank() },
+            ),
         ).toRequestBody(jsonMediaType)
         val req = Request.Builder()
             .url(url)
@@ -470,12 +487,133 @@ class BridgeClient(
         return executeCancellable(clientFor(url, ClientKind.DEFAULT), req) { res ->
             val raw = res.body?.string().orEmpty()
             if (!res.isSuccessful) {
-                val msg = runCatching {
-                    json.decodeFromString<PairExchangeResponse>(raw).error
-                }.getOrNull() ?: "Pairing failed (HTTP ${res.code})"
-                throw IOException(msg)
+                val parsed = runCatching { json.decodeFromString<PairExchangeResponse>(raw) }.getOrNull()
+                val msg = parsed?.error?.takeIf { it.isNotBlank() } ?: "Pairing failed (HTTP ${res.code})"
+                throw BridgeHttpException(res.code, msg, requiresPairingCode = parsed?.requiresPairingCode ?: false)
             }
             json.decodeFromString<PairExchangeResponse>(raw)
+        }
+    }
+
+    /**
+     * Verifies an existing saved Bearer token against [baseUrl] (for example when a Cloudflared
+     * Quick Tunnel URL rotated or a QR code was scanned again) without requiring a new 6-digit code.
+     * Falls back to GET /api/ping for older PC Bridge versions that do not expose /api/pair/reconnect.
+     */
+    suspend fun reconnectWithToken(
+        baseUrl: String,
+        token: String,
+        clientId: String? = null,
+    ): Result<PairExchangeResponse> {
+        val cleanToken = token.trim()
+        if (cleanToken.isBlank()) {
+            return Result.failure(BridgeHttpException(401, "Missing token", requiresPairingCode = true))
+        }
+        val url = "${baseUrl.trimEnd('/')}/api/pair/reconnect".toHttpUrlOrNull()
+            ?: return Result.failure(IOException("无效的服务器地址: $baseUrl"))
+        val body = json.encodeToString(
+            PairReconnectRequest.serializer(),
+            PairReconnectRequest(
+                deviceName = localDeviceDisplayName(),
+                clientId = clientId?.takeIf { it.isNotBlank() },
+            ),
+        ).toRequestBody(jsonMediaType)
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $cleanToken")
+            .cacheControl(CacheControl.FORCE_NETWORK)
+            .post(body)
+            .build()
+        val res = executeCancellable(clientFor(url, ClientKind.PROBE), req) { httpRes ->
+            val raw = httpRes.body?.string().orEmpty()
+            if (!httpRes.isSuccessful) {
+                val parsed = runCatching { json.decodeFromString<PairExchangeResponse>(raw) }.getOrNull()
+                val msg = parsed?.error?.takeIf { it.isNotBlank() } ?: extractErrorMessage(httpRes.code, raw)
+                throw BridgeHttpException(
+                    statusCode = httpRes.code,
+                    message = msg,
+                    requiresPairingCode = parsed?.requiresPairingCode ?: (httpRes.code == 401),
+                )
+            }
+            val decoded = json.decodeFromString<PairExchangeResponse>(raw)
+            if (decoded.token.isBlank()) decoded.copy(token = cleanToken, reused = true) else decoded
+        }
+        val httpErr = res.exceptionOrNull() as? BridgeHttpException
+        if (httpErr?.statusCode == 404) {
+            return probePingAsReconnect(baseUrl, cleanToken)
+        }
+        return res
+    }
+
+    /**
+     * Attempts passwordless reconnection for a previously authenticated & non-revoked Tailscale peer
+     * when this device has no locally cached token (e.g. after reinstall or clearing app data).
+     */
+    suspend fun reconnectTrustedPeer(
+        baseUrl: String,
+        clientId: String? = null,
+    ): Result<PairExchangeResponse> {
+        val url = "${baseUrl.trimEnd('/')}/api/pair/reconnect".toHttpUrlOrNull()
+            ?: return Result.failure(IOException("无效的服务器地址: $baseUrl"))
+        val body = json.encodeToString(
+            PairReconnectRequest.serializer(),
+            PairReconnectRequest(
+                deviceName = localDeviceDisplayName(),
+                clientId = clientId?.takeIf { it.isNotBlank() },
+            ),
+        ).toRequestBody(jsonMediaType)
+        val req = Request.Builder()
+            .url(url)
+            .cacheControl(CacheControl.FORCE_NETWORK)
+            .post(body)
+            .build()
+        return executeCancellable(clientFor(url, ClientKind.DEFAULT), req) { res ->
+            val raw = res.body?.string().orEmpty()
+            if (!res.isSuccessful) {
+                val parsed = runCatching { json.decodeFromString<PairExchangeResponse>(raw) }.getOrNull()
+                val msg = parsed?.error?.takeIf { it.isNotBlank() } ?: extractErrorMessage(res.code, raw)
+                throw BridgeHttpException(
+                    statusCode = res.code,
+                    message = msg,
+                    requiresPairingCode = parsed?.requiresPairingCode ?: (res.code == 401 || res.code == 404),
+                )
+            }
+            val decoded = json.decodeFromString<PairExchangeResponse>(raw)
+            if (!decoded.ok || decoded.token.isBlank()) {
+                throw BridgeHttpException(401, decoded.error ?: "需要输入 6 位配对码完成认证", requiresPairingCode = true)
+            }
+            decoded
+        }
+    }
+
+    private suspend fun probePingAsReconnect(baseUrl: String, token: String): Result<PairExchangeResponse> {
+        val url = "${baseUrl.trimEnd('/')}/api/ping".toHttpUrlOrNull()
+            ?: return Result.failure(IOException("无效的服务器地址: $baseUrl"))
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $token")
+            .cacheControl(CacheControl.FORCE_NETWORK)
+            .get()
+            .build()
+        return executeCancellable(clientFor(url, ClientKind.PROBE), req) { res ->
+            val raw = res.body?.string().orEmpty()
+            if (!res.isSuccessful) {
+                throw BridgeHttpException(res.code, extractErrorMessage(res.code, raw), requiresPairingCode = res.code == 401)
+            }
+            val ping = json.decodeFromString<PingResponse>(raw)
+            PairExchangeResponse(
+                ok = true,
+                token = token,
+                deviceId = ping.deviceId,
+                machineId = ping.machineId,
+                reused = true,
+                reissued = false,
+                hostName = ping.hostName,
+                tailscaleIp = ping.tailscaleIp,
+                port = url.port,
+                cloudflaredUrl = ping.cloudflaredUrl,
+                cloudflaredAvailable = !ping.cloudflaredUrl.isNullOrBlank(),
+            )
         }
     }
 
@@ -495,7 +633,7 @@ class BridgeClient(
                 // Older bridge without /api/ping: allow fallback to /api/status
                 return@executeCancellable true
             }
-            if (!res.isSuccessful) throw IOException(extractErrorMessage(res.code, raw))
+            if (!res.isSuccessful) throw BridgeHttpException(res.code, extractErrorMessage(res.code, raw))
             true
         }
     }
@@ -516,7 +654,7 @@ class BridgeClient(
         val client = clientFor(url, if (useFastProbe) ClientKind.PROBE else ClientKind.DEFAULT)
         return executeCancellable(client, req) { res ->
             val raw = res.body?.string().orEmpty()
-            if (!res.isSuccessful) throw IOException(extractErrorMessage(res.code, raw))
+            if (!res.isSuccessful) throw BridgeHttpException(res.code, extractErrorMessage(res.code, raw))
             json.decodeFromString<BridgeStatusResponse>(raw)
         }
     }

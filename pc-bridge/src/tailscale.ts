@@ -121,9 +121,21 @@ async function fetchTailscaleInfoUncached(): Promise<TailscaleInfo> {
   }
 }
 
+export function normalizeIpAddress(raw: string | undefined | null): string {
+  const trimmed = (raw ?? '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!trimmed) return '';
+  if (trimmed.startsWith('::ffff:')) {
+    return trimmed.slice(7);
+  }
+  return trimmed;
+}
+
 export function isTailscaleIp(ip: string): boolean {
-  const parts = ip.split('.').map(Number);
-  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n))) return false;
+  const clean = normalizeIpAddress(ip);
+  if (!clean) return false;
+  if (clean.startsWith('fd7a:115c:a1e0:')) return true;
+  const parts = clean.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
   // CGNAT 100.64.0.0/10
   return parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127;
 }

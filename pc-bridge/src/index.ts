@@ -9,9 +9,11 @@ import QRCode from 'qrcode';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
   AuthManager,
+  DEFAULT_DEVICE_SCOPES,
   type AuthenticatedPrincipal,
   type AuthenticatedRequest,
   type AuthRevocationEvent,
+  type TrustedPeerBinding,
 } from './auth.js';
 import { AgyRunner, type StreamEvent } from './agy-runner.js';
 import {
@@ -43,7 +45,7 @@ import {
 } from './conversations.js';
 import { parseWsClientFrame, validatePromptRequest } from './schemas.js';
 import { SecurityPolicyManager, type BridgeSecurityPolicyPatch } from './security.js';
-import { getTailscaleInfo, type TailscaleInfo } from './tailscale.js';
+import { getTailscaleInfo, isTailscaleIp, normalizeIpAddress, type TailscaleInfo } from './tailscale.js';
 import {
   getConversationContext,
   getQuotaSummary,
@@ -168,6 +170,7 @@ export interface BridgeRuntimeDeps {
   attachmentStore?: AttachmentStore;
   resolveWorkspace?: typeof resolveTrustedWorkspace;
   openFileForStreaming?: typeof openWorkspaceFileForStreaming;
+  resolveTailscalePeer?: (req: http.IncomingMessage) => Promise<TrustedPeerBinding | null>;
   desktopHostToken?: string;
 }
 
@@ -186,6 +189,52 @@ const runner = deps.runner ?? new AgyRunner();
 const store = deps.attachmentStore ?? getDefaultAttachmentStore();
 const resolveWorkspaceFn = deps.resolveWorkspace ?? resolveTrustedWorkspace;
 const openFileForStreamingFn = deps.openFileForStreaming ?? openWorkspaceFileForStreaming;
+
+async function defaultResolveDirectTailscalePeer(req: http.IncomingMessage): Promise<TrustedPeerBinding | null> {
+  for (const h of PROXY_HEADERS) {
+    if (req.headers[h] !== undefined) return null;
+  }
+  if (isLoopbackSocket(req.socket.remoteAddress)) return null;
+  const remoteIp = normalizeIpAddress(req.socket.remoteAddress);
+  if (!remoteIp || !isTailscaleIp(remoteIp)) return null;
+
+  let ts = await getTailscaleInfo();
+  const findPeer = (info: TailscaleInfo) =>
+    info.peers.find((p) => !p.isSelf && p.tailscaleIPs.some((ip) => normalizeIpAddress(ip) === remoteIp));
+
+  let matched = findPeer(ts);
+  if (!matched && ts.peers.length > 0) {
+    ts = await getTailscaleInfo(true);
+    matched = findPeer(ts);
+  }
+  if (matched) {
+    return {
+      tailscalePeerId: matched.id,
+      tailscaleIps: Array.from(new Set([remoteIp, ...matched.tailscaleIPs.map(normalizeIpAddress).filter(Boolean)])),
+      tailscaleHostName: matched.hostName,
+    };
+  }
+  if (ts.peers.length === 0) {
+    // Fallback when tailscale CLI is unavailable and bridge runs on the OS Tailscale interface directly
+    return { tailscaleIps: [remoteIp] };
+  }
+  return null;
+}
+
+const resolveTailscalePeerFn = deps.resolveTailscalePeer ?? defaultResolveDirectTailscalePeer;
+
+function bindPeerIdentityAsync(principal: AuthenticatedPrincipal | undefined, req: http.IncomingMessage): void {
+  if (!principal || principal.isLegacy) return;
+  void resolveTailscalePeerFn(req)
+    .then((peer) => {
+      if (peer) {
+        auth.recordDeviceIdentity(principal.deviceId, { peer }, { silent: true });
+      }
+    })
+    .catch(() => {
+      // ignore background peer binding errors
+    });
+}
 
 function closeRevokedWsConnections(event: AuthRevocationEvent): void {
   const reason = event.kind === 'legacy' ? 'Legacy token revoked' : 'Device token revoked';
@@ -349,6 +398,7 @@ interface QrPairPayload {
   port: number;
   pairingCode: string;
   name: string;
+  machineId?: string;
   useHttps?: boolean;
   tunnelUrl?: string;
   channel?: QrChannelChoice;
@@ -360,6 +410,7 @@ function buildPairingQrPayload(
   preferred: QrChannelChoice = 'auto'
 ): QrPairPayload {
   const name = ts.selfHostName || os.hostname();
+  const machineId = auth.getMachineId();
   const pairingCode = auth.getActivePairingCode().code;
   const tunnelUrl = cf.publicUrl || undefined;
   const tailscaleIp = ts.selfIp || undefined;
@@ -371,6 +422,7 @@ function buildPairingQrPayload(
       port: PORT,
       pairingCode,
       name,
+      machineId,
       useHttps: false,
       channel: 'tailscale',
     };
@@ -383,6 +435,7 @@ function buildPairingQrPayload(
       port: PORT,
       pairingCode,
       name,
+      machineId,
       useHttps: false,
       tunnelUrl,
       channel: 'auto',
@@ -400,6 +453,7 @@ function buildPairingQrPayload(
         port: parsedPort,
         pairingCode,
         name,
+        machineId,
         useHttps,
         tunnelUrl,
         channel: 'cloudflared',
@@ -415,6 +469,7 @@ function buildPairingQrPayload(
     port: PORT,
     pairingCode,
     name,
+    machineId,
     useHttps: false,
     channel: 'tailscale',
   };
@@ -483,6 +538,7 @@ app.post('/api/pair/exchange', async (req, res) => {
 
   const code = typeof req.body?.code === 'string' ? req.body.code : '';
   const deviceName = typeof req.body?.deviceName === 'string' ? req.body.deviceName : 'Android Device';
+  const clientId = typeof req.body?.clientId === 'string' ? req.body.clientId : undefined;
   if (!auth.consumePairingCode(code)) {
     auth.recordPairingFailure(clientKey);
     res.status(403).json({ error: 'Invalid or expired 6-digit pairing code.' });
@@ -490,11 +546,13 @@ app.post('/api/pair/exchange', async (req, res) => {
   }
 
   auth.resetPairingFailures(clientKey);
-  const issued = auth.issueDeviceToken(deviceName);
+  const peer = await resolveTailscalePeerFn(req);
+  const issued = auth.issueDeviceToken(deviceName, DEFAULT_DEVICE_SCOPES, { clientId, peer });
   security.recordAudit({
     action: 'device_paired',
     deviceId: issued.deviceId,
     deviceName,
+    detail: peer?.tailscaleHostName || peer?.tailscaleIps?.[0],
     allowed: true,
   });
 
@@ -504,12 +562,115 @@ app.post('/api/pair/exchange', async (req, res) => {
     ok: true,
     token: issued.token,
     deviceId: issued.deviceId,
+    machineId: auth.getMachineId(),
     scopes: issued.scopes,
     hostName: ts.selfHostName || os.hostname(),
     tailscaleIp: ts.selfIp,
     port: PORT,
     cloudflaredUrl: cf.publicUrl,
     cloudflaredAvailable: Boolean(cf.publicUrl),
+  });
+});
+
+/**
+ * Allows a previously authenticated & connected machine to reconnect without entering
+ * a new 6-digit pairing code:
+ *  - Path A: valid Bearer token (works over both Tailscale and Cloudflared, even after tunnel URL rotation)
+ *  - Path B: direct WireGuard-authenticated Tailscale peer previously paired and not revoked
+ */
+app.post('/api/pair/reconnect', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  const clientKey = getClientKey(req);
+  const deviceName = typeof req.body?.deviceName === 'string' ? req.body.deviceName : undefined;
+  const clientId = typeof req.body?.clientId === 'string' ? req.body.clientId : undefined;
+
+  const authHeader = req.headers.authorization;
+  const headerBearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+  const bodyToken = typeof req.body?.token === 'string' ? req.body.token.trim() : undefined;
+  const candidateToken = headerBearer || bodyToken || undefined;
+
+  const peer = await resolveTailscalePeerFn(req);
+
+  // Path A: Existing valid credential (e.g. Quick Tunnel URL changed or QR re-scanned)
+  if (candidateToken) {
+    const principal = auth.authenticateToken(candidateToken);
+    if (principal) {
+      if (!principal.isLegacy) {
+        auth.recordDeviceIdentity(principal.deviceId, { deviceName, clientId, peer }, { silent: true });
+      }
+      security.recordAudit({
+        action: 'device_reconnected_token',
+        deviceId: principal.deviceId,
+        deviceName: deviceName || principal.deviceName,
+        detail: peer?.tailscaleHostName || peer?.tailscaleIps?.[0],
+        allowed: true,
+      });
+      const ts = await getTailscaleInfo();
+      const cf = cloudflared.getInfo();
+      res.json({
+        ok: true,
+        reused: true,
+        reissued: false,
+        token: candidateToken,
+        deviceId: principal.deviceId,
+        machineId: auth.getMachineId(),
+        scopes: principal.scopes,
+        hostName: ts.selfHostName || os.hostname(),
+        tailscaleIp: ts.selfIp,
+        port: PORT,
+        cloudflaredUrl: cf.publicUrl,
+        cloudflaredAvailable: Boolean(cf.publicUrl),
+      });
+      return;
+    }
+  }
+
+  // Path B: Direct Tailscale peer previously authenticated and not revoked
+  const limit = auth.checkPairingRateLimit(clientKey);
+  if (!limit.allowed) {
+    res.setHeader('Retry-After', String(limit.retryAfterSec));
+    res.status(429).json({
+      ok: false,
+      error: `Too many failed pairing attempts. Please retry in ${limit.retryAfterSec}s.`,
+    });
+    return;
+  }
+
+  if (peer) {
+    const reissued = auth.reissueTrustedPeerToken({ peer, clientId, deviceName });
+    if (reissued) {
+      auth.resetPairingFailures(clientKey);
+      security.recordAudit({
+        action: 'device_reconnected_trusted_peer',
+        deviceId: reissued.deviceId,
+        deviceName: reissued.deviceName,
+        detail: peer.tailscaleHostName || peer.tailscaleIps?.[0],
+        allowed: true,
+      });
+      const ts = await getTailscaleInfo();
+      const cf = cloudflared.getInfo();
+      res.json({
+        ok: true,
+        reused: true,
+        reissued: true,
+        token: reissued.token,
+        deviceId: reissued.deviceId,
+        machineId: auth.getMachineId(),
+        scopes: reissued.scopes,
+        hostName: ts.selfHostName || os.hostname(),
+        tailscaleIp: ts.selfIp,
+        port: PORT,
+        cloudflaredUrl: cf.publicUrl,
+        cloudflaredAvailable: Boolean(cf.publicUrl),
+      });
+      return;
+    }
+  }
+
+  res.status(401).json({
+    ok: false,
+    requiresPairingCode: true,
+    error: '当前机器尚未完成认证或凭据已吊销，请输入 6 位配对码完成配对。',
   });
 });
 
@@ -717,7 +878,7 @@ app.get('/pair', requireDirectLocal, async (req, res) => {
     <div class="card center">
       <div class="badge" id="heroBadge">Antigravity Bridge</div>
       <h1>连接 Antigravity 手机端</h1>
-      <p class="sub">扫码后将通过<b>一次性配对码</b>为该设备签发独立可吊销凭据。</p>
+      <p class="sub">首次扫码将通过<b>一次性配对码</b>为该设备签发独立可吊销凭据；已认证连接过的机器后续无需再次输入 6 位配对码。</p>
 
       <div class="seg" id="qrTabs">
         <button data-ch="auto" class="active">自动/双通道</button>
@@ -885,10 +1046,13 @@ function render(st) {
   if (devices.length === 0 && !st.hasLegacyToken) {
     devEl.innerHTML = '暂无已配对设备';
   } else {
-    const rows = devices.map(d =>
-      '<div class="dev-row"><span><b>' + escapeHtml(d.name) + '</b> (' + escapeHtml(d.id) + ')</span>' +
-      '<button class="danger" data-revoke="' + escapeHtml(d.id) + '">吊销</button></div>'
-    );
+    const rows = devices.map(d => {
+      const tsInfo = d.tailscaleHostName || d.tailscaleIp
+        ? ' · Tailscale: ' + escapeHtml(d.tailscaleHostName ? (d.tailscaleIp ? d.tailscaleHostName + ' (' + d.tailscaleIp + ')' : d.tailscaleHostName) : d.tailscaleIp)
+        : '';
+      return '<div class="dev-row"><span><b>' + escapeHtml(d.name) + '</b> (' + escapeHtml(d.id) + ')' + tsInfo + '</span>' +
+        '<button class="danger" data-revoke="' + escapeHtml(d.id) + '">吊销</button></div>';
+    });
     if (st.hasLegacyToken) {
       rows.push('<div class="dev-row"><span><b>旧版共享令牌</b></span><button class="danger" data-revoke-legacy="1">吊销旧令牌</button></div>');
     }
@@ -1059,11 +1223,15 @@ app.use('/api', (_req, res, next) => {
 });
 
 // Lightweight authenticated probe for fast channel selection (no model/version subprocesses)
-app.get('/api/ping', async (_req, res) => {
+app.get('/api/ping', async (req, res) => {
+  const principal = (req as AuthenticatedRequest).principal;
+  bindPeerIdentityAsync(principal, req);
   const ts = await getTailscaleInfo();
   const cf = cloudflared.getInfo();
   res.json({
     ok: true,
+    machineId: auth.getMachineId(),
+    deviceId: principal?.deviceId,
     hostName: ts.selfHostName || os.hostname(),
     tailscaleIp: ts.selfIp,
     cloudflaredUrl: cf.publicUrl,
@@ -1072,7 +1240,9 @@ app.get('/api/ping', async (_req, res) => {
   });
 });
 
-app.get('/api/status', async (_req, res) => {
+app.get('/api/status', async (req, res) => {
+  const principal = (req as AuthenticatedRequest).principal;
+  bindPeerIdentityAsync(principal, req);
   const [ts, agyVersion, models] = await Promise.all([
     getTailscaleInfo(),
     getAgyVersion(),
@@ -1083,6 +1253,8 @@ app.get('/api/status', async (_req, res) => {
   const settings = readSettings();
   const workspaceEntries = getTrustedWorkspaceDescriptors();
   res.json({
+    machineId: auth.getMachineId(),
+    deviceId: principal?.deviceId,
     hostName: ts.selfHostName || os.hostname(),
     agyVersion,
     platform: process.platform,
@@ -1830,6 +2002,7 @@ function attachWebSocket(server: http.Server): WebSocketServer {
 
     aliveMap.set(ws, true);
     wsPrincipalMap.set(ws, principal);
+    bindPeerIdentityAsync(principal, req);
     ws.on('pong', () => {
       aliveMap.set(ws, true);
     });

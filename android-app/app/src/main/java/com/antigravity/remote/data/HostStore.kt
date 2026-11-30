@@ -7,15 +7,18 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.antigravity.remote.ui.theme.ThemeMode
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.util.UUID
 
 private val Context.dataStore by preferencesDataStore(name = "antigravity_remote_prefs")
 
 data class StoredPrefs(
     val hosts: List<HostProfile> = emptyList(),
     val activeHostId: String? = null,
+    val clientId: String = "",
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val dynamicColor: Boolean = false,
     val collapseToolCallsByDefault: Boolean = true,
@@ -34,6 +37,7 @@ class HostStore(private val context: Context) {
     private object Keys {
         val HOSTS = stringPreferencesKey("hosts_json")
         val ACTIVE_HOST_ID = stringPreferencesKey("active_host_id")
+        val CLIENT_ID = stringPreferencesKey("client_id")
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
         val COLLAPSE_TOOL_CALLS = booleanPreferencesKey("collapse_tool_calls_by_default")
@@ -71,6 +75,7 @@ class HostStore(private val context: Context) {
         StoredPrefs(
             hosts = hosts,
             activeHostId = prefs[Keys.ACTIVE_HOST_ID],
+            clientId = prefs[Keys.CLIENT_ID].orEmpty(),
             themeMode = theme,
             dynamicColor = prefs[Keys.DYNAMIC_COLOR] ?: false,
             collapseToolCallsByDefault = prefs[Keys.COLLAPSE_TOOL_CALLS] ?: true,
@@ -80,6 +85,22 @@ class HostStore(private val context: Context) {
             embeddedTailscaleControlUrl = prefs[Keys.EMBEDDED_TS_CONTROL_URL].orEmpty(),
             embeddedTailscaleHostname = prefs[Keys.EMBEDDED_TS_HOSTNAME].orEmpty(),
         )
+    }
+
+    suspend fun ensureClientId(): String {
+        val existing = context.dataStore.data.first()[Keys.CLIENT_ID]?.trim().orEmpty()
+        if (existing.isNotEmpty()) return existing
+        val generated = "and-${UUID.randomUUID().toString().replace("-", "")}"
+        var persisted = generated
+        context.dataStore.edit { prefs ->
+            val current = prefs[Keys.CLIENT_ID]?.trim().orEmpty()
+            if (current.isNotEmpty()) {
+                persisted = current
+            } else {
+                prefs[Keys.CLIENT_ID] = generated
+            }
+        }
+        return persisted
     }
 
     /**
@@ -102,6 +123,7 @@ class HostStore(private val context: Context) {
             val current = decodeHosts(prefs[Keys.HOSTS])
             val updated = current.filterNot { existing ->
                 existing.id == profile.id ||
+                    (!profile.machineId.isNullOrBlank() && existing.machineId == profile.machineId) ||
                     (profile.token.isNotBlank() && existing.token == profile.token) ||
                     (profile.host.isNotBlank() && existing.host == profile.host && existing.port == profile.port && existing.useHttps == profile.useHttps) ||
                     (!profile.normalizedTunnelUrl.isNullOrBlank() && existing.normalizedTunnelUrl.equals(profile.normalizedTunnelUrl, ignoreCase = true))

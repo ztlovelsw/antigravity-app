@@ -177,6 +177,8 @@ data class HostProfile(
     val host: String = "",
     val port: Int = 18765,
     val token: String,
+    val machineId: String? = null,
+    val deviceId: String? = null,
     val useHttps: Boolean = false,
     val tunnelUrl: String? = null,
     val preferredChannel: TransportChannel = TransportChannel.AUTO,
@@ -231,6 +233,7 @@ data class QrPairPayload(
     val token: String = "",
     val pairingCode: String? = null,
     val name: String = "Antigravity PC",
+    val machineId: String? = null,
     val useHttps: Boolean = false,
     val tunnelUrl: String? = null,
     val channel: String? = null,
@@ -240,6 +243,13 @@ data class QrPairPayload(
 data class PairExchangeRequest(
     val code: String,
     val deviceName: String = "Android Device",
+    val clientId: String? = null,
+)
+
+@Serializable
+data class PairReconnectRequest(
+    val deviceName: String = "Android Device",
+    val clientId: String? = null,
 )
 
 @Serializable
@@ -247,6 +257,10 @@ data class PairExchangeResponse(
     val ok: Boolean = false,
     val token: String = "",
     val deviceId: String? = null,
+    val machineId: String? = null,
+    val reused: Boolean = false,
+    val reissued: Boolean = false,
+    val requiresPairingCode: Boolean = false,
     val hostName: String = "",
     val tailscaleIp: String? = null,
     val port: Int = 18765,
@@ -258,6 +272,8 @@ data class PairExchangeResponse(
 @Serializable
 data class PingResponse(
     val ok: Boolean = false,
+    val machineId: String? = null,
+    val deviceId: String? = null,
     val hostName: String = "",
     val tailscaleIp: String? = null,
     val cloudflaredUrl: String? = null,
@@ -458,6 +474,8 @@ data class MessageAttachment(
 
 @Serializable
 data class BridgeStatusResponse(
+    val machineId: String? = null,
+    val deviceId: String? = null,
     val hostName: String = "",
     val agyVersion: String = "",
     val platform: String = "",
