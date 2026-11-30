@@ -62,6 +62,7 @@ import com.antigravity.remote.ui.components.ConnectionStatusPill
 import com.antigravity.remote.ui.components.DynamicIslandOverlay
 import com.antigravity.remote.ui.components.HostDirectoryPickerSheet
 import com.antigravity.remote.ui.components.TrustWorkspaceConfirmDialog
+import com.antigravity.remote.ui.components.WorkspaceFilePreviewDialog
 import com.antigravity.remote.ui.components.collectActiveIslandSessions
 import com.antigravity.remote.ui.components.shortWorkspaceName
 import com.antigravity.remote.ui.screens.ChatScreen
@@ -89,6 +90,7 @@ class MainActivity : ComponentActivity() {
                         Lifecycle.Event.ON_RESUME -> {
                             vm.refreshIslandDiagnostics()
                             vm.refreshInstallPermissionState()
+                            vm.refreshTailscaleDiagnostics()
                         }
                         Lifecycle.Event.ON_STOP -> vm.onAppBackgrounded()
                         else -> Unit
@@ -125,6 +127,13 @@ class MainActivity : ComponentActivity() {
                             onPairToken = vm::pairWithToken,
                             onConnectSaved = vm::connectToHost,
                             onRemoveSaved = vm::removeSavedHost,
+                            onSelectTailscaleProviderMode = vm::setTailscaleProviderMode,
+                            onStartEmbeddedTailscale = vm::startEmbeddedTailscale,
+                            onStopEmbeddedTailscale = vm::stopEmbeddedTailscale,
+                            onLogoutEmbeddedTailscale = vm::logoutEmbeddedTailscale,
+                            onStartEmbeddedTailscaleLogin = vm::startEmbeddedTailscaleLogin,
+                            onSaveEmbeddedTailscaleConfig = vm::saveEmbeddedTailscaleConfig,
+                            onOpenExternalTailscaleApp = vm::openExternalTailscaleApp,
                             onClose = if (state.status != null) vm::closeConnectScreenIfPossible else null,
                         )
                     } else {
@@ -205,15 +214,15 @@ private fun MainShell(
         vm.refreshIslandDiagnostics()
     }
 
-    var pendingLegacyDownload by remember { mutableStateOf<FileEntry?>(null) }
+    var pendingLegacyDownload by remember { mutableStateOf<Pair<FileEntry, String?>?>(null) }
     var hasRequestedLegacyStoragePerm by remember { mutableStateOf(false) }
     val legacyStoragePermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) {
-        pendingLegacyDownload?.let { vm.downloadWorkspaceFile(it) }
+        pendingLegacyDownload?.let { (entry, wsOverride) -> vm.downloadWorkspaceFile(entry, wsOverride) }
         pendingLegacyDownload = null
     }
-    val startWorkspaceDownload: (FileEntry) -> Unit = { entry ->
+    val startWorkspaceDownload: (FileEntry, String?) -> Unit = { entry, wsOverride ->
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q && !hasRequestedLegacyStoragePerm) {
             val granted = ContextCompat.checkSelfPermission(
                 context,
@@ -221,13 +230,13 @@ private fun MainShell(
             ) == PackageManager.PERMISSION_GRANTED
             if (!granted) {
                 hasRequestedLegacyStoragePerm = true
-                pendingLegacyDownload = entry
+                pendingLegacyDownload = entry to wsOverride
                 legacyStoragePermLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
             } else {
-                vm.downloadWorkspaceFile(entry)
+                vm.downloadWorkspaceFile(entry, wsOverride)
             }
         } else {
-            vm.downloadWorkspaceFile(entry)
+            vm.downloadWorkspaceFile(entry, wsOverride)
         }
     }
 
@@ -320,6 +329,7 @@ private fun MainShell(
                             onReconnect = { vm.reconnectWebSocket(userInitiated = true) },
                             onOpenArtifact = vm::openArtifact,
                             onCloseArtifact = vm::closeArtifact,
+                            onOpenFilePath = vm::openFilePathReference,
                             onRefreshContext = { userInit -> vm.refreshContextUsage(userInitiated = userInit) },
                             onRefreshQuota = { userInit -> vm.refreshQuota(userInitiated = userInit) },
                         )
@@ -346,19 +356,11 @@ private fun MainShell(
                             onToggleShowIgnoredFiles = vm::toggleShowIgnoredFiles,
                             onOpenFile = { entry -> vm.openWorkspaceFile(entry) },
                             onOpenFileByPath = vm::openWorkspaceFileByPath,
-                            onCloseFile = vm::closeWorkspaceFile,
-                            onDownloadFile = startWorkspaceDownload,
+                            onDownloadFile = { entry -> startWorkspaceDownload(entry, null) },
                             onCancelDownload = vm::cancelFileDownload,
                             onDismissDownloadBanner = vm::dismissDownloadBanner,
-                            onLoadFullTextPreview = vm::loadFullTextPreview,
-                            onForceLoadLargePreview = vm::forceLoadLargePreview,
-                            onRetryPreview = vm::retryWorkspaceFilePreview,
                             onOpenLocalFile = vm::openLocalFileUri,
                             onShareLocalFile = vm::shareLocalFileUri,
-                            onMentionInChat = { ref ->
-                                vm.appendToComposer(ref)
-                                vm.selectTab(MainTab.CHAT)
-                            },
                             onRefreshGit = vm::refreshGitOverview,
                             onRunCommand = vm::runTerminalCommand,
                             onClearTerminal = vm::clearTerminalOutput,
@@ -374,6 +376,13 @@ private fun MainShell(
                             onRefreshQuota = { vm.refreshQuota(userInitiated = true) },
                             onOpenHostManager = vm::openConnectScreen,
                             onSelectTransportChannel = vm::selectTransportChannel,
+                            onSelectTailscaleProviderMode = vm::setTailscaleProviderMode,
+                            onStartEmbeddedTailscale = vm::startEmbeddedTailscale,
+                            onStopEmbeddedTailscale = vm::stopEmbeddedTailscale,
+                            onLogoutEmbeddedTailscale = vm::logoutEmbeddedTailscale,
+                            onStartEmbeddedTailscaleLogin = vm::startEmbeddedTailscaleLogin,
+                            onSaveEmbeddedTailscaleConfig = vm::saveEmbeddedTailscaleConfig,
+                            onOpenExternalTailscaleApp = vm::openExternalTailscaleApp,
                             onStartCloudflared = vm::startCloudflaredTunnel,
                             onStopCloudflared = vm::stopCloudflaredTunnel,
                             onUpdateCloudflaredConfig = vm::updateCloudflaredConfig,
@@ -425,6 +434,27 @@ private fun MainShell(
             isTrusting = state.isTrustingWorkspace,
             onConfirm = vm::confirmTrustWorkspace,
             onDismiss = vm::dismissTrustWorkspaceDialog,
+        )
+    }
+
+    state.filePreview?.let { preview ->
+        val dlKey = "${preview.workspace}|${preview.entry.relativePath}"
+        val activeDl = state.fileDownloads[dlKey]
+        WorkspaceFilePreviewDialog(
+            preview = preview,
+            activeDownload = activeDl,
+            onDismiss = vm::closeWorkspaceFile,
+            onMentionInChat = { ref ->
+                vm.appendToComposer(ref)
+                vm.selectTab(MainTab.CHAT)
+            },
+            onDownloadToLocal = { startWorkspaceDownload(preview.entry, preview.workspace) },
+            onLoadFullText = vm::loadFullTextPreview,
+            onForceLoadLargePreview = vm::forceLoadLargePreview,
+            onRetry = vm::retryWorkspaceFilePreview,
+            onOpenLocalFile = vm::openLocalFileUri,
+            onShareLocalFile = vm::shareLocalFileUri,
+            onFilePathClick = vm::openFilePathReference,
         )
     }
 }

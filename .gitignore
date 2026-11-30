@@ -16,6 +16,8 @@ android-app/.gradle/
 android-app/.kotlin/
 android-app/build/
 android-app/app/build/
+android-app/app/libs/tailscale-core*.aar
+android-app/app/libs/tailscale-core*-sources.jar
 android-app/local.properties
 android-app/.idea/
 *.iml

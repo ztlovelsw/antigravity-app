@@ -21,6 +21,9 @@ data class StoredPrefs(
     val collapseToolCallsByDefault: Boolean = true,
     val dynamicIslandEnabled: Boolean = true,
     val keepConnectedInBackground: Boolean = false,
+    val tailscaleProviderMode: TailscaleProviderMode = TailscaleProviderMode.EXTERNAL_APP,
+    val embeddedTailscaleControlUrl: String = "",
+    val embeddedTailscaleHostname: String = "",
 ) {
     val activeHost: HostProfile? get() = hosts.firstOrNull { it.id == activeHostId } ?: hosts.firstOrNull()
 }
@@ -36,6 +39,9 @@ class HostStore(private val context: Context) {
         val COLLAPSE_TOOL_CALLS = booleanPreferencesKey("collapse_tool_calls_by_default")
         val DYNAMIC_ISLAND_ENABLED = booleanPreferencesKey("dynamic_island_enabled")
         val KEEP_CONNECTED_IN_BACKGROUND = booleanPreferencesKey("keep_connected_in_background")
+        val TAILSCALE_PROVIDER_MODE = stringPreferencesKey("tailscale_provider_mode")
+        val EMBEDDED_TS_CONTROL_URL = stringPreferencesKey("embedded_ts_control_url")
+        val EMBEDDED_TS_HOSTNAME = stringPreferencesKey("embedded_ts_hostname")
     }
 
     private fun decodeHosts(raw: String?): List<HostProfile> {
@@ -59,6 +65,9 @@ class HostStore(private val context: Context) {
         val theme = prefs[Keys.THEME_MODE]?.let {
             runCatching { ThemeMode.valueOf(it) }.getOrDefault(ThemeMode.SYSTEM)
         } ?: ThemeMode.SYSTEM
+        val tsProvider = prefs[Keys.TAILSCALE_PROVIDER_MODE]?.let {
+            runCatching { TailscaleProviderMode.valueOf(it) }.getOrDefault(TailscaleProviderMode.EXTERNAL_APP)
+        } ?: TailscaleProviderMode.EXTERNAL_APP
         StoredPrefs(
             hosts = hosts,
             activeHostId = prefs[Keys.ACTIVE_HOST_ID],
@@ -67,6 +76,9 @@ class HostStore(private val context: Context) {
             collapseToolCallsByDefault = prefs[Keys.COLLAPSE_TOOL_CALLS] ?: true,
             dynamicIslandEnabled = prefs[Keys.DYNAMIC_ISLAND_ENABLED] ?: true,
             keepConnectedInBackground = prefs[Keys.KEEP_CONNECTED_IN_BACKGROUND] ?: false,
+            tailscaleProviderMode = tsProvider,
+            embeddedTailscaleControlUrl = prefs[Keys.EMBEDDED_TS_CONTROL_URL].orEmpty(),
+            embeddedTailscaleHostname = prefs[Keys.EMBEDDED_TS_HOSTNAME].orEmpty(),
         )
     }
 
@@ -137,5 +149,16 @@ class HostStore(private val context: Context) {
 
     suspend fun setKeepConnectedInBackground(enabled: Boolean) {
         context.dataStore.edit { prefs -> prefs[Keys.KEEP_CONNECTED_IN_BACKGROUND] = enabled }
+    }
+
+    suspend fun setTailscaleProviderMode(mode: TailscaleProviderMode) {
+        context.dataStore.edit { prefs -> prefs[Keys.TAILSCALE_PROVIDER_MODE] = mode.name }
+    }
+
+    suspend fun setEmbeddedTailscaleConfig(controlUrl: String, hostname: String) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.EMBEDDED_TS_CONTROL_URL] = controlUrl.trim()
+            prefs[Keys.EMBEDDED_TS_HOSTNAME] = hostname.trim()
+        }
     }
 }

@@ -37,7 +37,9 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.antigravity.remote.BuildConfig
+import com.antigravity.remote.data.EmbeddedTailscaleBackendState
 import com.antigravity.remote.data.SkillItem
+import com.antigravity.remote.data.TailscaleProviderMode
 import com.antigravity.remote.data.TransportChannel
 import com.antigravity.remote.service.ActiveSessionIslandService
 import com.antigravity.remote.ui.MainUiState
@@ -48,6 +50,7 @@ import com.antigravity.remote.ui.components.GoogleSectionCard
 import com.antigravity.remote.ui.components.QuotaDetailSheet
 import com.antigravity.remote.ui.components.SectionHeader
 import com.antigravity.remote.ui.components.SpinningRefreshIcon
+import com.antigravity.remote.ui.components.TailscaleProviderControlPanel
 import com.antigravity.remote.ui.components.TonalSegmentedControl
 import com.antigravity.remote.ui.components.TonalTextField
 import com.antigravity.remote.ui.components.expressiveGroupShape
@@ -114,6 +117,13 @@ fun SettingsScreen(
     onRefreshQuota: () -> Unit,
     onOpenHostManager: () -> Unit,
     onSelectTransportChannel: (TransportChannel) -> Unit,
+    onSelectTailscaleProviderMode: (TailscaleProviderMode) -> Unit,
+    onStartEmbeddedTailscale: (String?) -> Unit,
+    onStopEmbeddedTailscale: () -> Unit,
+    onLogoutEmbeddedTailscale: () -> Unit,
+    onStartEmbeddedTailscaleLogin: () -> Unit,
+    onSaveEmbeddedTailscaleConfig: (String, String, String) -> Unit,
+    onOpenExternalTailscaleApp: () -> Unit,
     onStartCloudflared: (String?, String?, String?, String?) -> Unit,
     onStopCloudflared: () -> Unit,
     onUpdateCloudflaredConfig: (String, String?, String?, String) -> Unit,
@@ -167,6 +177,13 @@ fun SettingsScreen(
                 onRefreshQuota = onRefreshQuota,
                 onOpenHostManager = onOpenHostManager,
                 onSelectTransportChannel = onSelectTransportChannel,
+                onSelectTailscaleProviderMode = onSelectTailscaleProviderMode,
+                onStartEmbeddedTailscale = onStartEmbeddedTailscale,
+                onStopEmbeddedTailscale = onStopEmbeddedTailscale,
+                onLogoutEmbeddedTailscale = onLogoutEmbeddedTailscale,
+                onStartEmbeddedTailscaleLogin = onStartEmbeddedTailscaleLogin,
+                onSaveEmbeddedTailscaleConfig = onSaveEmbeddedTailscaleConfig,
+                onOpenExternalTailscaleApp = onOpenExternalTailscaleApp,
                 onStartCloudflared = onStartCloudflared,
                 onStopCloudflared = onStopCloudflared,
                 onUpdateCloudflaredConfig = onUpdateCloudflaredConfig,
@@ -233,6 +250,13 @@ private fun SettingsMainContent(
     onRefreshQuota: () -> Unit,
     onOpenHostManager: () -> Unit,
     onSelectTransportChannel: (TransportChannel) -> Unit,
+    onSelectTailscaleProviderMode: (TailscaleProviderMode) -> Unit,
+    onStartEmbeddedTailscale: (String?) -> Unit,
+    onStopEmbeddedTailscale: () -> Unit,
+    onLogoutEmbeddedTailscale: () -> Unit,
+    onStartEmbeddedTailscaleLogin: () -> Unit,
+    onSaveEmbeddedTailscaleConfig: (String, String, String) -> Unit,
+    onOpenExternalTailscaleApp: () -> Unit,
     onStartCloudflared: (String?, String?, String?, String?) -> Unit,
     onStopCloudflared: () -> Unit,
     onUpdateCloudflaredConfig: (String, String?, String?, String) -> Unit,
@@ -253,6 +277,7 @@ private fun SettingsMainContent(
     var showConfirmStopTunnelDialog by remember { mutableStateOf(false) }
     var showQuotaSheet by remember { mutableStateOf(false) }
     var copiedTunnelUrl by remember(state.status?.cloudflared?.publicUrl) { mutableStateOf(false) }
+    var expandTailscaleProvider by remember { mutableStateOf(false) }
     var expandTunnelDetails by remember { mutableStateOf(false) }
     var expandPeers by remember { mutableStateOf(false) }
 
@@ -260,6 +285,9 @@ private fun SettingsMainContent(
     val cf = state.status?.cloudflared
     val activeHost = state.prefs.activeHost
     val activeChannel = state.activeChannel
+    val displayPeers = remember(ts?.peers, state.embeddedTailscale.peers) {
+        ts?.peers?.takeIf { it.isNotEmpty() } ?: state.embeddedTailscale.peers
+    }
 
     Column(
         modifier = Modifier
@@ -302,8 +330,8 @@ private fun SettingsMainContent(
                     },
                 )
 
-                val hasPeers = !ts?.peers.isNullOrEmpty()
-                val connectionGroupCount = if (hasPeers) 4 else 3
+                val hasPeers = displayPeers.isNotEmpty()
+                val connectionGroupCount = if (hasPeers) 5 else 4
 
                 Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     // 1.1 Active Host + Channel Switcher
@@ -414,7 +442,137 @@ private fun SettingsMainContent(
                         }
                     }
 
-                    // 1.2 Cloudflared Tunnel Compact Row (expandable)
+                    // 1.2 Tailscale Provider Mode Row (External App vs Embedded tsnet)
+                    val isEmbeddedTs = state.prefs.tailscaleProviderMode == TailscaleProviderMode.EMBEDDED
+                    val embTs = state.embeddedTailscale
+                    val tsProviderBadgeText = if (isEmbeddedTs) {
+                        when (embTs.backendState) {
+                            EmbeddedTailscaleBackendState.RUNNING -> "内嵌已连"
+                            EmbeddedTailscaleBackendState.NEEDS_LOGIN -> "待登录"
+                            EmbeddedTailscaleBackendState.STARTING -> "启动中"
+                            EmbeddedTailscaleBackendState.ERROR -> "异常"
+                            EmbeddedTailscaleBackendState.STOPPED -> "未启动"
+                        }
+                    } else {
+                        if (state.externalTailscaleAppInstalled) "独立 App" else "系统路由"
+                    }
+                    Surface(
+                        shape = expressiveGroupShape(1, connectionGroupCount),
+                        color = AppSurfaces.cardContainer(),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { expandTailscaleProvider = !expandTailscaleProvider }
+                                    .padding(horizontal = 16.dp, vertical = 13.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                SettingsIconTile(
+                                    icon = if (isEmbeddedTs) Icons.Rounded.VpnLock else Icons.Rounded.Hub,
+                                    containerColor = if (isEmbeddedTs && embTs.isRunning) {
+                                        MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.75f)
+                                    } else {
+                                        MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
+                                    },
+                                    contentColor = if (isEmbeddedTs && embTs.isRunning) {
+                                        MaterialTheme.colorScheme.onTertiaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSecondaryContainer
+                                    },
+                                )
+                                Spacer(Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = "Tailscale 客户端模式",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = if (isEmbeddedTs) {
+                                            embTs.selfIp?.let { "内嵌节点 · $it" }
+                                                ?: embTs.lastError
+                                                ?: "应用内嵌用户态 Tailscale（免 VPN 冲突）"
+                                        } else {
+                                            if (state.externalTailscaleAppInstalled) {
+                                                "独立 Tailscale App · 系统路由"
+                                            } else {
+                                                "独立 App 模式 · 可切换为内嵌免装使用"
+                                            }
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (isEmbeddedTs && !embTs.lastError.isNullOrBlank()) {
+                                            MaterialTheme.colorScheme.error
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Surface(
+                                    shape = CircleShape,
+                                    color = when {
+                                        isEmbeddedTs && embTs.isRunning -> MaterialTheme.colorScheme.tertiaryContainer
+                                        isEmbeddedTs && embTs.backendState == EmbeddedTailscaleBackendState.ERROR ->
+                                            MaterialTheme.colorScheme.errorContainer
+                                        isEmbeddedTs && (embTs.needsLogin || embTs.isStarting) ->
+                                            MaterialTheme.colorScheme.primaryContainer
+                                        else -> AppSurfaces.nestedContainer()
+                                    },
+                                ) {
+                                    Text(
+                                        text = tsProviderBadgeText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Medium,
+                                        color = when {
+                                            isEmbeddedTs && embTs.isRunning -> MaterialTheme.colorScheme.onTertiaryContainer
+                                            isEmbeddedTs && embTs.backendState == EmbeddedTailscaleBackendState.ERROR ->
+                                                MaterialTheme.colorScheme.onErrorContainer
+                                            isEmbeddedTs && (embTs.needsLogin || embTs.isStarting) ->
+                                                MaterialTheme.colorScheme.onPrimaryContainer
+                                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                    )
+                                }
+                                Spacer(Modifier.width(4.dp))
+                                Icon(
+                                    if (expandTailscaleProvider) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+
+                            AnimatedVisibility(visible = expandTailscaleProvider) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
+                                ) {
+                                    TailscaleProviderControlPanel(
+                                        providerMode = state.prefs.tailscaleProviderMode,
+                                        embeddedStatus = state.embeddedTailscale,
+                                        externalAppInstalled = state.externalTailscaleAppInstalled,
+                                        controlUrl = state.prefs.embeddedTailscaleControlUrl,
+                                        hostname = state.prefs.embeddedTailscaleHostname,
+                                        onSelectProviderMode = onSelectTailscaleProviderMode,
+                                        onStartEmbedded = onStartEmbeddedTailscale,
+                                        onStopEmbedded = onStopEmbeddedTailscale,
+                                        onLogoutEmbedded = onLogoutEmbeddedTailscale,
+                                        onStartInteractiveLogin = onStartEmbeddedTailscaleLogin,
+                                        onSaveEmbeddedConfig = onSaveEmbeddedTailscaleConfig,
+                                        onOpenExternalTailscaleApp = onOpenExternalTailscaleApp,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // 1.3 Cloudflared Tunnel Compact Row (expandable)
                     val cfBadgeText = when (cf?.state) {
                         "connected" -> "已连接 (${cf.connections}路)"
                         "external" -> "外部隧道"
@@ -425,7 +583,7 @@ private fun SettingsMainContent(
                         else -> "未开启"
                     }
                     Surface(
-                        shape = expressiveGroupShape(1, connectionGroupCount),
+                        shape = expressiveGroupShape(2, connectionGroupCount),
                         color = AppSurfaces.cardContainer(),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
@@ -622,10 +780,10 @@ private fun SettingsMainContent(
                         }
                     }
 
-                    // 1.3 Tailnet Peers (only shown when available)
-                    if (ts != null && ts.peers.isNotEmpty()) {
+                    // 1.4 Tailnet Peers (from PC Bridge or Embedded Tailscale when available)
+                    if (displayPeers.isNotEmpty()) {
                         Surface(
-                            shape = expressiveGroupShape(2, connectionGroupCount),
+                            shape = expressiveGroupShape(3, connectionGroupCount),
                             color = AppSurfaces.cardContainer(),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
@@ -646,7 +804,7 @@ private fun SettingsMainContent(
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text("Tailnet 节点", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                                         Text(
-                                            text = "${ts.peers.count { it.online }} / ${ts.peers.size} 台设备在线",
+                                            text = "${displayPeers.count { it.online }} / ${displayPeers.size} 台设备在线",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
@@ -663,7 +821,8 @@ private fun SettingsMainContent(
                                         modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
                                         verticalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
-                                        ts.peers.forEach { peer ->
+                                        val isFromPc = !ts?.peers.isNullOrEmpty()
+                                        displayPeers.forEach { peer ->
                                             Surface(
                                                 shape = RoundedCornerShape(12.dp),
                                                 color = AppSurfaces.nestedContainer(),
@@ -685,8 +844,11 @@ private fun SettingsMainContent(
                                                             ),
                                                     )
                                                     Spacer(Modifier.width(10.dp))
+                                                    val selfSuffix = if (peer.isSelf) {
+                                                        if (isFromPc) " (当前 PC)" else " (本机内嵌)"
+                                                    } else ""
                                                     Text(
-                                                        text = peer.hostName + if (peer.isSelf) " (当前 PC)" else "",
+                                                        text = peer.hostName + selfSuffix,
                                                         style = MaterialTheme.typography.bodySmall,
                                                         fontWeight = if (peer.isSelf) FontWeight.SemiBold else FontWeight.Normal,
                                                         modifier = Modifier.weight(1f),

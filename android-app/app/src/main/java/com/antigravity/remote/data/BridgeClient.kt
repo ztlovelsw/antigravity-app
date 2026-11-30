@@ -35,6 +35,7 @@ import kotlinx.serialization.json.putJsonArray
 import okhttp3.CacheControl
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
 import okhttp3.MediaType
@@ -49,6 +50,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.BufferedSink
 import java.io.IOException
+import java.net.Proxy
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -63,7 +65,11 @@ data class ResolvedConnection(
     val activeChannel: TransportChannel,
 )
 
-class BridgeClient {
+class BridgeClient(
+    private val embeddedTailscaleProvider: EmbeddedTailscaleRouteProvider? = null,
+) {
+    private enum class ClientKind { DEFAULT, PROBE, UPLOAD, DOWNLOAD }
+
     companion object {
         private const val MAX_UPLOAD_BYTES = 20L * 1024L * 1024L
         private const val PONG_DEADLINE_MS = 10_000L
@@ -81,7 +87,7 @@ class BridgeClient {
 
     private val transportSecurityInterceptor = Interceptor { chain ->
         val url = chain.request().url
-        if (!url.isHttps && !isTailscaleOrLoopbackHost(url.host)) {
+        if (!url.isHttps && !isTailscaleOrLoopbackHost(url.host) && !shouldUseEmbedded(url)) {
             throw IOException("仅允许 HTTPS/WSS 或 Tailscale(100.64.0.0/10)/本机直连，已阻止明文连接: ${url.host}")
         }
         chain.proceed(chain.request())
@@ -116,6 +122,73 @@ class BridgeClient {
         .callTimeout(0, TimeUnit.SECONDS)
         .build()
 
+    private val embeddedHttpClient: OkHttpClient by lazy {
+        val provider = embeddedTailscaleProvider ?: return@lazy httpClient
+        OkHttpClient.Builder()
+            .addInterceptor(transportSecurityInterceptor)
+            .proxy(Proxy.NO_PROXY)
+            .socketFactory(EmbeddedTailscaleSocketFactory(provider))
+            .dns(EmbeddedTailscaleDns(provider))
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(35, TimeUnit.SECONDS)
+            .pingInterval(20, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val embeddedProbeHttpClient: OkHttpClient by lazy {
+        embeddedHttpClient.newBuilder()
+            .connectTimeout(3500, TimeUnit.MILLISECONDS)
+            .readTimeout(4500, TimeUnit.MILLISECONDS)
+            .callTimeout(5500, TimeUnit.MILLISECONDS)
+            .build()
+    }
+
+    private val embeddedUploadHttpClient: OkHttpClient by lazy {
+        embeddedHttpClient.newBuilder()
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(60, TimeUnit.SECONDS)
+            .callTimeout(120, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val embeddedDownloadHttpClient: OkHttpClient by lazy {
+        embeddedHttpClient.newBuilder()
+            .connectTimeout(14, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .callTimeout(0, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private fun shouldUseEmbedded(url: HttpUrl, profileOverride: HostProfile? = null): Boolean {
+        val tunnelUrl = (profileOverride ?: currentProfile)?.normalizedTunnelUrl
+        return shouldRouteViaEmbeddedTailscale(url, embeddedTailscaleProvider, tunnelUrl)
+    }
+
+    private fun clientFor(
+        url: HttpUrl,
+        kind: ClientKind = ClientKind.DEFAULT,
+        profileOverride: HostProfile? = null,
+    ): OkHttpClient {
+        val useEmbedded = shouldUseEmbedded(url, profileOverride)
+        return when (kind) {
+            ClientKind.DEFAULT -> if (useEmbedded) embeddedHttpClient else httpClient
+            ClientKind.PROBE -> if (useEmbedded) embeddedProbeHttpClient else probeHttpClient
+            ClientKind.UPLOAD -> if (useEmbedded) embeddedUploadHttpClient else uploadHttpClient
+            ClientKind.DOWNLOAD -> if (useEmbedded) embeddedDownloadHttpClient else downloadHttpClient
+        }
+    }
+
+    fun evictIdleConnections() {
+        runCatching { httpClient.connectionPool.evictAll() }
+        if (embeddedTailscaleProvider != null) {
+            runCatching { embeddedHttpClient.connectionPool.evictAll() }
+        }
+    }
+
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
     @Volatile
@@ -144,7 +217,12 @@ class BridgeClient {
                 .url(url)
                 .header("Authorization", "Bearer $token")
                 .build()
-            val socket = httpClient.newWebSocket(req, object : WebSocketListener() {
+            val routingUrl = url
+                .replaceFirst("wss://", "https://", ignoreCase = true)
+                .replaceFirst("ws://", "http://", ignoreCase = true)
+                .toHttpUrlOrNull()
+            val wsClient = if (routingUrl != null) clientFor(routingUrl, ClientKind.DEFAULT) else httpClient
+            val socket = wsClient.newWebSocket(req, object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     callbacks.onOpen()
                 }
@@ -218,7 +296,7 @@ class BridgeClient {
 
     private fun validateTransportUrl(baseUrl: String) {
         val httpUrl = baseUrl.toHttpUrlOrNull() ?: throw IOException("无效地址: $baseUrl")
-        if (!httpUrl.isHttps && !isTailscaleOrLoopbackHost(httpUrl.host)) {
+        if (!httpUrl.isHttps && !isTailscaleOrLoopbackHost(httpUrl.host) && !shouldUseEmbedded(httpUrl)) {
             throw IOException("仅允许 HTTPS/WSS 或 Tailscale/本机直连，已阻止明文连接: ${httpUrl.host}")
         }
     }
@@ -389,7 +467,7 @@ class BridgeClient {
             .url(url)
             .post(body)
             .build()
-        return executeCancellable(httpClient, req) { res ->
+        return executeCancellable(clientFor(url, ClientKind.DEFAULT), req) { res ->
             val raw = res.body?.string().orEmpty()
             if (!res.isSuccessful) {
                 val msg = runCatching {
@@ -410,7 +488,7 @@ class BridgeClient {
             .cacheControl(CacheControl.FORCE_NETWORK)
             .get()
             .build()
-        val client = if (useFastProbe) probeHttpClient else httpClient
+        val client = clientFor(url, if (useFastProbe) ClientKind.PROBE else ClientKind.DEFAULT)
         return executeCancellable(client, req) { res ->
             val raw = res.body?.string().orEmpty()
             if (res.code == 404) {
@@ -435,7 +513,7 @@ class BridgeClient {
             .cacheControl(CacheControl.FORCE_NETWORK)
             .get()
             .build()
-        val client = if (useFastProbe) probeHttpClient else httpClient
+        val client = clientFor(url, if (useFastProbe) ClientKind.PROBE else ClientKind.DEFAULT)
         return executeCancellable(client, req) { res ->
             val raw = res.body?.string().orEmpty()
             if (!res.isSuccessful) throw IOException(extractErrorMessage(res.code, raw))
@@ -541,13 +619,14 @@ class BridgeClient {
         val urlBuilder = "$base$path".toHttpUrlOrNull()?.newBuilder()
             ?: return Result.failure(IOException("Invalid URL: $base$path"))
         query.forEach { (k, v) -> if (v.isNotEmpty()) urlBuilder.addQueryParameter(k, v) }
+        val builtUrl = urlBuilder.build()
         val req = Request.Builder()
-            .url(urlBuilder.build())
+            .url(builtUrl)
             .header("Authorization", "Bearer ${profile.token}")
             .cacheControl(CacheControl.FORCE_NETWORK)
             .get()
             .build()
-        return executeCancellable(httpClient, req) { res ->
+        return executeCancellable(clientFor(builtUrl, ClientKind.DEFAULT, profileOverride), req) { res ->
             val raw = res.body?.string().orEmpty()
             if (!res.isSuccessful) throw IOException(extractErrorMessage(res.code, raw))
             json.decodeFromString<T>(raw)
@@ -571,7 +650,7 @@ class BridgeClient {
             .header("Authorization", "Bearer ${profile.token}")
             .method(method, bodyObj.toString().toRequestBody(jsonMediaType))
             .build()
-        return executeCancellable(httpClient, req) { res ->
+        return executeCancellable(clientFor(url, ClientKind.DEFAULT, profileOverride), req) { res ->
             val raw = res.body?.string().orEmpty()
             if (!res.isSuccessful) throw IOException(extractErrorMessage(res.code, raw))
             json.decodeFromString<T>(raw)
@@ -673,7 +752,7 @@ class BridgeClient {
             .header("Authorization", "Bearer ${profile.token}")
             .delete()
             .build()
-        return executeCancellable(httpClient, req) { res ->
+        return executeCancellable(clientFor(url, ClientKind.DEFAULT), req) { res ->
             val raw = res.body?.string().orEmpty()
             if (!res.isSuccessful) throw IOException(extractErrorMessage(res.code, raw))
             json.decodeFromString<McpResponse>(raw)
@@ -767,8 +846,9 @@ class BridgeClient {
         urlBuilder.addQueryParameter("path", relPath)
         if (asDownload) urlBuilder.addQueryParameter("download", "1")
 
+        val downloadUrl = urlBuilder.build()
         val reqBuilder = Request.Builder()
-            .url(urlBuilder.build())
+            .url(downloadUrl)
             .header("Authorization", "Bearer ${profile.token}")
             .cacheControl(CacheControl.FORCE_NETWORK)
             .get()
@@ -776,7 +856,7 @@ class BridgeClient {
             reqBuilder.header("Range", rangeHeader)
         }
 
-        val call = downloadHttpClient.newCall(reqBuilder.build())
+        val call = clientFor(downloadUrl, ClientKind.DOWNLOAD).newCall(reqBuilder.build())
         var transferCompleted = false
         coroutineScope {
             val cancelWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
@@ -919,15 +999,16 @@ class BridgeClient {
         }
 
         val encodedName = runCatching { URLEncoder.encode(fileName, "UTF-8") }.getOrDefault("attachment")
+        val uploadUrl = urlBuilder.build()
         val req = Request.Builder()
-            .url(urlBuilder.build())
+            .url(uploadUrl)
             .header("Authorization", "Bearer ${profile.token}")
             .header("X-File-Name", encodedName)
             .header("X-Mime-Type", mimeType.ifBlank { "application/octet-stream" })
             .post(body)
             .build()
 
-        return executeCancellable(uploadHttpClient, req) { res ->
+        return executeCancellable(clientFor(uploadUrl, ClientKind.UPLOAD), req) { res ->
             val raw = res.body?.string().orEmpty()
             if (!res.isSuccessful) throw IOException(extractErrorMessage(res.code, raw))
             json.decodeFromString<UploadAttachmentResponse>(raw)

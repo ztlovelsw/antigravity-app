@@ -38,7 +38,6 @@ import com.antigravity.remote.ui.components.GoogleSectionCard
 import com.antigravity.remote.ui.components.SectionHeader
 import com.antigravity.remote.ui.components.TonalSegmentedControl
 import com.antigravity.remote.ui.components.TonalTextField
-import com.antigravity.remote.ui.components.WorkspaceFilePreviewDialog
 import com.antigravity.remote.ui.components.expressiveGroupShape
 import com.antigravity.remote.ui.components.formatReadableFileSize
 import com.antigravity.remote.ui.components.resolveFileVisualMeta
@@ -57,16 +56,11 @@ fun WorkspaceScreen(
     onToggleShowIgnoredFiles: () -> Unit,
     onOpenFile: (FileEntry) -> Unit,
     onOpenFileByPath: (String) -> Unit,
-    onCloseFile: () -> Unit,
     onDownloadFile: (FileEntry) -> Unit,
     onCancelDownload: (String) -> Unit,
     onDismissDownloadBanner: () -> Unit,
-    onLoadFullTextPreview: () -> Unit,
-    onForceLoadLargePreview: () -> Unit,
-    onRetryPreview: () -> Unit,
     onOpenLocalFile: (Uri, String, String) -> Unit,
     onShareLocalFile: (Uri, String, String) -> Unit,
-    onMentionInChat: (String) -> Unit,
     onRefreshGit: () -> Unit,
     onRunCommand: (String) -> Unit,
     onClearTerminal: () -> Unit = {},
@@ -253,23 +247,6 @@ fun WorkspaceScreen(
                 }
             }
         }
-    }
-
-    state.filePreview?.let { preview ->
-        val dlKey = "${preview.workspace}|${preview.entry.relativePath}"
-        val activeDl = state.fileDownloads[dlKey]
-        WorkspaceFilePreviewDialog(
-            preview = preview,
-            activeDownload = activeDl,
-            onDismiss = onCloseFile,
-            onMentionInChat = onMentionInChat,
-            onDownloadToLocal = { onDownloadFile(preview.entry) },
-            onLoadFullText = onLoadFullTextPreview,
-            onForceLoadLargePreview = onForceLoadLargePreview,
-            onRetry = onRetryPreview,
-            onOpenLocalFile = onOpenLocalFile,
-            onShareLocalFile = onShareLocalFile,
-        )
     }
 }
 

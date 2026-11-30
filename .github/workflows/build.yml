@@ -53,7 +53,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          foreach ($script in @("start-bridge.ps1", "start-cloudflared.ps1")) {
+          foreach ($script in @("start-bridge.ps1", "start-cloudflared.ps1", "tailscale-core/build-aar.ps1")) {
             $tokens = $null
             $errors = $null
             [System.Management.Automation.Language.Parser]::ParseFile(
@@ -81,21 +81,35 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: tailscale-core/go.mod
+          cache-dependency-path: tailscale-core/go.sum
+
       - name: Accept Android SDK licenses and install SDK packages
         run: |
           set -euo pipefail
           SDKMANAGER="$(command -v sdkmanager || echo "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager")"
           yes | "${SDKMANAGER}" --licenses >/dev/null 2>&1 || true
-          "${SDKMANAGER}" "platform-tools" "platforms;android-37.0" "build-tools;36.0.0"
+          "${SDKMANAGER}" "platform-tools" "platforms;android-37.0" "build-tools;36.0.0" "ndk;27.2.12479018"
+
+      - name: Test & Build Embedded Tailscale Core AAR
+        run: |
+          set -euo pipefail
+          (cd tailscale-core && go test -v ./...)
+          export ANDROID_NDK_HOME="${ANDROID_HOME}/ndk/27.2.12479018"
+          chmod +x tailscale-core/build-aar.sh
+          ./tailscale-core/build-aar.sh
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6.4.1
 
-      - name: Lint and Build Debug & Release APKs
+      - name: Test, Lint and Build Debug & Release APKs
         working-directory: android-app
         run: |
           chmod +x ./gradlew
-          ./gradlew :app:lintDebug :app:assembleDebug :app:assembleRelease --no-daemon --stacktrace
+          ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleRelease --no-daemon --stacktrace
 
       - name: Package APKs, sign, verify, and checksum
         env:

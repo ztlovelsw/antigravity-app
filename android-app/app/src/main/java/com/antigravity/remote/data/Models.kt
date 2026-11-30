@@ -10,6 +10,52 @@ enum class TransportChannel {
     CLOUDFLARED,
 }
 
+@Serializable
+enum class TailscaleProviderMode {
+    EXTERNAL_APP,
+    EMBEDDED,
+}
+
+enum class EmbeddedTailscaleBackendState {
+    STOPPED,
+    STARTING,
+    NEEDS_LOGIN,
+    RUNNING,
+    ERROR,
+}
+
+data class EmbeddedTailscaleStatus(
+    val available: Boolean = true,
+    val backendState: EmbeddedTailscaleBackendState = EmbeddedTailscaleBackendState.STOPPED,
+    val rawBackendState: String = "Stopped",
+    val authUrl: String? = null,
+    val selfIp: String? = null,
+    val selfIps: List<String> = emptyList(),
+    val selfHostName: String = "",
+    val selfDnsName: String = "",
+    val tailnetName: String = "",
+    val loginName: String = "",
+    val proxyPort: Int = 0,
+    val peers: List<TailscalePeer> = emptyList(),
+    val lastError: String? = null,
+) {
+    val isRunning: Boolean
+        get() = backendState == EmbeddedTailscaleBackendState.RUNNING && proxyPort > 0
+    val needsLogin: Boolean
+        get() = backendState == EmbeddedTailscaleBackendState.NEEDS_LOGIN
+    val isStarting: Boolean
+        get() = backendState == EmbeddedTailscaleBackendState.STARTING
+
+    val displayStateLabel: String
+        get() = when (backendState) {
+            EmbeddedTailscaleBackendState.RUNNING -> if (!selfIp.isNullOrBlank()) "已连接 · $selfIp" else "已连接"
+            EmbeddedTailscaleBackendState.NEEDS_LOGIN -> "待授权登录"
+            EmbeddedTailscaleBackendState.STARTING -> "启动中…"
+            EmbeddedTailscaleBackendState.ERROR -> "异常"
+            EmbeddedTailscaleBackendState.STOPPED -> "未启动"
+        }
+}
+
 fun normalizeTunnelBaseUrl(raw: String?): String? {
     val trimmed = raw?.trim()?.trim('"', '\'')?.trimEnd('/').orEmpty()
     if (trimmed.isBlank()) return null
@@ -29,9 +75,14 @@ fun normalizeTunnelBaseUrl(raw: String?): String? {
     }
 }
 
-fun isTailscaleOrLoopbackHost(rawHost: String): Boolean {
+fun isLoopbackHost(rawHost: String): Boolean {
     val host = rawHost.trim().lowercase().removeSurrounding("[", "]")
-    if (host == "localhost" || host == "127.0.0.1" || host == "::1") return true
+    return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+fun isTailscaleIp(rawHost: String): Boolean {
+    val host = rawHost.trim().lowercase().removeSurrounding("[", "]")
+    if (host.startsWith("fd7a:115c:a1e0:")) return true
     val parts = host.split('.')
     if (parts.size == 4) {
         val nums = parts.map { it.toIntOrNull() ?: return false }
@@ -40,6 +91,15 @@ fun isTailscaleOrLoopbackHost(rawHost: String): Boolean {
         if (nums[0] == 100 && nums[1] in 64..127) return true
     }
     return false
+}
+
+fun isTailscaleMagicDnsHost(rawHost: String): Boolean {
+    val host = rawHost.trim().lowercase().removeSurrounding("[", "]").trimEnd('.')
+    return host.endsWith(".ts.net") && host.length > ".ts.net".length
+}
+
+fun isTailscaleOrLoopbackHost(rawHost: String): Boolean {
+    return isLoopbackHost(rawHost) || isTailscaleIp(rawHost) || isTailscaleMagicDnsHost(rawHost)
 }
 
 fun toWsUrl(baseUrl: String): String {
@@ -655,6 +715,8 @@ data class WorkspaceFilePreview(
     val totalBytes: Long = entry.size,
     val needsManualLoad: Boolean = false,
     val error: String? = null,
+    val targetStartLine: Int? = null,
+    val targetEndLine: Int? = null,
 ) {
     val displayName: String get() = info?.name?.ifBlank { entry.name } ?: entry.name
     val resolvedMimeType: String get() = info?.mimeType?.ifBlank { entry.mimeType } ?: entry.mimeType
@@ -677,7 +739,9 @@ data class WorkspaceFilePreview(
             downloadedBytes == other.downloadedBytes &&
             totalBytes == other.totalBytes &&
             needsManualLoad == other.needsManualLoad &&
-            error == other.error
+            error == other.error &&
+            targetStartLine == other.targetStartLine &&
+            targetEndLine == other.targetEndLine
     }
 
     override fun hashCode(): Int {
@@ -694,6 +758,8 @@ data class WorkspaceFilePreview(
         result = 31 * result + totalBytes.hashCode()
         result = 31 * result + needsManualLoad.hashCode()
         result = 31 * result + (error?.hashCode() ?: 0)
+        result = 31 * result + (targetStartLine ?: 0)
+        result = 31 * result + (targetEndLine ?: 0)
         return result
     }
 }

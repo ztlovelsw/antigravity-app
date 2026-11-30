@@ -30,17 +30,23 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -166,6 +172,7 @@ fun MarkdownContent(
     markdown: String,
     modifier: Modifier = Modifier,
     isStreaming: Boolean = false,
+    onFilePathClick: ((FilePathReference) -> Unit)? = null,
 ) {
     var renderedMarkdown by remember { mutableStateOf(markdown) }
     var lastStreamParseAtMs by remember { mutableLongStateOf(0L) }
@@ -189,6 +196,17 @@ fun MarkdownContent(
     }
     val codeBg = MaterialTheme.colorScheme.surfaceContainerHigh
     val codeFg = MaterialTheme.colorScheme.primary
+    val linkBg = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f)
+    val linkPressedBg = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.82f)
+    val latestOnFilePathClick by rememberUpdatedState(onFilePathClick)
+    val enableFileLinks = onFilePathClick != null
+    val dispatchFileClick: ((FilePathReference) -> Unit)? = remember(enableFileLinks) {
+        if (enableFileLinks) {
+            { ref -> latestOnFilePathClick?.invoke(ref) }
+        } else {
+            null
+        }
+    }
 
     SelectionContainer {
         Column(
@@ -203,8 +221,8 @@ fun MarkdownContent(
                             2 -> MaterialTheme.typography.titleMedium
                             else -> MaterialTheme.typography.titleSmall
                         }
-                        val styled = remember(block.text, codeBg, codeFg) {
-                            parseInlineStyles(block.text, codeBg, codeFg)
+                        val styled = remember(block.text, codeBg, codeFg, linkBg, linkPressedBg, dispatchFileClick) {
+                            parseInlineStyles(block.text, codeBg, codeFg, linkBg, linkPressedBg, dispatchFileClick)
                         }
                         Text(
                             text = styled,
@@ -215,8 +233,8 @@ fun MarkdownContent(
                         )
                     }
                     is MdBlock.Paragraph -> {
-                        val styled = remember(block.text, codeBg, codeFg) {
-                            parseInlineStyles(block.text, codeBg, codeFg)
+                        val styled = remember(block.text, codeBg, codeFg, linkBg, linkPressedBg, dispatchFileClick) {
+                            parseInlineStyles(block.text, codeBg, codeFg, linkBg, linkPressedBg, dispatchFileClick)
                         }
                         Text(
                             text = styled,
@@ -225,8 +243,8 @@ fun MarkdownContent(
                         )
                     }
                     is MdBlock.Bullet -> {
-                        val styled = remember(block.text, codeBg, codeFg) {
-                            parseInlineStyles(block.text, codeBg, codeFg)
+                        val styled = remember(block.text, codeBg, codeFg, linkBg, linkPressedBg, dispatchFileClick) {
+                            parseInlineStyles(block.text, codeBg, codeFg, linkBg, linkPressedBg, dispatchFileClick)
                         }
                         Row(modifier = Modifier.fillMaxWidth().padding(start = 4.dp)) {
                             Text(
@@ -245,8 +263,8 @@ fun MarkdownContent(
                         }
                     }
                     is MdBlock.Quote -> {
-                        val styled = remember(block.text, codeBg, codeFg) {
-                            parseInlineStyles(block.text, codeBg, codeFg)
+                        val styled = remember(block.text, codeBg, codeFg, linkBg, linkPressedBg, dispatchFileClick) {
+                            parseInlineStyles(block.text, codeBg, codeFg, linkBg, linkPressedBg, dispatchFileClick)
                         }
                         Row(
                             modifier = Modifier
@@ -347,58 +365,98 @@ private fun CodeBlockCard(language: String, code: String) {
 
 private fun parseInlineStyles(
     text: String,
-    codeBg: androidx.compose.ui.graphics.Color,
-    codeFg: androidx.compose.ui.graphics.Color,
+    codeBg: Color,
+    codeFg: Color,
+    linkBg: Color,
+    linkPressedBg: Color,
+    onFilePathClick: ((FilePathReference) -> Unit)?,
 ): AnnotatedString = buildAnnotatedString {
-    var i = 0
-    while (i < text.length) {
-        when {
-            text.startsWith("**", i) -> {
-                val end = text.indexOf("**", i + 2)
-                if (end > i + 2) {
-                    withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) {
-                        append(text.substring(i + 2, end))
-                    }
-                    i = end + 2
-                } else {
-                    append("**")
-                    i += 2
+    val tokens = tokenizeInlineMarkdown(text, enableFileLinks = onFilePathClick != null)
+    appendInlineTokens(
+        tokens = tokens,
+        codeBg = codeBg,
+        codeFg = codeFg,
+        linkBg = linkBg,
+        linkPressedBg = linkPressedBg,
+        onFilePathClick = onFilePathClick,
+    )
+}
+
+private fun AnnotatedString.Builder.appendInlineTokens(
+    tokens: List<InlineMdToken>,
+    codeBg: Color,
+    codeFg: Color,
+    linkBg: Color,
+    linkPressedBg: Color,
+    onFilePathClick: ((FilePathReference) -> Unit)?,
+) {
+    tokens.forEach { token ->
+        when (token) {
+            is InlineMdToken.Text -> append(token.text)
+            is InlineMdToken.Bold -> {
+                withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) {
+                    appendInlineTokens(token.children, codeBg, codeFg, linkBg, linkPressedBg, onFilePathClick)
                 }
             }
-            text[i] == '`' -> {
-                val end = text.indexOf('`', i + 1)
-                if (end > i + 1) {
-                    withStyle(
-                        SpanStyle(
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 13.5.sp,
-                            background = codeBg,
-                            color = codeFg,
-                        )
+            is InlineMdToken.Italic -> {
+                withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+                    appendInlineTokens(token.children, codeBg, codeFg, linkBg, linkPressedBg, onFilePathClick)
+                }
+            }
+            is InlineMdToken.InlineCode -> {
+                withStyle(
+                    SpanStyle(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 13.5.sp,
+                        background = codeBg,
+                        color = codeFg,
+                    ),
+                ) {
+                    append(" ${token.code} ")
+                }
+            }
+            is InlineMdToken.WebLink -> {
+                val baseStyle = SpanStyle(
+                    color = codeFg,
+                    fontWeight = FontWeight.Medium,
+                    textDecoration = TextDecoration.Underline,
+                    fontFamily = if (token.monospace) FontFamily.Monospace else null,
+                    fontSize = if (token.monospace) 13.5.sp else androidx.compose.ui.unit.TextUnit.Unspecified,
+                    background = if (token.monospace) linkBg else Color.Unspecified,
+                )
+                val pressedStyle = baseStyle.copy(background = linkPressedBg)
+                withLink(
+                    LinkAnnotation.Url(
+                        url = token.url,
+                        styles = TextLinkStyles(style = baseStyle, pressedStyle = pressedStyle),
+                    ),
+                ) {
+                    append(if (token.monospace) " ${token.label} " else token.label)
+                }
+            }
+            is InlineMdToken.FileLink -> {
+                if (onFilePathClick != null) {
+                    val baseStyle = SpanStyle(
+                        color = codeFg,
+                        fontWeight = FontWeight.Medium,
+                        textDecoration = TextDecoration.Underline,
+                        fontFamily = if (token.monospace) FontFamily.Monospace else null,
+                        fontSize = if (token.monospace) 13.5.sp else androidx.compose.ui.unit.TextUnit.Unspecified,
+                        background = if (token.monospace) linkBg else Color.Unspecified,
+                    )
+                    val pressedStyle = baseStyle.copy(background = linkPressedBg)
+                    withLink(
+                        LinkAnnotation.Clickable(
+                            tag = "file_path",
+                            styles = TextLinkStyles(style = baseStyle, pressedStyle = pressedStyle),
+                            linkInteractionListener = { onFilePathClick(token.reference) },
+                        ),
                     ) {
-                        append(" ${text.substring(i + 1, end)} ")
+                        append(if (token.monospace) " ${token.label} " else token.label)
                     }
-                    i = end + 1
                 } else {
-                    append('`')
-                    i++
+                    append(token.label)
                 }
-            }
-            text[i] == '*' && i + 1 < text.length && text[i + 1] != ' ' -> {
-                val end = text.indexOf('*', i + 1)
-                if (end > i + 1) {
-                    withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
-                        append(text.substring(i + 1, end))
-                    }
-                    i = end + 1
-                } else {
-                    append('*')
-                    i++
-                }
-            }
-            else -> {
-                append(text[i])
-                i++
             }
         }
     }

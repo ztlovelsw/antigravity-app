@@ -92,6 +92,7 @@ fun ChatScreen(
     onReconnect: () -> Unit,
     onOpenArtifact: (ArtifactItem) -> Unit,
     onCloseArtifact: () -> Unit,
+    onOpenFilePath: (FilePathReference) -> Unit = {},
     onRefreshContext: (Boolean) -> Unit,
     onRefreshQuota: (Boolean) -> Unit,
     listState: LazyListState = rememberLazyListState(),
@@ -467,6 +468,7 @@ fun ChatScreen(
                                             msg = entry.msg,
                                             showHeader = !isContinuation,
                                             showTokens = isFinalInTurn,
+                                            onOpenFilePath = onOpenFilePath,
                                         )
                                     }
                                 }
@@ -1454,7 +1456,7 @@ fun ChatScreen(
             ) {
                 Text(art.path, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(12.dp))
-                MarkdownContent(markdown = art.content)
+                MarkdownContent(markdown = art.content, onFilePathClick = onOpenFilePath)
             }
         }
     }
@@ -1823,6 +1825,7 @@ private fun AssistantMessageBlock(
     msg: ChatMessageItem,
     showHeader: Boolean = true,
     showTokens: Boolean = true,
+    onOpenFilePath: (FilePathReference) -> Unit = {},
 ) {
     var expandThought by remember { mutableStateOf(false) }
 
@@ -1901,7 +1904,11 @@ private fun AssistantMessageBlock(
         }
 
         if (msg.content.isNotBlank()) {
-            MarkdownContent(markdown = msg.content, isStreaming = msg.isStreaming)
+            MarkdownContent(
+                markdown = msg.content,
+                isStreaming = msg.isStreaming,
+                onFilePathClick = onOpenFilePath,
+            )
         } else if (msg.isStreaming) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,

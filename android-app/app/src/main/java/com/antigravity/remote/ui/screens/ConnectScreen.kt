@@ -22,12 +22,14 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.antigravity.remote.data.HostProfile
+import com.antigravity.remote.data.TailscaleProviderMode
 import com.antigravity.remote.data.TransportChannel
 import com.antigravity.remote.ui.MainUiState
 import com.antigravity.remote.ui.components.AntigravitySparkle
 import com.antigravity.remote.ui.components.GoogleSectionCard
 import com.antigravity.remote.ui.components.QrScannerDialog
 import com.antigravity.remote.ui.components.SectionHeader
+import com.antigravity.remote.ui.components.TailscaleProviderControlPanel
 import com.antigravity.remote.ui.components.TonalSegmentedControl
 import com.antigravity.remote.ui.components.TonalTextField
 import com.antigravity.remote.ui.components.expressiveGroupShape
@@ -45,6 +47,13 @@ fun ConnectScreen(
     onPairToken: (String, String, String, String, Boolean) -> Unit,
     onConnectSaved: (HostProfile) -> Unit,
     onRemoveSaved: (String) -> Unit,
+    onSelectTailscaleProviderMode: (TailscaleProviderMode) -> Unit,
+    onStartEmbeddedTailscale: (String?) -> Unit,
+    onStopEmbeddedTailscale: () -> Unit,
+    onLogoutEmbeddedTailscale: () -> Unit,
+    onStartEmbeddedTailscaleLogin: () -> Unit,
+    onSaveEmbeddedTailscaleConfig: (String, String, String) -> Unit,
+    onOpenExternalTailscaleApp: () -> Unit,
     onClose: (() -> Unit)?,
 ) {
     val active = state.prefs.activeHost
@@ -181,6 +190,32 @@ fun ConnectScreen(
                     }
                 }
             }
+
+            // Tailscale Provider Mode Card (External App vs Embedded tsnet)
+            GoogleSectionCard(title = "Tailscale 运行方式") {
+                Box(modifier = Modifier.padding(16.dp)) {
+                    TailscaleProviderControlPanel(
+                        providerMode = state.prefs.tailscaleProviderMode,
+                        embeddedStatus = state.embeddedTailscale,
+                        externalAppInstalled = state.externalTailscaleAppInstalled,
+                        controlUrl = state.prefs.embeddedTailscaleControlUrl,
+                        hostname = state.prefs.embeddedTailscaleHostname,
+                        onSelectProviderMode = onSelectTailscaleProviderMode,
+                        onStartEmbedded = onStartEmbeddedTailscale,
+                        onStopEmbedded = onStopEmbeddedTailscale,
+                        onLogoutEmbedded = onLogoutEmbeddedTailscale,
+                        onStartInteractiveLogin = onStartEmbeddedTailscaleLogin,
+                        onSaveEmbeddedConfig = onSaveEmbeddedTailscaleConfig,
+                        onOpenExternalTailscaleApp = onOpenExternalTailscaleApp,
+                        onSelectPeerIp = { peerIp ->
+                            channelTab = 0
+                            hostInput = peerIp
+                        },
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
 
             // Manual / Pairing Code Card
             GoogleSectionCard(title = "手动配对") {

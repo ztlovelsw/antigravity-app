@@ -89,6 +89,7 @@ fun WorkspaceFilePreviewDialog(
     onRetry: () -> Unit,
     onOpenLocalFile: (Uri, String, String) -> Unit,
     onShareLocalFile: (Uri, String, String) -> Unit,
+    onFilePathClick: ((FilePathReference) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -168,8 +169,14 @@ fun WorkspaceFilePreviewDialog(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            val lineBadge = when {
+                                preview.targetStartLine == null -> ""
+                                preview.targetEndLine != null && preview.targetEndLine > preview.targetStartLine ->
+                                    " · L${preview.targetStartLine}-L${preview.targetEndLine}"
+                                else -> " · L${preview.targetStartLine}"
+                            }
                             Text(
-                                text = "${visual.label} · ${formatReadableFileSize(preview.resolvedSize)}" +
+                                text = "${visual.label} · ${formatReadableFileSize(preview.resolvedSize)}$lineBadge" +
                                     if (preview.truncated) " · 部分预览" else "",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -404,6 +411,7 @@ fun WorkspaceFilePreviewDialog(
                                 onLoadFullText = onLoadFullText,
                                 onDownloadToLocal = onDownloadToLocal,
                                 onOpenExternal = openInExternalApp,
+                                onFilePathClick = onFilePathClick,
                             )
                         }
                     }
@@ -514,6 +522,7 @@ private fun PreviewContentRouter(
     onLoadFullText: () -> Unit,
     onDownloadToLocal: () -> Unit,
     onOpenExternal: () -> Unit,
+    onFilePathClick: ((FilePathReference) -> Unit)? = null,
 ) {
     val category = visual.resolvedCategory
     val localFile = preview.localFilePath?.let { File(it) }?.takeIf { it.exists() }
@@ -588,6 +597,9 @@ private fun PreviewContentRouter(
                 text = text.orEmpty(),
                 truncated = preview.truncated,
                 onLoadFullText = onLoadFullText,
+                targetStartLine = preview.targetStartLine,
+                targetEndLine = preview.targetEndLine,
+                onFilePathClick = onFilePathClick,
             )
         }
         "html" -> {
@@ -618,6 +630,8 @@ private fun PreviewContentRouter(
                 extension = visual.extension,
                 truncated = preview.truncated,
                 onLoadFullText = onLoadFullText,
+                targetStartLine = preview.targetStartLine,
+                targetEndLine = preview.targetEndLine,
             )
         }
         "code", "text" -> {
@@ -627,6 +641,8 @@ private fun PreviewContentRouter(
                     extension = visual.extension,
                     truncated = preview.truncated,
                     onLoadFullText = onLoadFullText,
+                    targetStartLine = preview.targetStartLine,
+                    targetEndLine = preview.targetEndLine,
                 )
             } else {
                 BinaryFallbackCard(preview, visual, onDownloadToLocal, onOpenExternal)
@@ -646,6 +662,8 @@ private fun CodeTextViewer(
     extension: String,
     truncated: Boolean = false,
     onLoadFullText: (() -> Unit)? = null,
+    targetStartLine: Int? = null,
+    targetEndLine: Int? = null,
 ) {
     val dark = AppSurfaces.isDark()
     var showLineNumbers by remember { mutableStateOf(true) }
@@ -667,8 +685,16 @@ private fun CodeTextViewer(
     val scope = rememberCoroutineScope()
     val hScroll = rememberScrollState()
     val baseTextColor = MaterialTheme.colorScheme.onSurface
+    val targetLineHighlightBg = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.36f)
     val lineNumWidth = remember(lines.size) {
         (lines.size.toString().length.coerceAtLeast(2) * 9 + 12).dp
+    }
+
+    LaunchedEffect(lines.size, targetStartLine) {
+        if (targetStartLine != null && lines.isNotEmpty()) {
+            val scrollIdx = (targetStartLine - 3).coerceIn(0, lines.lastIndex)
+            listState.scrollToItem(scrollIdx)
+        }
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -798,23 +824,33 @@ private fun CodeTextViewer(
                         .then(if (!softWrap) Modifier.horizontalScroll(hScroll) else Modifier),
                 ) {
                     itemsIndexed(lines) { index, line ->
+                        val lineNum = index + 1
+                        val effectiveEnd = targetEndLine?.takeIf { targetStartLine != null && it >= targetStartLine }
+                            ?: targetStartLine
+                        val isTargetLine = targetStartLine != null && effectiveEnd != null && lineNum in targetStartLine..effectiveEnd
                         val styled = remember(line, extension, dark, searchQuery, baseTextColor) {
                             highlightCodeLine(line, extension, dark, searchQuery, baseTextColor)
                         }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .then(if (isTargetLine) Modifier.background(targetLineHighlightBg) else Modifier)
                                 .padding(horizontal = 10.dp, vertical = 1.dp),
                             verticalAlignment = Alignment.Top,
                         ) {
                             if (showLineNumbers) {
                                 Text(
-                                    text = "${index + 1}",
+                                    text = "$lineNum",
                                     style = CodeTextStyle.copy(
                                         fontSize = (fontSizeSp - 1.5f).sp,
                                         lineHeight = (fontSizeSp * 1.52f).sp,
+                                        fontWeight = if (isTargetLine) FontWeight.Bold else FontWeight.Normal,
                                     ),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+                                    color = if (isTargetLine) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+                                    },
                                     textAlign = TextAlign.End,
                                     modifier = Modifier
                                         .width(lineNumWidth)
@@ -870,8 +906,11 @@ private fun MarkdownFileViewer(
     text: String,
     truncated: Boolean,
     onLoadFullText: () -> Unit,
+    targetStartLine: Int? = null,
+    targetEndLine: Int? = null,
+    onFilePathClick: ((FilePathReference) -> Unit)? = null,
 ) {
-    var tab by remember { mutableIntStateOf(0) } // 0=Rendered, 1=Source
+    var tab by remember(targetStartLine) { mutableIntStateOf(if (targetStartLine != null) 1 else 0) } // 0=Rendered, 1=Source
     Column(modifier = Modifier.fillMaxSize()) {
         TonalSegmentedControl(
             options = listOf("渲染预览", "源码"),
@@ -898,11 +937,18 @@ private fun MarkdownFileViewer(
                         .verticalScroll(rememberScrollState())
                         .padding(16.dp),
                 ) {
-                    MarkdownContent(markdown = text)
+                    MarkdownContent(markdown = text, onFilePathClick = onFilePathClick)
                 }
             }
         } else {
-            CodeTextViewer(text = text, extension = "md", truncated = truncated, onLoadFullText = onLoadFullText)
+            CodeTextViewer(
+                text = text,
+                extension = "md",
+                truncated = truncated,
+                onLoadFullText = onLoadFullText,
+                targetStartLine = targetStartLine,
+                targetEndLine = targetEndLine,
+            )
         }
     }
 }
@@ -915,8 +961,10 @@ private fun JsonFileViewer(
     extension: String,
     truncated: Boolean,
     onLoadFullText: () -> Unit,
+    targetStartLine: Int? = null,
+    targetEndLine: Int? = null,
 ) {
-    var tab by remember { mutableIntStateOf(0) }
+    var tab by remember(targetStartLine) { mutableIntStateOf(if (targetStartLine != null) 1 else 0) }
     val formatted by produceState(initialValue = text, text, extension) {
         value = withContext(Dispatchers.Default) { formatJsonForPreview(text, extension) }
     }
@@ -933,6 +981,8 @@ private fun JsonFileViewer(
             extension = "json",
             truncated = truncated,
             onLoadFullText = onLoadFullText,
+            targetStartLine = if (tab == 1) targetStartLine else null,
+            targetEndLine = if (tab == 1) targetEndLine else null,
         )
     }
 }

@@ -48,6 +48,9 @@ android {
 }
 
 dependencies {
+    // Embedded Tailscale (tsnet) native Android library built from ../../tailscale-core
+    implementation(files("libs/tailscale-core.aar"))
+
     val composeBom = platform("androidx.compose:compose-bom:2025.05.00")
     implementation(composeBom)
 

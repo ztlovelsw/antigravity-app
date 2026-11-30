@@ -9,12 +9,15 @@ import com.antigravity.remote.data.*
 import com.antigravity.remote.service.ActiveSessionIslandService
 import com.antigravity.remote.service.SystemIslandDiagnostics
 import com.antigravity.remote.ui.components.ActiveIslandSession
+import com.antigravity.remote.ui.components.FilePathReference
 import com.antigravity.remote.ui.components.IslandNotice
 import com.antigravity.remote.ui.components.IslandNoticeTone
 import com.antigravity.remote.ui.components.collectActiveIslandSessions
 import com.antigravity.remote.ui.components.formatReadableFileSize
 import com.antigravity.remote.ui.components.inferFileCategory
+import com.antigravity.remote.ui.components.pickBestWorkspaceSearchMatch
 import com.antigravity.remote.ui.components.resolveModelVariantForEffort
+import com.antigravity.remote.ui.components.resolveWorkspaceFileTarget
 import com.antigravity.remote.ui.components.selectPrimaryQuotaBucket
 import com.antigravity.remote.ui.components.shortWorkspaceName
 import com.antigravity.remote.ui.theme.ThemeMode
@@ -50,6 +53,8 @@ data class MainUiState(
     val wsState: WsConnectionState = WsConnectionState.DISCONNECTED,
     val activeChannel: TransportChannel? = null,
     val isUpdatingTunnel: Boolean = false,
+    val embeddedTailscale: EmbeddedTailscaleStatus = EmbeddedTailscaleStatus(),
+    val externalTailscaleAppInstalled: Boolean = false,
     val latencyMs: Long? = null,
     val isConnecting: Boolean = false,
     val isSyncingForeground: Boolean = false,
@@ -150,12 +155,15 @@ data class MainUiState(
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val hostStore = HostStore(application)
-    private val client = BridgeClient()
+    private val embeddedTailscale = EmbeddedTailscaleManager(application)
+    private val client = BridgeClient(embeddedTailscale)
 
     private val _uiState = MutableStateFlow(MainUiState())
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
     private var hasAutoConnected = false
+    private var hasInitializedEmbeddedTailscale = false
+    private var previousEmbeddedState: EmbeddedTailscaleBackendState = EmbeddedTailscaleBackendState.STOPPED
     private var isAppInForeground = true
     private var lastBackgroundAtMs = 0L
     private var lastFullSyncAtMs = 0L
@@ -231,13 +239,68 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         viewModelScope.launch {
+            embeddedTailscale.externalAppInstalled.collect { installed ->
+                _uiState.update { it.copy(externalTailscaleAppInstalled = installed) }
+            }
+        }
+
+        viewModelScope.launch {
+            embeddedTailscale.status.collect { tsStatus ->
+                val wasRunning = previousEmbeddedState == EmbeddedTailscaleBackendState.RUNNING
+                previousEmbeddedState = tsStatus.backendState
+                _uiState.update { it.copy(embeddedTailscale = tsStatus) }
+
+                // When embedded Tailscale finishes authenticating / comes online, auto-retry active host if needed
+                if (!wasRunning && tsStatus.isRunning &&
+                    _uiState.value.prefs.tailscaleProviderMode == TailscaleProviderMode.EMBEDDED
+                ) {
+                    val active = _uiState.value.prefs.activeHost
+                    if (active != null &&
+                        active.preferredChannel != TransportChannel.CLOUDFLARED &&
+                        (_uiState.value.wsState != WsConnectionState.CONNECTED || _uiState.value.showConnectScreen)
+                    ) {
+                        connectToHost(active)
+                    }
+                }
+            }
+        }
+
+        viewModelScope.launch {
             hostStore.migratePlaintextTokensIfNeeded()
             hostStore.prefsFlow.collect { prefs ->
+                embeddedTailscale.setProviderMode(prefs.tailscaleProviderMode)
                 _uiState.update { it.copy(prefs = prefs) }
+
+                if (!hasInitializedEmbeddedTailscale) {
+                    hasInitializedEmbeddedTailscale = true
+                    if (prefs.tailscaleProviderMode == TailscaleProviderMode.EMBEDDED) {
+                        viewModelScope.launch {
+                            embeddedTailscale.start(
+                                hostname = prefs.embeddedTailscaleHostname,
+                                controlUrl = prefs.embeddedTailscaleControlUrl,
+                            )
+                        }
+                    }
+                }
+
                 val active = prefs.activeHost
                 if (!hasAutoConnected && active != null) {
                     hasAutoConnected = true
-                    connectToHost(active)
+                    if (prefs.tailscaleProviderMode == TailscaleProviderMode.EMBEDDED &&
+                        active.preferredChannel != TransportChannel.CLOUDFLARED
+                    ) {
+                        viewModelScope.launch {
+                            // Give embedded tsnet a brief head-start on cold boot before probing PC Bridge
+                            withTimeoutOrNull(6_000L) {
+                                embeddedTailscale.status.first { st ->
+                                    st.isRunning || st.needsLogin || st.backendState == EmbeddedTailscaleBackendState.ERROR
+                                }
+                            }
+                            connectToHost(active)
+                        }
+                    } else {
+                        connectToHost(active)
+                    }
                 }
             }
         }
@@ -529,8 +592,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val wasInBackground = !isAppInForeground
         isAppInForeground = true
         refreshIslandDiagnostics()
+        refreshTailscaleDiagnostics()
 
         val st = _uiState.value
+        if (st.prefs.tailscaleProviderMode == TailscaleProviderMode.EMBEDDED) {
+            embeddedTailscale.notifyNetworkChanged()
+            embeddedTailscale.refreshStatusFromEngine()
+        }
         val activeHost = st.prefs.activeHost ?: return
         if (st.showConnectScreen) return
 
@@ -3254,6 +3322,82 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun findMatchingConversationArtifact(rawPath: String): ArtifactItem? {
+        val norm = rawPath.trim().replace('\\', '/').trimStart('/').removePrefix("./")
+        if (norm.isBlank()) return null
+        val fileName = norm.substringAfterLast('/')
+        val artifacts = _uiState.value.artifacts
+        if (artifacts.isEmpty()) return null
+        return artifacts.firstOrNull { art ->
+            val artRel = art.relativePath.replace('\\', '/').trimStart('/')
+            artRel.equals(norm, ignoreCase = true) ||
+                norm.endsWith("/$artRel", ignoreCase = true) ||
+                artRel.endsWith("/$norm", ignoreCase = true)
+        } ?: artifacts.firstOrNull { art ->
+            art.name.equals(fileName, ignoreCase = true)
+        }
+    }
+
+    fun openFilePathReference(reference: FilePathReference) {
+        val state = _uiState.value
+        val resolved = resolveWorkspaceFileTarget(
+            reference = reference,
+            selectedWorkspace = state.selectedWorkspace,
+            trustedWorkspaces = state.status?.workspaces ?: emptyList(),
+        ) ?: return
+
+        if (resolved.isOutsideTrustedWorkspaces) {
+            findMatchingConversationArtifact(resolved.originalPath)?.let { art ->
+                openArtifact(art)
+                return
+            }
+            filePreviewJob?.cancel()
+            _uiState.update {
+                it.copy(
+                    filePreview = WorkspaceFilePreview(
+                        workspace = resolved.workspace,
+                        entry = FileEntry(
+                            name = resolved.fileName,
+                            relativePath = resolved.originalPath,
+                            isDirectory = false,
+                        ),
+                        isLoading = false,
+                        error = "该文件路径位于受信任工作区之外，暂不支持直接预览：\n${resolved.originalPath}",
+                        targetStartLine = resolved.startLine,
+                        targetEndLine = resolved.endLine,
+                    ),
+                )
+            }
+            return
+        }
+
+        if (resolved.workspace.isBlank()) {
+            findMatchingConversationArtifact(resolved.relativePath)?.let { art ->
+                openArtifact(art)
+                return
+            }
+            showIslandNotice(
+                title = "尚未选择工作区",
+                subtitle = "请先选择工作区后再预览文件",
+                chipText = "提示",
+                tone = IslandNoticeTone.WARNING,
+            )
+            return
+        }
+
+        openWorkspaceFile(
+            entry = FileEntry(
+                name = resolved.fileName,
+                relativePath = resolved.relativePath,
+                isDirectory = false,
+            ),
+            workspaceOverride = resolved.workspace,
+            targetStartLine = resolved.startLine,
+            targetEndLine = resolved.endLine,
+            allowSearchFallback = true,
+        )
+    }
+
     fun openWorkspaceFileByPath(relativePath: String) {
         val clean = relativePath.trim().replace('\\', '/')
         if (clean.isBlank()) return
@@ -3267,14 +3411,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    fun openWorkspaceFile(entry: FileEntry, forceLoadLarge: Boolean = false) {
+    fun openWorkspaceFile(
+        entry: FileEntry,
+        forceLoadLarge: Boolean = false,
+        workspaceOverride: String? = null,
+        targetStartLine: Int? = null,
+        targetEndLine: Int? = null,
+        allowSearchFallback: Boolean = false,
+    ) {
         if (entry.isDirectory) {
             fileSearchJob?.cancel()
             _uiState.update { it.copy(fileSearchQuery = "") }
             refreshWorkspaceFiles(entry.relativePath, queryOverride = "")
             return
         }
-        val ws = _uiState.value.selectedWorkspace
+        val ws = workspaceOverride?.takeIf { it.isNotBlank() } ?: _uiState.value.selectedWorkspace
         if (ws.isBlank()) return
 
         filePreviewJob?.cancel()
@@ -3285,15 +3436,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     entry = entry,
                     isLoading = true,
                     totalBytes = entry.size,
+                    targetStartLine = targetStartLine,
+                    targetEndLine = targetEndLine,
                 ),
             )
         }
 
         filePreviewJob = viewModelScope.launch {
-            val infoRes = client.fetchWorkspaceFileInfo(ws, entry.relativePath)
+            var activeEntry = entry
+            var infoRes = client.fetchWorkspaceFileInfo(ws, activeEntry.relativePath)
+
+            // When opened from a chat message link (e.g. `ChatScreen.kt` or `src/workspace.ts`),
+            // fall back to workspace search if direct path lookup didn't hit.
+            if (infoRes.isFailure && allowSearchFallback) {
+                val searchQuery = activeEntry.name.ifBlank { activeEntry.relativePath.substringAfterLast('/') }
+                val matched = client.fetchWorkspaceFiles(ws, relPath = "", query = searchQuery, showAll = false)
+                    .getOrNull()
+                    ?.let { res -> pickBestWorkspaceSearchMatch(res.entries, activeEntry.relativePath) }
+                if (matched != null && matched.relativePath != activeEntry.relativePath) {
+                    activeEntry = matched
+                    _uiState.update { cur ->
+                        cur.copy(
+                            filePreview = cur.filePreview?.copy(
+                                entry = matched,
+                                totalBytes = matched.size,
+                            ),
+                        )
+                    }
+                    infoRes = client.fetchWorkspaceFileInfo(ws, activeEntry.relativePath)
+                }
+            }
+
+            if (infoRes.isFailure && allowSearchFallback) {
+                findMatchingConversationArtifact(activeEntry.relativePath)?.let { art ->
+                    _uiState.update { it.copy(filePreview = null) }
+                    openArtifact(art)
+                    return@launch
+                }
+            }
+
             val info = infoRes.getOrElse {
                 // Fallback for older PC bridge that only implements /api/workspace/file
-                val fallback = client.fetchWorkspaceFileContent(ws, entry.relativePath)
+                val fallback = client.fetchWorkspaceFileContent(ws, activeEntry.relativePath)
                 fallback.fold(
                     onSuccess = { res ->
                         _uiState.update { cur ->
@@ -3334,7 +3518,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             val isTextLike = !info.isBinary && category in setOf("code", "text", "markdown", "json", "csv", "html", "svg")
             if (isTextLike) {
-                client.fetchWorkspaceFileContent(ws, entry.relativePath).fold(
+                client.fetchWorkspaceFileContent(ws, activeEntry.relativePath).fold(
                     onSuccess = { res ->
                         _uiState.update { cur ->
                             cur.copy(
@@ -3369,7 +3553,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val cacheFile = LocalFileStorage.getPreviewCacheFile(
                     context = getApplication(),
                     workspace = ws,
-                    relativePath = entry.relativePath,
+                    relativePath = activeEntry.relativePath,
                     modifiedAt = info.modifiedAt,
                     size = info.size,
                 )
@@ -3410,7 +3594,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         FileOutputStream(tempFile).use { fos ->
                             client.downloadWorkspaceFileToStream(
                                 workspace = ws,
-                                relPath = entry.relativePath,
+                                relPath = activeEntry.relativePath,
                                 outputStream = fos,
                                 asDownload = false,
                                 onProgress = { downloaded, total ->
@@ -3475,7 +3659,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val sampleRes = if (info.size > 0L) {
                     client.downloadWorkspaceFileToStream(
                         workspace = ws,
-                        relPath = entry.relativePath,
+                        relPath = activeEntry.relativePath,
                         outputStream = sampleOut,
                         asDownload = false,
                         rangeHeader = range,
@@ -3549,12 +3733,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun forceLoadLargePreview() {
         val current = _uiState.value.filePreview ?: return
-        openWorkspaceFile(current.entry, forceLoadLarge = true)
+        openWorkspaceFile(
+            entry = current.entry,
+            forceLoadLarge = true,
+            workspaceOverride = current.workspace,
+            targetStartLine = current.targetStartLine,
+            targetEndLine = current.targetEndLine,
+        )
     }
 
     fun retryWorkspaceFilePreview() {
         val current = _uiState.value.filePreview ?: return
-        openWorkspaceFile(current.entry, forceLoadLarge = true)
+        openWorkspaceFile(
+            entry = current.entry,
+            forceLoadLarge = true,
+            workspaceOverride = current.workspace,
+            targetStartLine = current.targetStartLine,
+            targetEndLine = current.targetEndLine,
+            allowSearchFallback = true,
+        )
     }
 
     fun closeWorkspaceFile() {
@@ -3563,9 +3760,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(filePreview = null) }
     }
 
-    fun downloadWorkspaceFile(entry: FileEntry) {
+    fun downloadWorkspaceFile(entry: FileEntry, workspaceOverride: String? = null) {
         if (entry.isDirectory) return
-        val ws = _uiState.value.selectedWorkspace
+        val ws = workspaceOverride?.takeIf { it.isNotBlank() } ?: _uiState.value.selectedWorkspace
         if (ws.isBlank()) return
         val key = downloadKey(ws, entry.relativePath)
         if (fileDownloadJobs[key]?.isActive == true) {
@@ -4562,8 +4759,187 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun refreshTailscaleDiagnostics() {
+        embeddedTailscale.refreshExternalAppInstalled()
+        if (_uiState.value.prefs.tailscaleProviderMode == TailscaleProviderMode.EMBEDDED) {
+            embeddedTailscale.refreshStatusFromEngine()
+        }
+    }
+
+    fun setTailscaleProviderMode(mode: TailscaleProviderMode) {
+        val prev = _uiState.value.prefs.tailscaleProviderMode
+        if (prev == mode) return
+        viewModelScope.launch {
+            hostStore.setTailscaleProviderMode(mode)
+            embeddedTailscale.setProviderMode(mode)
+            client.evictIdleConnections()
+
+            if (mode == TailscaleProviderMode.EMBEDDED) {
+                val prefs = _uiState.value.prefs
+                showIslandNotice(
+                    title = "已切换至内嵌 Tailscale",
+                    subtitle = "正在启动应用内用户态节点（不占用系统 VPN）",
+                    chipText = "内嵌节点",
+                    tone = IslandNoticeTone.INFO,
+                    durationMs = 3000L,
+                )
+                embeddedTailscale.start(
+                    hostname = prefs.embeddedTailscaleHostname,
+                    controlUrl = prefs.embeddedTailscaleControlUrl,
+                )
+                val active = _uiState.value.prefs.activeHost
+                if (active != null && _uiState.value.activeChannel != TransportChannel.CLOUDFLARED) {
+                    val ready = withTimeoutOrNull(8_000L) {
+                        embeddedTailscale.status.first { st ->
+                            st.isRunning || st.needsLogin || st.backendState == EmbeddedTailscaleBackendState.ERROR
+                        }
+                    }
+                    if (ready?.isRunning == true) {
+                        connectToHost(active)
+                    }
+                }
+            } else {
+                embeddedTailscale.stop()
+                embeddedTailscale.refreshExternalAppInstalled()
+                showIslandNotice(
+                    title = "已切换至独立 Tailscale App",
+                    subtitle = "Tailscale 内网流量将走系统路由，内嵌节点已关闭",
+                    chipText = "独立 App",
+                    tone = IslandNoticeTone.INFO,
+                    durationMs = 3000L,
+                )
+                val active = _uiState.value.prefs.activeHost
+                if (active != null && !_uiState.value.showConnectScreen &&
+                    _uiState.value.activeChannel != TransportChannel.CLOUDFLARED
+                ) {
+                    connectToHost(active)
+                }
+            }
+        }
+    }
+
+    fun startEmbeddedTailscale(authKey: String? = null) {
+        viewModelScope.launch {
+            val prefs = _uiState.value.prefs
+            if (prefs.tailscaleProviderMode != TailscaleProviderMode.EMBEDDED) {
+                hostStore.setTailscaleProviderMode(TailscaleProviderMode.EMBEDDED)
+                embeddedTailscale.setProviderMode(TailscaleProviderMode.EMBEDDED)
+            }
+            embeddedTailscale.start(
+                hostname = prefs.embeddedTailscaleHostname,
+                controlUrl = prefs.embeddedTailscaleControlUrl,
+                authKey = authKey.orEmpty(),
+            ).onFailure { err ->
+                showIslandNotice(
+                    title = "内嵌 Tailscale 启动失败",
+                    subtitle = err.message ?: "请检查网络或配置后重试",
+                    chipText = "启动失败",
+                    tone = IslandNoticeTone.ERROR,
+                )
+            }
+        }
+    }
+
+    fun stopEmbeddedTailscale() {
+        viewModelScope.launch {
+            embeddedTailscale.stop()
+            client.evictIdleConnections()
+            if (_uiState.value.activeChannel == TransportChannel.TAILSCALE) {
+                client.disconnectWebSocket()
+            }
+            showIslandNotice(
+                title = "已断开内嵌 Tailscale",
+                subtitle = "应用内用户态节点已停止运行",
+                chipText = "已断开",
+                tone = IslandNoticeTone.INFO,
+                durationMs = 2400L,
+            )
+        }
+    }
+
+    fun logoutEmbeddedTailscale() {
+        viewModelScope.launch {
+            embeddedTailscale.logout().fold(
+                onSuccess = {
+                    client.evictIdleConnections()
+                    if (_uiState.value.activeChannel == TransportChannel.TAILSCALE) {
+                        client.disconnectWebSocket()
+                    }
+                    showIslandNotice(
+                        title = "已退出内嵌 Tailscale 账号",
+                        subtitle = "已清理本地节点状态，下次需重新授权",
+                        chipText = "已退出",
+                        tone = IslandNoticeTone.INFO,
+                        durationMs = 2800L,
+                    )
+                },
+                onFailure = { err ->
+                    showIslandNotice(
+                        title = "退出失败",
+                        subtitle = err.message ?: "无法退出当前内嵌节点",
+                        chipText = "异常",
+                        tone = IslandNoticeTone.ERROR,
+                    )
+                },
+            )
+        }
+    }
+
+    fun startEmbeddedTailscaleLogin() {
+        viewModelScope.launch {
+            embeddedTailscale.startLoginInteractive().onFailure { err ->
+                showIslandNotice(
+                    title = "获取登录链接失败",
+                    subtitle = err.message ?: "请先启动内嵌 Tailscale",
+                    chipText = "异常",
+                    tone = IslandNoticeTone.ERROR,
+                )
+            }
+        }
+    }
+
+    fun saveEmbeddedTailscaleConfig(controlUrl: String, hostname: String, authKey: String) {
+        viewModelScope.launch {
+            hostStore.setEmbeddedTailscaleConfig(controlUrl, hostname)
+            if (_uiState.value.prefs.tailscaleProviderMode != TailscaleProviderMode.EMBEDDED) {
+                hostStore.setTailscaleProviderMode(TailscaleProviderMode.EMBEDDED)
+                embeddedTailscale.setProviderMode(TailscaleProviderMode.EMBEDDED)
+            }
+            client.evictIdleConnections()
+            embeddedTailscale.start(
+                hostname = hostname,
+                controlUrl = controlUrl,
+                authKey = authKey,
+            )
+            showIslandNotice(
+                title = "已应用内嵌 Tailscale 配置",
+                subtitle = if (controlUrl.isNotBlank()) controlUrl else "正在连接官方控制服务器…",
+                chipText = "已保存",
+                tone = IslandNoticeTone.SUCCESS,
+                durationMs = 2800L,
+            )
+        }
+    }
+
+    fun openExternalTailscaleApp() {
+        val opened = EmbeddedTailscaleManager.openExternalTailscaleApp(getApplication())
+        if (!opened) {
+            showIslandNotice(
+                title = "未安装独立 Tailscale App",
+                subtitle = "可安装官方 Tailscale App 或切换至「内嵌 Tailscale」",
+                chipText = "未安装",
+                tone = IslandNoticeTone.INFO,
+            )
+        }
+    }
+
     override fun onCleared() {
         client.disconnectWebSocket()
+        if (!_uiState.value.prefs.keepConnectedInBackground) {
+            kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                embeddedTailscale.stop()
+            }
+        }
         super.onCleared()
     }
 }
